@@ -1,7 +1,8 @@
-import { Download, Film, Image as ImageIcon, Pause, Play, Trash2, Code2 } from 'lucide-react';
+import { Download, Film, Image as ImageIcon, Pause, Play, Trash2, Code2, ScanFace } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import type { EqualizerConfig, SpectrumFrame } from '../types/equalizer';
 import { computeShortsCardLayout, type ShortsTemplateConfig } from '../types/template';
+import { parseGeneralDataJson, type ParsedFaceTrack } from '../utils/faceFraming';
 import {
   type MediaSourceHandle,
   ShortsTemplateCanvas,
@@ -41,9 +42,12 @@ export function ShortsTemplateView({
   const canvasRef = useRef<ShortsTemplateCanvasHandle | null>(null);
   const bgInputRef = useRef<HTMLInputElement | null>(null);
   const mainInputRef = useRef<HTMLInputElement | null>(null);
+  const jsonInputRef = useRef<HTMLInputElement | null>(null);
 
   const [bgMedia, setBgMedia] = useState<MediaSourceHandle | null>(null);
   const [mainMedia, setMainMedia] = useState<MediaSourceHandle | null>(null);
+  const [faceTrack, setFaceTrack] = useState<ParsedFaceTrack | null>(null);
+  const [jsonError, setJsonError] = useState<string | null>(null);
   const [syncVideoAudio, setSyncVideoAudio] = useState(true);
 
   useEffect(() => {
@@ -77,6 +81,19 @@ export function ShortsTemplateView({
       if (isVideo && syncVideoAudio) {
         onExtractAudioFromVideo(file);
       }
+    }
+  };
+
+  const handleUploadFaceJson = async (file: File | undefined) => {
+    if (!file) return;
+    setJsonError(null);
+    try {
+      const text = await file.text();
+      const parsed = parseGeneralDataJson(text, file.name);
+      setFaceTrack(parsed);
+      onTemplateChange({ videoFrameMode: 'auto-face' });
+    } catch (err) {
+      setJsonError(err instanceof Error ? err.message : 'Invalid JSON file.');
     }
   };
 
@@ -114,6 +131,7 @@ export function ShortsTemplateView({
             progressRatio={progressRatio}
             bgMedia={bgMedia}
             mainMedia={mainMedia}
+            faceTrack={faceTrack}
             isPlaying={isPlaying}
             currentTime={currentTime}
           />
@@ -234,6 +252,59 @@ export function ShortsTemplateView({
                 </div>
               </div>
             </div>
+
+            {/* Optional Auto Face-in-Frame JSON tracker input */}
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-[#2E343D] bg-[#111315] px-3 py-2">
+              <input
+                ref={jsonInputRef}
+                type="file"
+                accept=".json,application/json"
+                className="hidden"
+                onChange={(e) => {
+                  void handleUploadFaceJson(e.target.files?.[0]);
+                  e.target.value = '';
+                }}
+              />
+              <div className="min-w-0 flex items-center gap-2">
+                <ScanFace className="h-4 w-4 shrink-0 text-[#E86A33]" aria-hidden="true" />
+                <div className="min-w-0">
+                  <div className="text-[11px] font-semibold text-[#E6E9ED]">
+                    Auto face-tracking data (<span className="font-mono">general_data.json</span>)
+                  </div>
+                  <div className="truncate text-[11px] text-[#8B939E]">
+                    {jsonError ? (
+                      <span className="text-[#E58A87]">{jsonError}</span>
+                    ) : faceTrack ? (
+                      `${faceTrack.sourceName} · ${faceTrack.sceneCount} scenes parsed`
+                    ) : (
+                      'Optional — auto-reframes speaker across scene cuts'
+                    )}
+                  </div>
+                </div>
+              </div>
+              <div className="flex shrink-0 items-center gap-1">
+                <button
+                  type="button"
+                  onClick={() => jsonInputRef.current?.click()}
+                  className="h-7 rounded border border-[#323842] bg-[#1A1E24] px-2.5 text-[11px] font-medium text-[#E6E9ED] hover:bg-[#242A32]"
+                >
+                  {faceTrack ? 'Replace JSON' : 'Load JSON'}
+                </button>
+                {faceTrack && (
+                  <button
+                    type="button"
+                    aria-label="Clear face tracking JSON"
+                    onClick={() => {
+                      setFaceTrack(null);
+                      onTemplateChange({ videoFrameMode: 'manual' });
+                    }}
+                    className="inline-flex h-7 w-7 items-center justify-center rounded border border-[#323842] bg-[#1A1E24] text-[#9AA2AE] hover:text-[#E58A87]"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                  </button>
+                )}
+              </div>
+            </div>
           </div>
 
           {/* Template export row */}
@@ -277,8 +348,10 @@ export function ShortsTemplateView({
 
         <ShortsTemplateInspector
           template={template}
+          faceTrack={faceTrack}
           onChange={onTemplateChange}
           onReset={onResetTemplate}
+          onUploadFaceJson={() => jsonInputRef.current?.click()}
         />
       </div>
     </div>

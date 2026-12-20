@@ -1,4 +1,4 @@
-import type { EqualizerConfig } from '../types/equalizer';
+import { type EqualizerConfig, THEME_PRESETS } from '../types/equalizer';
 import type { ShortsTemplateConfig } from '../types/template';
 
 function pyStr(value: string): string {
@@ -31,12 +31,14 @@ export function generateColabCell(
 audio_or_video_path = "" #@param {type:"string"}
 background_image_or_video_path = "" #@param {type:"string"}
 main_frame_video_or_image_path = "" #@param {type:"string"}
+general_data_json_path = "" #@param {type:"string"}
 use_colab_upload_dialog = False #@param {type:"boolean"}
 output_prefix = "shorts_project" #@param {type:"string"}
 render_final_mp4 = False #@param {type:"boolean"}
 auto_download_outputs = False #@param {type:"boolean"}
 
-#@markdown ### 2. Equalizer Style & Geometry
+#@markdown ### 2. Equalizer Preset, Style & Geometry
+theme_preset = "custom" #@param ["custom", ${THEME_PRESETS.map((t) => pyStr(t.id)).join(', ')}]
 eq_style = ${pyStr(eq.style)} #@param ["horizon", "mirror", "bars", "peaks", "waveform", "radial", "diamonds", "arc"]
 show_horizon_line = ${pyBool(eq.showHorizonLine)} #@param {type:"boolean"}
 play_res_x = ${Math.round(eq.playResX)} #@param {type:"integer"}
@@ -97,6 +99,12 @@ video_padding = ${Math.round(tpl.videoPadding)} #@param {type:"slider", min:16, 
 video_width_ratio = ${pyNum(tpl.videoWidthRatio, 2)} #@param {type:"slider", min:0.34, max:0.58, step:0.01}
 video_radius = ${Math.round(tpl.videoRadius)} #@param {type:"slider", min:0, max:36, step:2}
 video_fit = ${pyStr(tpl.videoFit)} #@param ["cover", "contain"]
+video_frame_mode = ${pyStr(tpl.videoFrameMode)} #@param ["manual", "auto-face"]
+video_zoom = ${pyNum(tpl.videoZoom, 2)} #@param {type:"slider", min:1.0, max:2.5, step:0.05}
+video_offset_x_pct = ${Math.round(tpl.videoOffsetX)} #@param {type:"slider", min:-100, max:100, step:2}
+video_offset_y_pct = ${Math.round(tpl.videoOffsetY)} #@param {type:"slider", min:-100, max:100, step:2}
+face_headroom_bias = ${pyNum(tpl.faceHeadroomBias, 2)} #@param {type:"slider", min:0.2, max:0.55, step:0.02}
+show_face_marker = ${pyBool(tpl.showFaceGuide)} #@param {type:"boolean"}
 show_player_controls = ${pyBool(tpl.showPlayerControls)} #@param {type:"boolean"}
 device_label = ${pyStr(tpl.deviceLabel)} #@param {type:"string"}
 show_airplay_icon = ${pyBool(tpl.showAirplayIcon)} #@param {type:"boolean"}
@@ -121,9 +129,48 @@ handle_opacity = ${pyNum(tpl.handleOpacity, 2)} #@param {type:"slider", min:0.1,
 # ─────────────────────────────────────────────────────────────────────────────
 # Engine (FFmpeg -c:a copy + numpy FFT + Aegisub .ass + Pillow Shorts template)
 # ─────────────────────────────────────────────────────────────────────────────
-import math, os, shutil, subprocess, tempfile, wave
+import json, math, os, shutil, subprocess, tempfile, wave
 import numpy as np
 from pathlib import Path
+
+# Apply selected theme preset when theme_preset != "custom"
+_THEME_PRESETS = ${JSON.stringify(
+    Object.fromEntries(
+      THEME_PRESETS.map((t) => [
+        t.id,
+        {
+          eq_style: t.patch.style,
+          show_horizon_line: t.patch.showHorizonLine,
+          band_count: t.patch.bandCount,
+          bar_width: t.patch.barWidth,
+          bar_gap: t.patch.barGap,
+          max_height: t.patch.maxHeight,
+          min_height: t.patch.minHeight,
+          corner_radius: t.patch.cornerRadius,
+          radial_inner_radius: t.patch.radialInnerRadius,
+          primary_color: t.patch.primaryColor,
+          secondary_color: t.patch.secondaryColor,
+          use_secondary_color: t.patch.useSecondaryColor,
+          opacity_percent: t.patch.opacity,
+          border_width: t.patch.borderWidth,
+          blur_amount: t.patch.blur,
+          sensitivity: t.patch.sensitivity,
+        },
+      ]),
+    ),
+    null,
+    2,
+  )
+    .replace(/\btrue\b/g, 'True')
+    .replace(/\bfalse\b/g, 'False')
+    .replace(/\bnull\b/g, 'None')}
+
+if theme_preset != "custom" and theme_preset in _THEME_PRESETS:
+    _p = _THEME_PRESETS[theme_preset]
+    for _k, _v in _p.items():
+        if _v is not None:
+            globals()[_k] = _v
+    print(f"Applied theme preset: {theme_preset}")
 
 try:
     from PIL import Image, ImageDraw, ImageFilter, ImageFont
@@ -411,7 +458,133 @@ def _compute_card_layout():
         "ctrl": (cl, ct, cw_ctrl, ch_ctrl, cr),
     }
 
-def _fit_image(img, w, h, fit="cover"):
+def _num(v):
+    if isinstance(v, (int, float)) and math.isfinite(v):
+        return float(v)
+    if isinstance(v, str) and v.strip():
+        try:
+            f = float(v)
+            return f if math.isfinite(f) else None
+        except Exception:
+            return None
+    return None
+
+def _parse_box_norm(raw, ref_w=None, ref_h=None):
+    if isinstance(raw, list) and len(raw) >= 4:
+        a, b, c, d = _num(raw[0]), _num(raw[1]), _num(raw[2]), _num(raw[3])
+        if None in (a, b, c, d):
+            return None
+        looks_norm = max(a, b, c, d) <= 1.2
+        is_xyxy = (c > a and d > b and (c - a > 20 and d > b + 20)) if not looks_norm else (c > a and d > b and a > 0 and b > 0 and (c - a) < 0.95)
+        x, y, w, h = (a, b, c - a, d - b) if is_xyxy else (a, b, c, d)
+        if w <= 0 or h <= 0:
+            return None
+        rw = 1.0 if looks_norm else float(ref_w or 1920)
+        rh = 1.0 if looks_norm else float(ref_h or 1080)
+        return (max(0.0, min(1.0, (x + w / 2) / rw)), max(0.0, min(1.0, (y + h / 2) / rh)), (w * h) / (rw * rh))
+    if isinstance(raw, dict):
+        cx, cy = _num(raw.get("cx", raw.get("center_x", raw.get("centerX")))), _num(raw.get("cy", raw.get("center_y", raw.get("centerY"))))
+        if cx is not None and cy is not None:
+            is_norm = max(cx, cy) <= 1.2
+            rw = 1.0 if is_norm else float(ref_w or 1920)
+            rh = 1.0 if is_norm else float(ref_h or 1080)
+            return (max(0.0, min(1.0, cx / rw)), max(0.0, min(1.0, cy / rh)), 0.04)
+        x1, y1 = _num(raw.get("x1", raw.get("left"))), _num(raw.get("y1", raw.get("top")))
+        x2, y2 = _num(raw.get("x2", raw.get("right"))), _num(raw.get("y2", raw.get("bottom")))
+        if None not in (x1, y1, x2, y2) and x2 > x1 and y2 > y1:
+            is_norm = max(x2, y2) <= 1.2
+            rw = 1.0 if is_norm else float(ref_w or 1920)
+            rh = 1.0 if is_norm else float(ref_h or 1080)
+            return (max(0.0, min(1.0, (x1 + x2) / (2 * rw))), max(0.0, min(1.0, (y1 + y2) / (2 * rh))), ((x2 - x1) * (y2 - y1)) / (rw * rh))
+        x, y = _num(raw.get("x")), _num(raw.get("y"))
+        w, h = _num(raw.get("w", raw.get("width"))), _num(raw.get("h", raw.get("height")))
+        if None not in (x, y, w, h) and w > 0 and h > 0:
+            is_norm = max(x, y, w, h) <= 1.2
+            rw = 1.0 if is_norm else float(ref_w or 1920)
+            rh = 1.0 if is_norm else float(ref_h or 1080)
+            return (max(0.0, min(1.0, (x + w / 2) / rw)), max(0.0, min(1.0, (y + h / 2) / rh)), (w * h) / (rw * rh))
+    return None
+
+def _load_face_targets(json_path):
+    if not json_path or not os.path.exists(json_path):
+        return []
+    raw = json.loads(Path(json_path).read_text(encoding="utf-8"))
+    ref_w, ref_h, def_fps = None, None, float(fps)
+    items = []
+    if isinstance(raw, list):
+        items = raw
+    elif isinstance(raw, dict):
+        ref_w = _num(raw.get("width", raw.get("video_width", raw.get("videoWidth"))))
+        ref_h = _num(raw.get("height", raw.get("video_height", raw.get("videoHeight"))))
+        def_fps = _num(raw.get("fps", raw.get("frame_rate"))) or def_fps
+        for k in ("scenes", "shots", "segments", "frames", "tracks", "data", "crops", "results"):
+            if isinstance(raw.get(k), list):
+                items = raw[k]
+                break
+        if not items:
+            items = [raw]
+    targets = []
+    for i, it in enumerate(items):
+        if not isinstance(it, dict):
+            continue
+        chosen = None
+        for fk in ("speaker_box", "speaker", "best_face", "crop", "target_box", "face", "bbox", "box"):
+            if fk in it:
+                chosen = _parse_box_norm(it[fk], ref_w, ref_h)
+                if chosen:
+                    break
+        if not chosen:
+            chosen = _parse_box_norm(it, ref_w, ref_h)
+        if not chosen:
+            for lk in ("faces", "detections", "speakers", "tracks", "objects"):
+                lst = it.get(lk)
+                if isinstance(lst, list):
+                    best_rank = -1.0
+                    for cand in lst:
+                        box = _parse_box_norm(cand.get("bbox", cand.get("box", cand.get("rect", cand))) if isinstance(cand, dict) else cand, ref_w, ref_h)
+                        if not box:
+                            continue
+                        boost = 10.0 if isinstance(cand, dict) and (cand.get("is_speaker") or cand.get("active") or cand.get("speaking")) else 0.0
+                        conf = float(_num(cand.get("score", cand.get("confidence", 1.0))) or 1.0) if isinstance(cand, dict) else 1.0
+                        rank = boost + box[2] * max(0.2, conf)
+                        if rank > best_rank:
+                            best_rank, chosen = rank, box
+                    if chosen:
+                        break
+        if not chosen:
+            continue
+        t0 = _num(it.get("start", it.get("start_time", it.get("startTime", it.get("t0", it.get("time", it.get("timestamp")))))))
+        t1 = _num(it.get("end", it.get("end_time", it.get("endTime", it.get("t1")))))
+        fi = _num(it.get("frame", it.get("frame_index")))
+        if t0 is None and fi is not None:
+            t0 = fi / max(1.0, def_fps)
+        if t0 is None:
+            t0 = targets[-1]["end"] if targets else 0.0
+        if t1 is None:
+            t1 = t0 + (1.0 / max(1.0, def_fps))
+        targets.append({"start": max(0.0, t0), "end": max(t0 + 0.02, t1), "cx": chosen[0], "cy": chosen[1]})
+    targets.sort(key=lambda x: x["start"])
+    if targets:
+        print(f"Loaded {len(targets)} speaker face target(s) from {json_path}")
+    return targets
+
+def _compute_crop_rect(src_w, src_h, dst_w, dst_h, face_target=None):
+    zm = max(1.0, min(3.0, float(video_zoom)))
+    sr, dr = src_w / max(1.0, src_h), dst_w / max(1.0, dst_h)
+    base_w, base_h = (src_h * dr, src_h) if sr > dr else (src_w, src_w / dr)
+    sw, sh = max(2, int(round(base_w / zm))), max(2, int(round(base_h / zm)))
+    max_sx, max_sy = max(0, src_w - sw), max(0, src_h - sh)
+    if face_target is not None:
+        raw_sx = face_target["cx"] * src_w - sw / 2.0
+        raw_sy = face_target["cy"] * src_h - sh * max(0.15, min(0.6, float(face_headroom_bias)))
+        return int(max(0, min(max_sx, round(raw_sx)))), int(max(0, min(max_sy, round(raw_sy)))), sw, sh
+    ox = max(-100.0, min(100.0, float(video_offset_x_pct))) / 100.0
+    oy = max(-100.0, min(100.0, float(video_offset_y_pct))) / 100.0
+    sx = int(max(0, min(max_sx, round(max_sx * 0.5 + ox * max_sx * 0.5))))
+    sy = int(max(0, min(max_sy, round(max_sy * 0.5 + oy * max_sy * 0.5))))
+    return sx, sy, sw, sh
+
+def _fit_image(img, w, h, fit="cover", face_target=None):
     img = img.convert("RGB")
     sw, sh = img.size
     sr, dr = sw / max(1, sh), w / max(1, h)
@@ -420,11 +593,10 @@ def _fit_image(img, w, h, fit="cover"):
         dw, dh = (w, int(round(w / sr))) if sr > dr else (int(round(h * sr)), h)
         out.paste(img.resize((dw, dh), Image.LANCZOS), ((w - dw) // 2, (h - dh) // 2))
         return out
-    nw, nh = (int(round(h * sr)), h) if sr > dr else (w, int(round(w / sr)))
-    resized = img.resize((nw, nh), Image.LANCZOS)
-    return resized.crop(((nw - w) // 2, (nh - h) // 2, (nw + w) // 2, (nh + h) // 2))
+    cx, cy, cw, ch = _compute_crop_rect(sw, sh, w, h, face_target=face_target)
+    return img.crop((cx, cy, cx + cw, cy + ch)).resize((w, h), Image.LANCZOS)
 
-def _load_frame_from_path(path, w, h, fit, work_dir):
+def _load_frame_from_path(path, w, h, fit, work_dir, face_target=None):
     if not path or not os.path.exists(path):
         return None
     if Path(path).suffix.lower() in {".mp4", ".mkv", ".mov", ".webm", ".avi", ".m4v"}:
@@ -432,9 +604,9 @@ def _load_frame_from_path(path, w, h, fit, work_dir):
         subprocess.run(["ffmpeg", "-y", "-i", path, "-frames:v", "1", tmp_png],
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         if os.path.exists(tmp_png):
-            return _fit_image(Image.open(tmp_png), w, h, fit)
+            return _fit_image(Image.open(tmp_png), w, h, fit, face_target=face_target)
         return None
-    return _fit_image(Image.open(path), w, h, fit)
+    return _fit_image(Image.open(path), w, h, fit, face_target=face_target)
 
 def _load_font(size, serif=False):
     candidates = (
@@ -501,11 +673,16 @@ def _render_shorts_png(frames, work_dir, mode="preview"):
         alpha_band.paste(combined, (vx, vy))
         canvas.putalpha(alpha_band)
     else:
-        fg = _load_frame_from_path(main_frame_video_or_image_path, vw, vh, video_fit, work_dir)
+        fg_target = face_targets[0] if (video_frame_mode == "auto-face" and face_targets) else None
+        fg = _load_frame_from_path(main_frame_video_or_image_path, vw, vh, video_fit, work_dir, face_target=fg_target)
         vmask = Image.new("L", (vw, vh), 0)
         ImageDraw.Draw(vmask).rounded_rectangle([0, 0, vw, vh], radius=video_radius, fill=255)
         if fg is not None:
             canvas.paste(fg.convert("RGBA"), (vx, vy), vmask)
+            if show_face_marker and fg_target is not None:
+                fd_m = ImageDraw.Draw(canvas, "RGBA")
+                mx, my = vx + vw // 2, vy + int(vh * max(0.15, min(0.6, float(face_headroom_bias))))
+                fd_m.ellipse([mx - 18, my - 18, mx + 18, my + 18], outline=(232, 106, 51, 220), width=3)
         else:
             ph = Image.new("RGBA", (vw, vh), (30, 34, 40, 255))
             pd = ImageDraw.Draw(ph)
@@ -605,6 +782,7 @@ def _render_shorts_png(frames, work_dir, mode="preview"):
     return canvas
 
 with tempfile.TemporaryDirectory() as work_dir:
+    face_targets = _load_face_targets(general_data_json_path) if video_frame_mode == "auto-face" else []
     samples, sr = _decode_mono_pcm(audio_or_video_path, work_dir)
     frames = _analyze_frames(samples, sr)
 
@@ -632,6 +810,34 @@ with tempfile.TemporaryDirectory() as work_dir:
         out_mp4 = f"{output_prefix}_final.mp4"
         bg_in = background_image_or_video_path if background_image_or_video_path and os.path.exists(background_image_or_video_path) else prev_png
         dur = max(1.0, len(frames) / float(fps))
+        pr_wh = subprocess.run(
+            ["ffprobe", "-v", "error", "-select_streams", "v:0",
+             "-show_entries", "stream=width,height", "-of", "csv=p=0:s=x", main_frame_video_or_image_path],
+            capture_output=True, text=True
+        ).stdout.strip().split("x")
+        src_w, src_h = (int(pr_wh[0]), int(pr_wh[1])) if len(pr_wh) == 2 else (1920, 1080)
+        if video_frame_mode == "auto-face" and len(face_targets) > 1:
+            seg_filters = []
+            seg_labels = []
+            for si, ft in enumerate(face_targets):
+                if ft["start"] >= dur:
+                    break
+                se = min(dur, ft["end"])
+                if se <= ft["start"] + 0.02:
+                    continue
+                csx, csy, csw, csh = _compute_crop_rect(src_w, src_h, vw, vh, face_target=ft)
+                lbl = f"fg{si}"
+                seg_filters.append(f"[1:v]trim=start={ft['start']:.3f}:end={se:.3f},setpts=PTS-STARTPTS,crop={csw}:{csh}:{csx}:{csy},scale={vw}:{vh}[{lbl}]")
+                seg_labels.append(f"[{lbl}]")
+            if seg_labels:
+                fg_graph = ";".join(seg_filters) + f";{''.join(seg_labels)}concat=n={len(seg_labels)}:v=1:a=0[fg]"
+            else:
+                csx, csy, csw, csh = _compute_crop_rect(src_w, src_h, vw, vh, face_target=face_targets[0])
+                fg_graph = f"[1:v]crop={csw}:{csh}:{csx}:{csy},scale={vw}:{vh}[fg]"
+        else:
+            ft0 = face_targets[0] if (video_frame_mode == "auto-face" and face_targets) else None
+            csx, csy, csw, csh = _compute_crop_rect(src_w, src_h, vw, vh, face_target=ft0)
+            fg_graph = f"[1:v]crop={csw}:{csh}:{csx}:{csy},scale={vw}:{vh}[fg]"
         cmd = [
             "ffmpeg", "-y",
             "-loop", "1", "-t", f"{dur:.2f}", "-i", bg_in,
@@ -639,7 +845,7 @@ with tempfile.TemporaryDirectory() as work_dir:
             "-loop", "1", "-t", f"{dur:.2f}", "-i", ov_png,
             "-filter_complex",
             f"[0:v]scale={tpl_width}:{tpl_height}:force_original_aspect_ratio=increase,crop={tpl_width}:{tpl_height}[bg];"
-            f"[1:v]scale={vw}:{vh}:force_original_aspect_ratio=increase,crop={vw}:{vh}[fg];"
+            f"{fg_graph};"
             f"[bg][fg]overlay={vx}:{vy}:shortest=1[mid];"
             f"[mid][2:v]overlay=0:0:shortest=1,ass={ass_out}[v]",
             "-map", "[v]", "-map", "1:a?", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest", out_mp4

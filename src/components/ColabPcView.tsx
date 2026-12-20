@@ -1,13 +1,10 @@
-import { Check, Copy, Download } from 'lucide-react';
+import { Check, Copy, Download, Terminal } from 'lucide-react';
 import { useMemo, useState } from 'react';
 import type { EqualizerConfig } from '../types/equalizer';
 import type { ShortsTemplateConfig } from '../types/template';
 import {
   generateColabCell,
   generateColabNotebook,
-  generateFlaskApp,
-  generateRequirementsTxt,
-  generateRunPcBat,
 } from '../utils/pythonGenerator';
 
 interface ColabPcViewProps {
@@ -15,7 +12,7 @@ interface ColabPcViewProps {
   template: ShortsTemplateConfig;
 }
 
-type ExportSubTab = 'colab' | 'flask';
+type ExportSubTab = 'colab' | 'pc-node';
 
 function triggerDownload(content: string, filename: string, mime = 'text/plain;charset=utf-8') {
   const blob = new Blob([content], { type: mime });
@@ -29,16 +26,23 @@ function triggerDownload(content: string, filename: string, mime = 'text/plain;c
   window.setTimeout(() => URL.revokeObjectURL(url), 1500);
 }
 
+const NODE_PC_COMMANDS = `# 1. Install Node.js 20+ (https://nodejs.org) and FFmpeg
+#    Windows FFmpeg: winget install Gyan.FFmpeg
+#    macOS FFmpeg:   brew install ffmpeg
+#    Linux FFmpeg:   sudo apt install ffmpeg
+
+# 2. Unzip the GitHub project folder, open a terminal inside it, and run:
+npm install
+npm run dev
+
+# 3. Open http://localhost:3000 in your browser.`;
+
 export function ColabPcView({ eqConfig, template }: ColabPcViewProps) {
   const [subTab, setSubTab] = useState<ExportSubTab>('colab');
   const [copiedId, setCopiedId] = useState<string | null>(null);
 
   const colabCell = useMemo(
     () => generateColabCell(eqConfig, template),
-    [eqConfig, template],
-  );
-  const flaskApp = useMemo(
-    () => generateFlaskApp(eqConfig, template),
     [eqConfig, template],
   );
 
@@ -63,16 +67,17 @@ export function ColabPcView({ eqConfig, template }: ColabPcViewProps) {
     <div className="mx-auto max-w-[1100px] space-y-6 px-4 py-6 sm:px-6">
       <div className="border-b border-[#262A30] pb-5">
         <h1 className="text-xl font-semibold tracking-tight text-[#E6E9ED]">
-          Run in Google Colab &amp; On Your PC (Python / Flask)
+          Run on Your PC (GitHub ZIP) &amp; Google Colab
         </h1>
         <p className="mt-2 max-w-[78ch] text-xs leading-relaxed text-[#A3ABB8]">
-          This live web app is built with <strong className="text-[#E6E9ED]">HTML, TypeScript, React, Node.js (Express), and FFmpeg</strong>.
-          Cloning this GitHub repo into Colab won&apos;t auto-open its web UI inside a notebook cell —
-          so below you get a <strong className="text-[#E6E9ED]">single self-contained Colab cell</strong> with{' '}
-          <span className="font-mono text-[#E6E9ED]">#@param</span> controls for every setting (plus inline preview image) and a{' '}
-          <strong className="text-[#E6E9ED]">standalone Python Flask app</strong> for your PC (no Node.js required).
-          Every slider you change in <strong className="text-[#E6E9ED]">Generator</strong> or{' '}
-          <strong className="text-[#E6E9ED]">Shorts Template</strong> is synced directly into the generated code below.
+          This app is built with <strong className="text-[#E6E9ED]">Node.js (Express), TypeScript, React, and FFmpeg</strong> — not Python.
+          That&apos;s why the GitHub ZIP has no <span className="font-mono text-[#E6E9ED]">.py</span> script: on your PC you run it directly with{' '}
+          <strong className="text-[#E6E9ED]">Node.js</strong> (or double-click <span className="font-mono text-[#E6E9ED]">run_pc.bat</span> on Windows).
+          For <strong className="text-[#E6E9ED]">Google Colab</strong>, use the single self-contained{' '}
+          <span className="font-mono text-[#E6E9ED]">#@param</span> cell below—now with a{' '}
+          <strong className="text-[#E6E9ED]">Theme Preset selector</strong>,{' '}
+          <strong className="text-[#E6E9ED]">Auto Face-in-Frame</strong> (<span className="font-mono text-[#E6E9ED]">general_data.json</span>), and{' '}
+          <strong className="text-[#E6E9ED]">Manual Pan/Zoom</strong> framing.
         </p>
       </div>
 
@@ -99,22 +104,21 @@ export function ColabPcView({ eqConfig, template }: ColabPcViewProps) {
           <button
             type="button"
             role="tab"
-            aria-selected={subTab === 'flask'}
-            onClick={() => setSubTab('flask')}
+            aria-selected={subTab === 'pc-node'}
+            onClick={() => setSubTab('pc-node')}
             className={`flex-1 rounded px-3 py-1.5 text-center text-xs font-semibold transition-colors sm:flex-none sm:px-3.5 ${
-              subTab === 'flask'
+              subTab === 'pc-node'
                 ? 'bg-[#E86A33] text-[#111315]'
                 : 'text-[#9AA2AE] hover:text-[#E6E9ED]'
             }`}
           >
-            Local PC (Flask)
+            GitHub ZIP on PC (Node.js)
           </button>
         </div>
 
         <div className="font-mono text-[11px] text-[#8B939E]">
           Synced: <span className="text-[#E6E9ED]">{eqConfig.style}</span> ·{' '}
-          {eqConfig.bandCount} bands · {template.width}×{template.height} ·{' '}
-          {template.deviceLabel || 'no label'}
+          {eqConfig.bandCount} bands · {template.videoFrameMode} · {template.width}×{template.height}
         </div>
       </div>
 
@@ -123,12 +127,13 @@ export function ColabPcView({ eqConfig, template }: ColabPcViewProps) {
           <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#262A30] px-5 py-3.5">
             <div>
               <h2 className="text-sm font-semibold text-[#E6E9ED]">
-                Single Self-Contained Colab Cell (Phase 1 EQ + Phase 2 Shorts Card)
+                Single Self-Contained Colab Cell (Presets + Auto-Face + Manual Framing)
               </h2>
               <p className="mt-0.5 text-xs text-[#8B939E]">
-                Includes <span className="font-mono">#@param</span> sliders for all settings,{' '}
-                <span className="font-mono">ffmpeg -vn -c:a copy</span> extraction, inline PNG preview,
-                transparent overlay PNG, <span className="font-mono">.ass</span> export, and optional final MP4 render.
+                Choose any theme preset in <span className="font-mono">theme_preset</span>, enable{' '}
+                <span className="font-mono">video_frame_mode = &quot;auto-face&quot;</span> with{' '}
+                <span className="font-mono">general_data.json</span> (or <span className="font-mono">&quot;manual&quot;</span> pan/zoom),
+                and render inline preview PNG + <span className="font-mono">.ass</span> + transparent overlay + MP4.
               </p>
             </div>
             <div className="flex flex-wrap items-center gap-2">
@@ -170,13 +175,14 @@ export function ColabPcView({ eqConfig, template }: ColabPcViewProps) {
           </div>
 
           <div className="border-b border-[#262A30] bg-[#14171B] px-5 py-3 text-xs text-[#A3ABB8]">
-            <strong className="text-[#E6E9ED]">How to use in Colab:</strong> Upload{' '}
-            <span className="font-mono text-[#E6E9ED]">ASS_EQ_Studio_Shorts_Template.ipynb</span>{' '}
-            to Google Colab (or paste the cell code into a new cell). Turn on{' '}
-            <span className="font-mono text-[#E6E9ED]">use_colab_upload_dialog</span> (or paste Drive paths
-            like <span className="font-mono text-[#E6E9ED]">/content/drive/MyDrive/clip.mp4</span>), tweak any{' '}
-            <span className="font-mono text-[#E6E9ED]">#@param</span> field, and hit Run. It displays a preview image
-            directly under the cell and saves the <span className="font-mono text-[#E6E9ED]">.ass</span> + transparent overlay PNG.
+            <strong className="text-[#E6E9ED]">Auto Face-in-Frame:</strong> Set{' '}
+            <span className="font-mono text-[#E6E9ED]">video_frame_mode = &quot;auto-face&quot;</span> and pass your{' '}
+            <span className="font-mono text-[#E6E9ED]">general_data_json_path</span>. When rendering MP4, FFmpeg automatically crops
+            each scene segment around the tracked speaker face. Switch to{' '}
+            <span className="font-mono text-[#E6E9ED]">&quot;manual&quot;</span> to dial in{' '}
+            <span className="font-mono text-[#E6E9ED]">video_zoom</span>,{' '}
+            <span className="font-mono text-[#E6E9ED]">video_offset_x_pct</span>, and{' '}
+            <span className="font-mono text-[#E6E9ED]">video_offset_y_pct</span>.
           </div>
 
           <pre className="studio-scroll max-h-[500px] overflow-auto bg-[#111315] p-4 font-mono text-[11px] leading-relaxed text-[#C9D1DC]">
@@ -187,69 +193,57 @@ export function ColabPcView({ eqConfig, template }: ColabPcViewProps) {
         <section className="overflow-hidden rounded-lg border border-[#262A30] bg-[#181B1F]">
           <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#262A30] px-5 py-3.5">
             <div>
-              <h2 className="text-sm font-semibold text-[#E6E9ED]">
-                Standalone PC Web App — Python + Flask (No Node.js Needed)
+              <h2 className="flex items-center gap-2 text-sm font-semibold text-[#E6E9ED]">
+                <Terminal className="h-4 w-4 text-[#E86A33]" aria-hidden="true" />
+                <span>Run the Downloaded GitHub ZIP on Your PC (No Python Needed)</span>
               </h2>
               <p className="mt-0.5 text-xs text-[#8B939E]">
-                Serves a dark HTML preview UI on <span className="font-mono">http://127.0.0.1:5000</span> using only
-                Python (<span className="font-mono">flask</span>, <span className="font-mono">pillow</span>,{' '}
-                <span className="font-mono">numpy</span>) and <span className="font-mono">ffmpeg</span>.
+                Runs this exact same full studio interface locally at{' '}
+                <span className="font-mono">http://localhost:3000</span> using Node.js and FFmpeg.
               </p>
             </div>
-            <div className="flex flex-wrap items-center gap-2">
-              <button
-                type="button"
-                onClick={() => handleCopy('flask', flaskApp)}
-                className="inline-flex h-8 items-center gap-1.5 rounded-md border border-[#323842] bg-[#111315] px-3 text-xs font-medium text-[#E6E9ED] transition-colors hover:bg-[#22262C]"
-              >
-                {copiedId === 'flask' ? (
-                  <Check className="h-3.5 w-3.5 text-[#5FD18B]" aria-hidden="true" />
-                ) : (
-                  <Copy className="h-3.5 w-3.5" aria-hidden="true" />
-                )}
-                <span>{copiedId === 'flask' ? 'Copied app' : 'Copy Flask App'}</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => triggerDownload(generateRequirementsTxt(), 'requirements.txt')}
-                className="inline-flex h-8 items-center gap-1.5 rounded-md border border-[#323842] bg-[#111315] px-3 text-xs font-medium text-[#E6E9ED] transition-colors hover:bg-[#22262C]"
-              >
-                <Download className="h-3.5 w-3.5" aria-hidden="true" />
-                <span>requirements.txt</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => triggerDownload(generateRunPcBat(), 'run_pc.bat')}
-                className="inline-flex h-8 items-center gap-1.5 rounded-md border border-[#323842] bg-[#111315] px-3 text-xs font-medium text-[#E6E9ED] transition-colors hover:bg-[#22262C]"
-              >
-                <Download className="h-3.5 w-3.5" aria-hidden="true" />
-                <span>run_pc.bat</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => triggerDownload(flaskApp, 'ass_eq_flask.py')}
-                className="inline-flex h-8 items-center gap-1.5 rounded-md bg-[#E86A33] px-3 text-xs font-semibold text-[#111315] transition-colors hover:bg-[#F07A46]"
-              >
-                <Download className="h-3.5 w-3.5" aria-hidden="true" />
-                <span>Download ass_eq_flask.py</span>
-              </button>
-            </div>
+            <button
+              type="button"
+              onClick={() => handleCopy('node-cmd', NODE_PC_COMMANDS)}
+              className="inline-flex h-8 items-center gap-1.5 rounded-md border border-[#323842] bg-[#111315] px-3 text-xs font-medium text-[#E6E9ED] transition-colors hover:bg-[#22262C]"
+            >
+              {copiedId === 'node-cmd' ? (
+                <Check className="h-3.5 w-3.5 text-[#5FD18B]" aria-hidden="true" />
+              ) : (
+                <Copy className="h-3.5 w-3.5" aria-hidden="true" />
+              )}
+              <span>{copiedId === 'node-cmd' ? 'Copied commands' : 'Copy Commands'}</span>
+            </button>
           </div>
 
-          <div className="border-b border-[#262A30] bg-[#14171B] px-5 py-3 text-xs text-[#A3ABB8]">
-            <strong className="text-[#E6E9ED]">Quick start on your PC:</strong> Put{' '}
-            <span className="font-mono text-[#E6E9ED]">ass_eq_flask.py</span>,{' '}
-            <span className="font-mono text-[#E6E9ED]">requirements.txt</span>, and (on Windows){' '}
-            <span className="font-mono text-[#E6E9ED]">run_pc.bat</span> in one folder. Install{' '}
-            <span className="font-mono text-[#E6E9ED]">ffmpeg</span>, then run:
-            <code className="ml-2 rounded bg-[#111315] px-2 py-0.5 font-mono text-[11px] text-[#E6E9ED]">
-              pip install flask pillow numpy &amp;&amp; python ass_eq_flask.py
-            </code>
-          </div>
+          <div className="space-y-4 p-5 text-xs leading-relaxed text-[#A3ABB8]">
+            <ol className="space-y-2">
+              <li>
+                <strong className="text-[#E6E9ED]">1. Install Node.js 20+</strong> from{' '}
+                <span className="font-mono text-[#E6E9ED]">nodejs.org</span> (pick the LTS installer).
+                This replaces Python — it is what executes <span className="font-mono text-[#E6E9ED]">server.ts</span> and the React UI.
+              </li>
+              <li>
+                <strong className="text-[#E6E9ED]">2. Install FFmpeg</strong> so video uploads extract audio with{' '}
+                <span className="font-mono text-[#E6E9ED]">ffmpeg -c:a copy</span>.
+                On Windows PowerShell: <span className="font-mono text-[#E6E9ED]">winget install Gyan.FFmpeg</span>.
+              </li>
+              <li>
+                <strong className="text-[#E6E9ED]">3. Unzip your GitHub download and start:</strong>{' '}
+                On Windows you can simply double-click <span className="font-mono text-[#E6E9ED]">run_pc.bat</span> included in the repo,
+                or run the commands below inside the unzipped folder.
+              </li>
+            </ol>
 
-          <pre className="studio-scroll max-h-[500px] overflow-auto bg-[#111315] p-4 font-mono text-[11px] leading-relaxed text-[#C9D1DC]">
-            {flaskApp}
-          </pre>
+            <pre className="studio-scroll overflow-x-auto rounded border border-[#262A30] bg-[#111315] p-4 font-mono text-[11px] leading-relaxed text-[#D4DBE5]">
+              {NODE_PC_COMMANDS}
+            </pre>
+
+            <p className="text-[11px] text-[#8B939E]">
+              Note: <span className="font-mono">README.md</span>, <span className="font-mono">run_pc.bat</span> (Windows), and{' '}
+              <span className="font-mono">run_pc.sh</span> (macOS/Linux) are now included directly in the project root so they come with your GitHub ZIP.
+            </p>
+          </div>
         </section>
       )}
     </div>

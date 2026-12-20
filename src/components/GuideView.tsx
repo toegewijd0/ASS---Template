@@ -193,21 +193,18 @@ export function GuideView() {
           Download &amp; Run on Your PC (Tech Stack)
         </h2>
         <p className="mt-2 text-xs leading-relaxed text-[#A3ABB8]">
-          This live app is built with{' '}
-          <strong className="text-[#E6E9ED]">HTML, TypeScript, React, Node.js (Express), and FFmpeg</strong>.
-          If you only have <strong className="text-[#E6E9ED]">Python + FFmpeg</strong> on your PC
-          (or want to run inside <strong className="text-[#E6E9ED]">Google Colab</strong>), open the{' '}
-          <strong className="text-[#E6E9ED]">Colab &amp; PC</strong> tab to copy the single{' '}
-          <span className="font-mono text-[#E6E9ED]">#@param</span> cell, download the{' '}
-          <span className="font-mono text-[#E6E9ED]">.ipynb</span> notebook, or download the standalone{' '}
-          <span className="font-mono text-[#E6E9ED]">ass_eq_flask.py</span> Flask web app.
+          This app runs on{' '}
+          <strong className="text-[#E6E9ED]">Node.js (Express), TypeScript, React, and FFmpeg</strong>{' '}
+          — not Python. That&apos;s why the GitHub ZIP contains no <span className="font-mono">.py</span>{' '}
+          file to launch. Install <strong className="text-[#E6E9ED]">Node.js 20+</strong> and{' '}
+          <strong className="text-[#E6E9ED]">FFmpeg</strong>, then double-click{' '}
+          <span className="font-mono text-[#E6E9ED]">run_pc.bat</span> (Windows) or run the commands below.
+          For <strong className="text-[#E6E9ED]">Google Colab</strong>, use the single{' '}
+          <span className="font-mono text-[#E6E9ED]">#@param</span> cell inside the{' '}
+          <strong className="text-[#E6E9ED]">Colab &amp; PC</strong> tab.
         </p>
         <pre className="studio-scroll mt-3 overflow-x-auto rounded border border-[#262A30] bg-[#111315] p-3 font-mono text-[11px] leading-relaxed text-[#D4DBE5]">
-{`# Option A — Python / Flask on your PC (no Node.js required):
-pip install flask pillow numpy
-python ass_eq_flask.py    # open http://127.0.0.1:5000
-
-# Option B — Full React / Express app on your PC (requires Node.js 20+ and FFmpeg):
+{`# Inside your unzipped GitHub project folder (requires Node.js 20+ and FFmpeg):
 npm install
 npm run dev               # open http://localhost:3000
 

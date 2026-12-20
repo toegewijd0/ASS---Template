@@ -1,4 +1,7 @@
+import type { VideoFrameMode } from '../utils/faceFraming';
+
 export type MediaFitMode = 'cover' | 'contain';
+export type { VideoFrameMode };
 
 export interface ShortsTemplateConfig {
   width: number;
@@ -23,6 +26,12 @@ export interface ShortsTemplateConfig {
   videoWidthRatio: number; // 0.34..0.56 of inner card width
   videoRadius: number;
   videoFit: MediaFitMode;
+  videoFrameMode: VideoFrameMode;
+  videoZoom: number; // 1.0..2.5
+  videoOffsetX: number; // -100..100 %
+  videoOffsetY: number; // -100..100 %
+  faceHeadroomBias: number; // 0.2..0.55
+  showFaceGuide: boolean;
   // Right-side audio player UI chrome
   showPlayerControls: boolean;
   deviceLabel: string;
@@ -73,6 +82,12 @@ export const DEFAULT_SHORTS_TEMPLATE: ShortsTemplateConfig = {
   videoWidthRatio: 0.48,
   videoRadius: 4,
   videoFit: 'cover',
+  videoFrameMode: 'manual',
+  videoZoom: 1.0,
+  videoOffsetX: 0,
+  videoOffsetY: 0,
+  faceHeadroomBias: 0.38,
+  showFaceGuide: true,
   showPlayerControls: true,
   deviceLabel: 'AirPods',
   showAirplayIcon: true,

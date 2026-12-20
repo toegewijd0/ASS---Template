@@ -1,15 +1,20 @@
 import type { MediaFitMode, ShortsTemplateConfig } from '../types/template';
+import type { ParsedFaceTrack } from '../utils/faceFraming';
 
 interface ShortsTemplateInspectorProps {
   template: ShortsTemplateConfig;
+  faceTrack: ParsedFaceTrack | null;
   onChange: (patch: Partial<ShortsTemplateConfig>) => void;
   onReset: () => void;
+  onUploadFaceJson: () => void;
 }
 
 export function ShortsTemplateInspector({
   template,
+  faceTrack,
   onChange,
   onReset,
+  onUploadFaceJson,
 }: ShortsTemplateInspectorProps) {
   return (
     <aside
@@ -155,6 +160,112 @@ export function ShortsTemplateInspector({
               value={template.videoFit}
               onChange={(videoFit) => onChange({ videoFit })}
             />
+          </div>
+
+          <div className="border-t border-[#262A30] pt-3 space-y-3">
+            <div className="flex items-center justify-between gap-2 text-xs text-[#9AA2AE]">
+              <span>Framing mode</span>
+              <div className="inline-flex rounded border border-[#2E343D] bg-[#121417] p-0.5">
+                {([
+                  { id: 'manual', label: 'Manual' },
+                  { id: 'auto-face', label: 'Auto Face' },
+                ] as const).map((opt) => (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() => onChange({ videoFrameMode: opt.id })}
+                    className={`rounded px-2 py-0.5 text-[11px] font-medium transition-colors ${
+                      template.videoFrameMode === opt.id
+                        ? 'bg-[#E86A33]/20 text-[#F6B86B]'
+                        : 'text-[#8B939E] hover:text-[#E6E9ED]'
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <SliderRow
+              id="tpl-vid-zoom"
+              label="Video zoom"
+              value={template.videoZoom}
+              min={1}
+              max={2.5}
+              step={0.05}
+              display={`${template.videoZoom.toFixed(2)}×`}
+              onChange={(v) => onChange({ videoZoom: v })}
+            />
+
+            {template.videoFrameMode === 'manual' ? (
+              <>
+                <SliderRow
+                  id="tpl-vid-ox"
+                  label="Manual pan X"
+                  value={template.videoOffsetX}
+                  min={-100}
+                  max={100}
+                  step={2}
+                  display={`${template.videoOffsetX}%`}
+                  onChange={(v) => onChange({ videoOffsetX: v })}
+                />
+                <SliderRow
+                  id="tpl-vid-oy"
+                  label="Manual pan Y"
+                  value={template.videoOffsetY}
+                  min={-100}
+                  max={100}
+                  step={2}
+                  display={`${template.videoOffsetY}%`}
+                  onChange={(v) => onChange({ videoOffsetY: v })}
+                />
+              </>
+            ) : (
+              <div className="space-y-2.5 rounded-md border border-[#2E343D] bg-[#121417] p-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="min-w-0 text-[11px] text-[#A3ABB8]">
+                    {faceTrack ? (
+                      faceTrack.warning ? (
+                        <span className="text-[#F6B86B]">{faceTrack.warning}</span>
+                      ) : (
+                        <span>
+                          <strong className="text-[#E6E9ED]">{faceTrack.sourceName}</strong> ·{' '}
+                          {faceTrack.sceneCount} scenes ({faceTrack.targets.length} pts)
+                        </span>
+                      )
+                    ) : (
+                      <span>Load <span className="font-mono text-[#E6E9ED]">general_data.json</span> for scene-aware face tracking.</span>
+                    )}
+                  </div>
+                  <button
+                    type="button"
+                    onClick={onUploadFaceJson}
+                    className="shrink-0 rounded border border-[#323842] bg-[#1A1E24] px-2 py-1 text-[11px] font-medium text-[#E6E9ED] hover:bg-[#242A32]"
+                  >
+                    {faceTrack ? 'Replace' : 'Upload JSON'}
+                  </button>
+                </div>
+                <SliderRow
+                  id="tpl-headroom"
+                  label="Face vertical headroom"
+                  value={template.faceHeadroomBias}
+                  min={0.2}
+                  max={0.55}
+                  step={0.02}
+                  display={`${Math.round(template.faceHeadroomBias * 100)}%`}
+                  onChange={(v) => onChange({ faceHeadroomBias: v })}
+                />
+                <label className="flex cursor-pointer items-center justify-between text-[11px] text-[#9AA2AE]">
+                  <span>Show face target marker</span>
+                  <input
+                    type="checkbox"
+                    checked={template.showFaceGuide}
+                    onChange={(e) => onChange({ showFaceGuide: e.target.checked })}
+                    className="h-3.5 w-3.5 accent-[#E86A33]"
+                  />
+                </label>
+              </div>
+            )}
           </div>
         </div>
       </div>

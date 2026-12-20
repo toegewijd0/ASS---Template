@@ -6,6 +6,11 @@ import {
   type ShortsTemplateConfig,
 } from '../types/template';
 import { drawEqualizerAtOrigin, drawRoundedRectFill, drawRoundedRectPath } from '../utils/eqDraw';
+import {
+  computeVideoCropRect,
+  type ParsedFaceTrack,
+  resolveFaceTargetAtTime,
+} from '../utils/faceFraming';
 
 export interface MediaSourceHandle {
   type: 'image' | 'video';
@@ -24,6 +29,7 @@ interface ShortsTemplateCanvasProps {
   progressRatio: number;
   bgMedia: MediaSourceHandle | null;
   mainMedia: MediaSourceHandle | null;
+  faceTrack: ParsedFaceTrack | null;
   isPlaying: boolean;
   currentTime: number;
 }
@@ -237,6 +243,8 @@ function renderShortsScene(
   progressRatio: number,
   bgEl: HTMLImageElement | HTMLVideoElement | null,
   mainEl: HTMLImageElement | HTMLVideoElement | null,
+  faceTrack: ParsedFaceTrack | null,
+  currentTime: number,
   mode: 'preview' | 'overlay',
 ) {
   const { width, height } = tpl;
@@ -338,17 +346,55 @@ function renderShortsScene(
     if (hasMainDrawable && mainEl) {
       const mW = mainEl instanceof HTMLVideoElement ? mainEl.videoWidth : mainEl.naturalWidth;
       const mH = mainEl instanceof HTMLVideoElement ? mainEl.videoHeight : mainEl.naturalHeight;
-      drawFittedMedia(
-        ctx,
-        mainEl,
-        mW,
-        mH,
-        layout.video.x,
-        layout.video.y,
-        layout.video.w,
-        layout.video.h,
-        tpl.videoFit,
-      );
+      const activeTarget =
+        tpl.videoFrameMode === 'auto-face' ? resolveFaceTargetAtTime(faceTrack, currentTime) : null;
+      if (tpl.videoFit === 'contain') {
+        drawFittedMedia(
+          ctx,
+          mainEl,
+          mW,
+          mH,
+          layout.video.x,
+          layout.video.y,
+          layout.video.w,
+          layout.video.h,
+          'contain',
+        );
+      } else {
+        const crop = computeVideoCropRect({
+          srcW: mW,
+          srcH: mH,
+          dstW: layout.video.w,
+          dstH: layout.video.h,
+          zoom: tpl.videoZoom,
+          offsetXPercent: tpl.videoOffsetX,
+          offsetYPercent: tpl.videoOffsetY,
+          autoFaceTarget: activeTarget,
+          headroomBias: tpl.faceHeadroomBias,
+        });
+        ctx.drawImage(
+          mainEl,
+          crop.sx,
+          crop.sy,
+          crop.sw,
+          crop.sh,
+          layout.video.x,
+          layout.video.y,
+          layout.video.w,
+          layout.video.h,
+        );
+        if (mode === 'preview' && tpl.videoFrameMode === 'auto-face' && tpl.showFaceGuide && activeTarget) {
+          const fx = layout.video.x + ((activeTarget.cx * mW - crop.sx) / crop.sw) * layout.video.w;
+          const fy = layout.video.y + ((activeTarget.cy * mH - crop.sy) / crop.sh) * layout.video.h;
+          ctx.save();
+          ctx.strokeStyle = 'rgba(232, 106, 51, 0.85)';
+          ctx.lineWidth = 3;
+          ctx.beginPath();
+          ctx.arc(fx, fy, 18, 0, Math.PI * 2);
+          ctx.stroke();
+          ctx.restore();
+        }
+      }
     } else {
       // Studio placeholder for foreground speaker clip
       const ph = ctx.createLinearGradient(
@@ -555,7 +601,7 @@ function renderShortsScene(
 
 export const ShortsTemplateCanvas = forwardRef<ShortsTemplateCanvasHandle, ShortsTemplateCanvasProps>(
   function ShortsTemplateCanvas(
-    { template, eqConfig, frame, progressRatio, bgMedia, mainMedia, isPlaying, currentTime },
+    { template, eqConfig, frame, progressRatio, bgMedia, mainMedia, faceTrack, isPlaying, currentTime },
     ref,
   ) {
     const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -675,12 +721,14 @@ export const ShortsTemplateCanvas = forwardRef<ShortsTemplateCanvasHandle, Short
           progressRatio,
           bgElRef.current,
           mainElRef.current,
+          faceTrack,
+          currentTime,
           'preview',
         );
       };
       renderTickRef.current = doRender;
       doRender();
-    }, [template, eqConfig, frame, progressRatio]);
+    }, [template, eqConfig, frame, progressRatio, faceTrack, currentTime]);
 
     useImperativeHandle(ref, () => ({
       exportPng(mode: 'preview' | 'overlay') {
@@ -697,6 +745,8 @@ export const ShortsTemplateCanvas = forwardRef<ShortsTemplateCanvasHandle, Short
           progressRatio,
           bgElRef.current,
           mainElRef.current,
+          faceTrack,
+          currentTime,
           mode,
         );
         off.toBlob((blob) => {
