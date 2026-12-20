@@ -1,0 +1,6 @@
+{
+  "name": "ASS EQ Studio",
+  "description": "Generate frame-accurate audio equalizer Dialogue lines in Aegisub .ass format to paste directly into your video subtitles.",
+  "requestFramePermissions": [],
+  "majorCapabilities": []
+}
