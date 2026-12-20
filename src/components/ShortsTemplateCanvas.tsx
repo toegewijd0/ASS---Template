@@ -16,10 +16,20 @@ export interface MediaSourceHandle {
   type: 'image' | 'video';
   url: string;
   name: string;
+  file?: File;
+  fallbackImageUrl?: string;
+}
+
+export interface MediaDimensions {
+  width: number;
+  height: number;
+  duration?: number;
 }
 
 export interface ShortsTemplateCanvasHandle {
   exportPng: (mode: 'preview' | 'overlay') => void;
+  renderPngDataUrl: (mode: 'preview' | 'overlay') => string | null;
+  renderPngBlob: (mode: 'preview' | 'overlay') => Promise<Blob | null>;
 }
 
 interface ShortsTemplateCanvasProps {
@@ -32,6 +42,8 @@ interface ShortsTemplateCanvasProps {
   faceTrack: ParsedFaceTrack | null;
   isPlaying: boolean;
   currentTime: number;
+  onMediaMeta?: (slot: 'bg' | 'main', meta: MediaDimensions) => void;
+  onMediaError?: (slot: 'bg' | 'main', error: string) => void;
 }
 
 function hexToRgba(hex: string, alpha: number): string {
@@ -601,86 +613,154 @@ function renderShortsScene(
 
 export const ShortsTemplateCanvas = forwardRef<ShortsTemplateCanvasHandle, ShortsTemplateCanvasProps>(
   function ShortsTemplateCanvas(
-    { template, eqConfig, frame, progressRatio, bgMedia, mainMedia, faceTrack, isPlaying, currentTime },
+    {
+      template,
+      eqConfig,
+      frame,
+      progressRatio,
+      bgMedia,
+      mainMedia,
+      faceTrack,
+      isPlaying,
+      currentTime,
+      onMediaMeta,
+      onMediaError,
+    },
     ref,
   ) {
     const canvasRef = useRef<HTMLCanvasElement | null>(null);
     const bgElRef = useRef<HTMLImageElement | HTMLVideoElement | null>(null);
     const mainElRef = useRef<HTMLImageElement | HTMLVideoElement | null>(null);
     const renderTickRef = useRef<() => void>(() => undefined);
+    const onMediaMetaRef = useRef(onMediaMeta);
+    const onMediaErrorRef = useRef(onMediaError);
+    onMediaMetaRef.current = onMediaMeta;
+    onMediaErrorRef.current = onMediaError;
+    const currentTimeRef = useRef(currentTime);
+    currentTimeRef.current = currentTime;
+    const isPlayingRef = useRef(isPlaying);
+    isPlayingRef.current = isPlaying;
 
-    // Load/attach background media element
-    useEffect(() => {
-      if (!bgMedia) {
-        bgElRef.current = null;
+    const attachMediaElement = (
+      slot: 'bg' | 'main',
+      media: MediaSourceHandle | null,
+      targetRef: React.MutableRefObject<HTMLImageElement | HTMLVideoElement | null>,
+    ) => {
+      if (!media) {
+        targetRef.current = null;
         renderTickRef.current();
-        return;
+        return undefined;
       }
-      if (bgMedia.type === 'image') {
+
+      const activeUrl = media.fallbackImageUrl || media.url;
+      const useImage = media.type === 'image' || Boolean(media.fallbackImageUrl);
+
+      if (useImage) {
         const img = new Image();
-        img.crossOrigin = 'anonymous';
+        if (!activeUrl.startsWith('blob:') && !activeUrl.startsWith('data:')) {
+          img.crossOrigin = 'anonymous';
+        }
         img.onload = () => {
-          bgElRef.current = img;
+          targetRef.current = img;
+          onMediaMetaRef.current?.(slot, {
+            width: img.naturalWidth,
+            height: img.naturalHeight,
+          });
           renderTickRef.current();
         };
-        img.src = bgMedia.url;
+        img.onerror = () => {
+          onMediaErrorRef.current?.(slot, `Could not load image "${media.name}".`);
+        };
+        img.src = activeUrl;
         return () => {
-          bgElRef.current = null;
+          img.onload = null;
+          img.onerror = null;
+          targetRef.current = null;
         };
       }
+
       const vid = document.createElement('video');
-      vid.src = bgMedia.url;
       vid.muted = true;
       vid.loop = true;
       vid.playsInline = true;
-      vid.crossOrigin = 'anonymous';
-      vid.onloadeddata = () => {
-        bgElRef.current = vid;
-        renderTickRef.current();
+      vid.preload = 'auto';
+      if (!activeUrl.startsWith('blob:')) {
+        vid.crossOrigin = 'anonymous';
+      }
+
+      let disposed = false;
+      const notifyMeta = () => {
+        if (disposed || vid.videoWidth <= 0) return;
+        onMediaMetaRef.current?.(slot, {
+          width: vid.videoWidth,
+          height: vid.videoHeight,
+          duration: Number.isFinite(vid.duration) ? vid.duration : undefined,
+        });
       };
-      bgElRef.current = vid;
+
+      const paintIfReady = () => {
+        if (disposed) return;
+        targetRef.current = vid;
+        if (vid.readyState >= 2 && vid.videoWidth > 0) {
+          notifyMeta();
+          renderTickRef.current();
+        }
+      };
+
+      vid.onloadedmetadata = () => {
+        if (disposed) return;
+        notifyMeta();
+        if (Number.isFinite(vid.duration) && vid.duration > 0) {
+          const t = isPlayingRef.current
+            ? currentTimeRef.current % vid.duration
+            : Math.min(vid.duration - 0.05, Math.max(0.05, currentTimeRef.current % vid.duration));
+          try {
+            vid.currentTime = t;
+          } catch {
+            // ignore seek errors before buffered
+          }
+        }
+        if (isPlayingRef.current) {
+          vid.play().catch(() => undefined);
+        }
+      };
+      vid.onloadeddata = paintIfReady;
+      vid.oncanplay = paintIfReady;
+      vid.onseeked = paintIfReady;
+      vid.onerror = () => {
+        if (disposed) return;
+        onMediaErrorRef.current?.(
+          slot,
+          `Browser cannot decode video "${media.name}" natively — trying FFmpeg preview frame…`,
+        );
+      };
+
+      vid.src = activeUrl;
+      vid.load();
+      targetRef.current = vid;
+
       return () => {
+        disposed = true;
+        vid.onloadedmetadata = null;
+        vid.onloadeddata = null;
+        vid.oncanplay = null;
+        vid.onseeked = null;
+        vid.onerror = null;
         vid.pause();
-        vid.src = '';
-        bgElRef.current = null;
+        vid.removeAttribute('src');
+        vid.load();
+        targetRef.current = null;
       };
+    };
+
+    // Load/attach background media element
+    useEffect(() => {
+      return attachMediaElement('bg', bgMedia, bgElRef);
     }, [bgMedia]);
 
     // Load/attach foreground video/image element
     useEffect(() => {
-      if (!mainMedia) {
-        mainElRef.current = null;
-        renderTickRef.current();
-        return;
-      }
-      if (mainMedia.type === 'image') {
-        const img = new Image();
-        img.crossOrigin = 'anonymous';
-        img.onload = () => {
-          mainElRef.current = img;
-          renderTickRef.current();
-        };
-        img.src = mainMedia.url;
-        return () => {
-          mainElRef.current = null;
-        };
-      }
-      const vid = document.createElement('video');
-      vid.src = mainMedia.url;
-      vid.muted = true;
-      vid.loop = true;
-      vid.playsInline = true;
-      vid.crossOrigin = 'anonymous';
-      vid.onloadeddata = () => {
-        mainElRef.current = vid;
-        renderTickRef.current();
-      };
-      mainElRef.current = vid;
-      return () => {
-        vid.pause();
-        vid.src = '';
-        mainElRef.current = null;
-      };
+      return attachMediaElement('main', mainMedia, mainElRef);
     }, [mainMedia]);
 
     // Keep videos synced to play state / scrubber
@@ -692,15 +772,31 @@ export const ShortsTemplateCanvas = forwardRef<ShortsTemplateCanvasHandle, Short
           } else {
             el.pause();
             if (el.duration && Number.isFinite(el.duration) && el.readyState >= 1) {
-              const target = currentTime % el.duration;
-              if (Math.abs(el.currentTime - target) > 0.15) {
-                el.currentTime = target;
+              const target = Math.max(0, Math.min(el.duration - 0.02, currentTime % el.duration));
+              if (Math.abs(el.currentTime - target) > 0.08) {
+                try {
+                  el.currentTime = target;
+                } catch {
+                  // ignore transient seek rejection
+                }
               }
             }
           }
         }
       }
     }, [isPlaying, currentTime]);
+
+    // Keep repainting smoothly while either <video> is actively playing
+    useEffect(() => {
+      if (!isPlaying) return;
+      let raf = 0;
+      const pump = () => {
+        renderTickRef.current();
+        raf = requestAnimationFrame(pump);
+      };
+      raf = requestAnimationFrame(pump);
+      return () => cancelAnimationFrame(raf);
+    }, [isPlaying]);
 
     // Main render callback
     useEffect(() => {
@@ -728,27 +824,33 @@ export const ShortsTemplateCanvas = forwardRef<ShortsTemplateCanvasHandle, Short
       };
       renderTickRef.current = doRender;
       doRender();
-    }, [template, eqConfig, frame, progressRatio, faceTrack, currentTime]);
+    }, [template, eqConfig, frame, progressRatio, faceTrack, currentTime, bgMedia, mainMedia]);
+
+    const renderOffscreen = (mode: 'preview' | 'overlay'): HTMLCanvasElement | null => {
+      const off = document.createElement('canvas');
+      off.width = template.width;
+      off.height = template.height;
+      const ctx = off.getContext('2d');
+      if (!ctx) return null;
+      renderShortsScene(
+        ctx,
+        template,
+        eqConfig,
+        frame,
+        progressRatio,
+        bgElRef.current,
+        mainElRef.current,
+        faceTrack,
+        currentTime,
+        mode,
+      );
+      return off;
+    };
 
     useImperativeHandle(ref, () => ({
       exportPng(mode: 'preview' | 'overlay') {
-        const off = document.createElement('canvas');
-        off.width = template.width;
-        off.height = template.height;
-        const ctx = off.getContext('2d');
-        if (!ctx) return;
-        renderShortsScene(
-          ctx,
-          template,
-          eqConfig,
-          frame,
-          progressRatio,
-          bgElRef.current,
-          mainElRef.current,
-          faceTrack,
-          currentTime,
-          mode,
-        );
+        const off = renderOffscreen(mode);
+        if (!off) return;
         off.toBlob((blob) => {
           if (!blob) return;
           const url = URL.createObjectURL(blob);
@@ -763,6 +865,18 @@ export const ShortsTemplateCanvas = forwardRef<ShortsTemplateCanvasHandle, Short
           document.body.removeChild(a);
           window.setTimeout(() => URL.revokeObjectURL(url), 1500);
         }, 'image/png');
+      },
+      renderPngDataUrl(mode: 'preview' | 'overlay') {
+        const off = renderOffscreen(mode);
+        if (!off) return null;
+        return off.toDataURL('image/png');
+      },
+      renderPngBlob(mode: 'preview' | 'overlay') {
+        const off = renderOffscreen(mode);
+        if (!off) return Promise.resolve(null);
+        return new Promise<Blob | null>((resolve) => {
+          off.toBlob((blob) => resolve(blob), 'image/png');
+        });
       },
     }));
 

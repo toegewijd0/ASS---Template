@@ -54,7 +54,7 @@ function createDemoPcm(): LoadedPcm {
 
 function isLikelyVideoFile(file: File): boolean {
   if (file.type.startsWith('video/')) return true;
-  return /\.(mp4|mkv|mov|webm|avi|flv|wmv|m4v|ts|mts)$/i.test(file.name);
+  return /\.(mp4|mkv|mov|webm|avi|flv|wmv|m4v|ts|mts|m2ts|mpg|mpeg|3gp|ogv|vob|asf)$/i.test(file.name);
 }
 
 export default function App() {
@@ -300,6 +300,23 @@ export default function App() {
     });
   }, []);
 
+  const requestServerAudioExtract = useCallback(async (file: File, previewWav: boolean) => {
+    const form = new FormData();
+    form.append('media', file);
+    const resp = await fetch(`/api/extract-audio${previewWav ? '?previewWav=1' : ''}`, {
+      method: 'POST',
+      body: form,
+    });
+    if (!resp.ok) {
+      const payload = await resp.json().catch(() => ({ error: 'FFmpeg extraction failed.' }));
+      throw new Error(payload.error || 'FFmpeg extraction failed.');
+    }
+    const codec = resp.headers.get('X-Extracted-Codec') || 'audio';
+    const method = resp.headers.get('X-FFmpeg-Method') || 'ffmpeg -vn -c:a copy';
+    const buf = await resp.arrayBuffer();
+    return { buf, codec, method };
+  }, []);
+
   const handleUploadFile = useCallback(
     async (file: File) => {
       stopAudioPlayback();
@@ -309,43 +326,68 @@ export default function App() {
 
       try {
         if (isLikelyVideoFile(file)) {
-          // Extract audio losslessly using server-side FFmpeg (-vn -c:a copy)
+          // 1. Extract audio losslessly using server-side FFmpeg (-vn -c:a copy)
           setStatusMessage(`Extracting audio stream from "${file.name}" with ffmpeg -c:a copy…`);
-          const form = new FormData();
-          form.append('media', file);
-          const resp = await fetch('/api/extract-audio', { method: 'POST', body: form });
-          if (!resp.ok) {
-            const payload = await resp.json().catch(() => ({ error: 'FFmpeg extraction failed.' }));
-            throw new Error(payload.error || 'FFmpeg extraction failed.');
+          const first = await requestServerAudioExtract(file, false);
+          let decodedMeta: { duration: number; defaultEnd: number };
+          let usedMethod = first.method;
+          try {
+            decodedMeta = await decodeArrayBufferToPcm(first.buf, {
+              name: file.name,
+              extractedCodec: first.codec,
+              sourceMethod: 'ffmpeg-copy',
+            });
+          } catch {
+            // Browser cannot natively decode codecs like AC3/EAC3/DTS/MKA — retry with temp WAV decode after -c:a copy
+            setStatusMessage(
+              `Browser cannot decode "${first.codec}" directly — decoding temp WAV from FFmpeg copy…`,
+            );
+            const fallback = await requestServerAudioExtract(file, true);
+            usedMethod = fallback.method;
+            decodedMeta = await decodeArrayBufferToPcm(fallback.buf, {
+              name: file.name,
+              extractedCodec: fallback.codec,
+              sourceMethod: 'ffmpeg-copy',
+            });
           }
-          const codec = resp.headers.get('X-Extracted-Codec') || 'audio';
-          const extractedBuf = await resp.arrayBuffer();
-          const decodedMeta = await decodeArrayBufferToPcm(extractedBuf, {
-            name: file.name,
-            extractedCodec: codec,
-            sourceMethod: 'ffmpeg-copy',
-          });
           const rangeNote =
             decodedMeta.duration > 20
               ? ` Export range set to 0–${decodedMeta.defaultEnd}s of ${decodedMeta.duration.toFixed(1)}s (adjust Export end below if needed).`
               : '';
           setStatusMessage(
-            `Extracted "${codec}" from "${file.name}" with ffmpeg -vn -c:a copy.${rangeNote}`,
+            `Extracted "${first.codec}" from "${file.name}" via ${usedMethod}.${rangeNote}`,
           );
           return;
         }
 
-        // Standard audio file: decode directly in browser
+        // Standard audio file: decode directly in browser first, fall back to FFmpeg if browser rejects it
         const arrayBuf = await file.arrayBuffer();
-        const decodedMeta = await decodeArrayBufferToPcm(arrayBuf, {
-          name: file.name,
-          sourceMethod: 'local',
-        });
-        const rangeNote =
-          decodedMeta.duration > 20
-            ? ` Export range set to 0–${decodedMeta.defaultEnd}s of ${decodedMeta.duration.toFixed(1)}s (adjust Export end below if needed).`
-            : '';
-        setStatusMessage(`Loaded "${file.name}" (${decodedMeta.duration.toFixed(1)}s).${rangeNote}`);
+        try {
+          const decodedMeta = await decodeArrayBufferToPcm(arrayBuf, {
+            name: file.name,
+            sourceMethod: 'local',
+          });
+          const rangeNote =
+            decodedMeta.duration > 20
+              ? ` Export range set to 0–${decodedMeta.defaultEnd}s of ${decodedMeta.duration.toFixed(1)}s (adjust Export end below if needed).`
+              : '';
+          setStatusMessage(`Loaded "${file.name}" (${decodedMeta.duration.toFixed(1)}s).${rangeNote}`);
+        } catch {
+          setStatusMessage(`Browser could not decode "${file.name}" — trying FFmpeg extraction…`);
+          const extracted = await requestServerAudioExtract(file, true);
+          const decodedMeta = await decodeArrayBufferToPcm(extracted.buf, {
+            name: file.name,
+            extractedCodec: extracted.codec,
+            sourceMethod: 'ffmpeg-copy',
+          });
+          const rangeNote =
+            decodedMeta.duration > 20
+              ? ` Export range set to 0–${decodedMeta.defaultEnd}s of ${decodedMeta.duration.toFixed(1)}s.`
+              : '';
+          setStatusMessage(
+            `Extracted "${extracted.codec}" from "${file.name}" via ${extracted.method}.${rangeNote}`,
+          );
+        }
       } catch (err) {
         setStatusMessage(null);
         setErrorMessage(
@@ -357,7 +399,7 @@ export default function App() {
         setIsDecoding(false);
       }
     },
-    [stopAudioPlayback, decodeArrayBufferToPcm],
+    [stopAudioPlayback, decodeArrayBufferToPcm, requestServerAudioExtract],
   );
 
   const handleImportUrl = useCallback(
@@ -434,7 +476,7 @@ export default function App() {
     window.setTimeout(() => URL.revokeObjectURL(url), 1500);
   }, [frames, config, pcm.summary.name]);
 
-  const handleDownloadShortsEqAss = useCallback(() => {
+  const buildShortsEqAss = useCallback(() => {
     const sc = template.eqScale;
     const shortsEqConfig: EqualizerConfig = {
       ...config,
@@ -448,7 +490,11 @@ export default function App() {
       minHeight: Math.max(2, Math.round(config.minHeight * sc)),
       radialInnerRadius: Math.max(40, Math.round(config.radialInnerRadius * sc)),
     };
-    const freshAss = generateAssDocument(frames, shortsEqConfig, pcm.summary.name);
+    return generateAssDocument(frames, shortsEqConfig, pcm.summary.name);
+  }, [frames, config, template, pcm.summary.name]);
+
+  const handleDownloadShortsEqAss = useCallback(() => {
+    const freshAss = buildShortsEqAss();
     const blob = new Blob([freshAss.fullAss], { type: 'text/plain;charset=utf-8' });
     const url = URL.createObjectURL(blob);
     const baseName = pcm.summary.name.replace(/\.[^.]+$/, '').replace(/[^a-zA-Z0-9_-]+/g, '_');
@@ -459,7 +505,7 @@ export default function App() {
     a.click();
     document.body.removeChild(a);
     window.setTimeout(() => URL.revokeObjectURL(url), 1500);
-  }, [frames, config, template, pcm.summary.name]);
+  }, [buildShortsEqAss, pcm.summary.name, template.width, template.height]);
 
   return (
     <div className="min-h-screen bg-[#111315] text-[#E6E9ED]">
@@ -553,11 +599,17 @@ export default function App() {
             currentTime={currentTime}
             duration={pcm.duration}
             isPlaying={isPlaying}
+            isDecoding={isDecoding}
+            audioSummary={pcm.summary}
+            statusMessage={statusMessage}
+            errorMessage={errorMessage}
             onTogglePlay={handleTogglePlay}
+            onSeek={handleSeek}
             onTemplateChange={(patch) => setTemplate((prev) => ({ ...prev, ...patch }))}
             onResetTemplate={() => setTemplate(DEFAULT_SHORTS_TEMPLATE)}
             onExtractAudioFromVideo={handleUploadFile}
             onDownloadShortsEqAss={handleDownloadShortsEqAss}
+            getShortsEqAssText={() => buildShortsEqAss().fullAss}
             onOpenColabTab={() => setActiveTab('colab')}
           />
         )}
