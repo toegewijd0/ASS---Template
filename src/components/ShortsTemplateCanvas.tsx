@@ -1,4 +1,4 @@
-import { useEffect, useImperativeHandle, useRef, forwardRef } from 'react';
+import { useEffect, useImperativeHandle, useMemo, useRef, forwardRef } from 'react';
 import type { EqualizerConfig, SpectrumFrame } from '../types/equalizer';
 import {
   computeShortsCardLayout,
@@ -7,10 +7,20 @@ import {
 } from '../types/template';
 import { drawEqualizerAtOrigin, drawRoundedRectFill, drawRoundedRectPath } from '../utils/eqDraw';
 import {
+  computeAdaptiveFaceZoom,
   computeVideoCropRect,
+  getBaselineFaceHeight,
   type ParsedFaceTrack,
   resolveFaceTargetAtTime,
 } from '../utils/faceFraming';
+import { drawMotionBackground } from '../utils/motionBackgrounds';
+import {
+  drawAssSubtitlesAtTime,
+  parseAssForPreview,
+  type ParsedPreviewSubtitleDoc,
+} from '../utils/assSubtitlePreview';
+import type { VideoStyleBlueprint } from '../types/videoStyle';
+import { renderVhsBlueprintScene } from '../utils/vhsSceneRenderer';
 
 export interface MediaSourceHandle {
   type: 'image' | 'video';
@@ -30,6 +40,7 @@ export interface ShortsTemplateCanvasHandle {
   exportPng: (mode: 'preview' | 'overlay') => void;
   renderPngDataUrl: (mode: 'preview' | 'overlay') => string | null;
   renderPngBlob: (mode: 'preview' | 'overlay') => Promise<Blob | null>;
+  renderBgFrameBlob: () => Promise<Blob | null>;
 }
 
 interface ShortsTemplateCanvasProps {
@@ -42,6 +53,10 @@ interface ShortsTemplateCanvasProps {
   faceTrack: ParsedFaceTrack | null;
   isPlaying: boolean;
   currentTime: number;
+  effectiveDuration?: number;
+  videoStyle?: VideoStyleBlueprint | null;
+  finalizedSubtitleAss?: string | null;
+  subtitleFontRevision?: number;
   onMediaMeta?: (slot: 'bg' | 'main', meta: MediaDimensions) => void;
   onMediaError?: (slot: 'bg' | 'main', error: string) => void;
 }
@@ -247,6 +262,44 @@ function drawSpeakerIcon(
   ctx.restore();
 }
 
+function computeAudioEnergy(frame: SpectrumFrame | null): number {
+  if (!frame || frame.values.length === 0) return 0;
+  // Emphasize low-mid kick/voice bands for gentle atmospheric pulse
+  const count = Math.min(12, frame.values.length);
+  let sum = 0;
+  for (let i = 0; i < count; i++) sum += frame.values[i];
+  return Math.max(0, Math.min(1, sum / count));
+}
+
+function drawActiveBackdrop(
+  ctx: CanvasRenderingContext2D,
+  tpl: ShortsTemplateConfig,
+  bgEl: HTMLImageElement | HTMLVideoElement | null,
+  hasBgDrawable: boolean,
+  bgSrcW: number,
+  bgSrcH: number,
+  motionTimeSec: number,
+  audioEnergy: number,
+) {
+  const { width, height } = tpl;
+  if (tpl.bgMode === 'custom' && hasBgDrawable && bgEl) {
+    drawFittedMedia(ctx, bgEl, bgSrcW, bgSrcH, 0, 0, width, height, tpl.bgFit);
+  } else if (tpl.bgMode === 'motion') {
+    drawMotionBackground(ctx, width, height, motionTimeSec, {
+      style: tpl.motionBgStyle,
+      baseColor: tpl.motionBgBaseColor,
+      accentColor: tpl.motionBgAccentColor,
+      speed: tpl.motionBgSpeed,
+      intensity: tpl.motionBgIntensity,
+      audioEnergy: tpl.motionBgAudioReactive ? audioEnergy : 0,
+    });
+  } else if (tpl.bgMode === 'default' || !hasBgDrawable) {
+    drawDefaultBackdrop(ctx, width, height);
+  } else if (bgEl) {
+    drawFittedMedia(ctx, bgEl, bgSrcW, bgSrcH, 0, 0, width, height, tpl.bgFit);
+  }
+}
+
 function renderShortsScene(
   ctx: CanvasRenderingContext2D,
   tpl: ShortsTemplateConfig,
@@ -257,31 +310,31 @@ function renderShortsScene(
   mainEl: HTMLImageElement | HTMLVideoElement | null,
   faceTrack: ParsedFaceTrack | null,
   currentTime: number,
+  motionTimeSec: number,
   mode: 'preview' | 'overlay',
+  subtitleDoc: ParsedPreviewSubtitleDoc | null = null,
 ) {
   const { width, height } = tpl;
   const layout = computeShortsCardLayout(tpl);
+  const audioEnergy = computeAudioEnergy(frame);
 
   ctx.clearRect(0, 0, width, height);
 
-  const hasBgDrawable =
+  const hasBgDrawable = Boolean(
     bgEl &&
-    ((bgEl instanceof HTMLImageElement && bgEl.complete && bgEl.naturalWidth > 0) ||
-      (bgEl instanceof HTMLVideoElement && bgEl.readyState >= 2 && bgEl.videoWidth > 0));
+      ((bgEl instanceof HTMLImageElement && bgEl.complete && bgEl.naturalWidth > 0) ||
+        (bgEl instanceof HTMLVideoElement && bgEl.readyState >= 2 && bgEl.videoWidth > 0)),
+  );
   const bgSrcW = bgEl instanceof HTMLVideoElement ? bgEl.videoWidth : bgEl?.naturalWidth ?? 0;
   const bgSrcH = bgEl instanceof HTMLVideoElement ? bgEl.videoHeight : bgEl?.naturalHeight ?? 0;
 
   if (mode === 'preview') {
-    // 1. Background image/video or default atmospheric backdrop
+    // 1. Background: motion graphics, custom image/video, or default atmospheric backdrop
     ctx.save();
-    if (tpl.bgBlur > 0) {
+    if (tpl.bgMode === 'custom' && tpl.bgBlur > 0) {
       ctx.filter = `blur(${tpl.bgBlur}px)`;
     }
-    if (hasBgDrawable && bgEl) {
-      drawFittedMedia(ctx, bgEl, bgSrcW, bgSrcH, 0, 0, width, height, tpl.bgFit);
-    } else {
-      drawDefaultBackdrop(ctx, width, height);
-    }
+    drawActiveBackdrop(ctx, tpl, bgEl, hasBgDrawable, bgSrcW, bgSrcH, motionTimeSec, audioEnergy);
     ctx.restore();
 
     if (tpl.bgDim > 0) {
@@ -296,14 +349,25 @@ function renderShortsScene(
   ctx.clip();
 
   if (mode === 'preview' && tpl.cardBlur > 0) {
-    ctx.save();
-    ctx.filter = `blur(${tpl.cardBlur}px)`;
-    if (hasBgDrawable && bgEl) {
-      drawFittedMedia(ctx, bgEl, bgSrcW, bgSrcH, 0, 0, width, height, tpl.bgFit);
+    if (tpl.bgMode === 'motion') {
+      // Motion backgrounds are already smooth atmospheric gradients; use a subtle frosted highlight instead of blurring twice per frame
+      const frost = ctx.createLinearGradient(
+        layout.card.x,
+        layout.card.y,
+        layout.card.x,
+        layout.card.y + layout.card.h,
+      );
+      const blurStrength = Math.min(1, tpl.cardBlur / 45);
+      frost.addColorStop(0, `rgba(255, 255, 255, ${(0.08 + blurStrength * 0.1).toFixed(3)})`);
+      frost.addColorStop(1, `rgba(255, 255, 255, ${(0.02 + blurStrength * 0.04).toFixed(3)})`);
+      ctx.fillStyle = frost;
+      ctx.fillRect(layout.card.x, layout.card.y, layout.card.w, layout.card.h);
     } else {
-      drawDefaultBackdrop(ctx, width, height);
+      ctx.save();
+      ctx.filter = `blur(${tpl.cardBlur}px)`;
+      drawActiveBackdrop(ctx, tpl, bgEl, hasBgDrawable, bgSrcW, bgSrcH, motionTimeSec, audioEnergy);
+      ctx.restore();
     }
-    ctx.restore();
     if (tpl.bgDim > 0) {
       ctx.fillStyle = `rgba(0, 0, 0, ${Math.min(0.85, tpl.bgDim * 0.65)})`;
       ctx.fillRect(layout.card.x, layout.card.y, layout.card.w, layout.card.h);
@@ -360,6 +424,22 @@ function renderShortsScene(
       const mH = mainEl instanceof HTMLVideoElement ? mainEl.videoHeight : mainEl.naturalHeight;
       const activeTarget =
         tpl.videoFrameMode === 'auto-face' ? resolveFaceTargetAtTime(faceTrack, currentTime) : null;
+      const baselineFh =
+        tpl.videoFrameMode === 'auto-face' ? getBaselineFaceHeight(faceTrack) : null;
+      const adaptiveResult =
+        tpl.videoFrameMode === 'auto-face' && activeTarget
+          ? computeAdaptiveFaceZoom({
+              target: activeTarget,
+              baselineFaceHeight: baselineFh,
+              baseZoom: tpl.videoZoom,
+              autoScaleMatch: tpl.autoFaceScaleMatch,
+              scaleMode: tpl.faceScaleMode,
+              targetHeightRatio: tpl.faceTargetHeightRatio,
+              minZoom: tpl.faceMinZoom,
+              maxZoom: tpl.faceMaxZoom,
+              sensitivity: tpl.faceScaleSensitivity,
+            })
+          : null;
       if (tpl.videoFit === 'contain') {
         drawFittedMedia(
           ctx,
@@ -379,6 +459,7 @@ function renderShortsScene(
           dstW: layout.video.w,
           dstH: layout.video.h,
           zoom: tpl.videoZoom,
+          effectiveZoom: adaptiveResult?.zoom,
           offsetXPercent: tpl.videoOffsetX,
           offsetYPercent: tpl.videoOffsetY,
           autoFaceTarget: activeTarget,
@@ -399,11 +480,36 @@ function renderShortsScene(
           const fx = layout.video.x + ((activeTarget.cx * mW - crop.sx) / crop.sw) * layout.video.w;
           const fy = layout.video.y + ((activeTarget.cy * mH - crop.sy) / crop.sh) * layout.video.h;
           ctx.save();
-          ctx.strokeStyle = 'rgba(232, 106, 51, 0.85)';
+          if (activeTarget.fw && activeTarget.fh) {
+            const bw = ((activeTarget.fw * mW) / crop.sw) * layout.video.w;
+            const bh = ((activeTarget.fh * mH) / crop.sh) * layout.video.h;
+            ctx.strokeStyle = 'rgba(246, 184, 107, 0.72)';
+            ctx.lineWidth = 2;
+            ctx.setLineDash([6, 4]);
+            ctx.strokeRect(fx - bw / 2, fy - bh / 2, bw, bh);
+            ctx.setLineDash([]);
+          }
+          ctx.strokeStyle = 'rgba(232, 106, 51, 0.9)';
           ctx.lineWidth = 3;
           ctx.beginPath();
-          ctx.arc(fx, fy, 18, 0, Math.PI * 2);
+          ctx.arc(fx, fy, 14, 0, Math.PI * 2);
           ctx.stroke();
+          if (adaptiveResult) {
+            const badgeText =
+              tpl.autoFaceScaleMatch && adaptiveResult.detectedFh
+                ? `S${activeTarget.sceneIndex + 1} · scale ${adaptiveResult.scaleRatio.toFixed(2)}× → ${adaptiveResult.zoom.toFixed(2)}×`
+                : `S${activeTarget.sceneIndex + 1} · ${adaptiveResult.zoom.toFixed(2)}×`;
+            ctx.font = '600 16px "JetBrains Mono", monospace';
+            const tw = ctx.measureText(badgeText).width;
+            const bx = Math.max(layout.video.x + 8, Math.min(layout.video.x + layout.video.w - tw - 20, layout.video.x + 10));
+            const by = layout.video.y + 10;
+            ctx.fillStyle = 'rgba(17, 19, 21, 0.82)';
+            drawRoundedRectFill(ctx, bx, by, tw + 16, 26, 6);
+            ctx.fillStyle = '#F6B86B';
+            ctx.textAlign = 'left';
+            ctx.textBaseline = 'middle';
+            ctx.fillText(badgeText, bx + 8, by + 13);
+          }
           ctx.restore();
         }
       }
@@ -580,10 +686,15 @@ function renderShortsScene(
   // 6. Live Equalizer (preview mode renders live FFT; overlay PNG omits animated bars because they go in .ass!)
   if (mode === 'preview' && tpl.showEqualizer) {
     ctx.save();
-    ctx.translate(width / 2, tpl.eqY);
+    ctx.translate(width / 2 + tpl.eqXOffset, tpl.eqY);
     ctx.scale(tpl.eqScale, tpl.eqScale);
     drawEqualizerAtOrigin(ctx, eqConfig, frame);
     ctx.restore();
+  }
+
+  // 6b. Live Finalized Subtitles (.ass preview — never baked into transparent overlay PNG!)
+  if (mode === 'preview' && subtitleDoc) {
+    drawAssSubtitlesAtTime(ctx, subtitleDoc, currentTime, width, height);
   }
 
   // 7. Handle / Watermark text
@@ -623,11 +734,19 @@ export const ShortsTemplateCanvas = forwardRef<ShortsTemplateCanvasHandle, Short
       faceTrack,
       isPlaying,
       currentTime,
+      effectiveDuration = 12,
+      videoStyle,
+      finalizedSubtitleAss,
+      subtitleFontRevision,
       onMediaMeta,
       onMediaError,
     },
     ref,
   ) {
+    const parsedSubDoc = useMemo(
+      () => (finalizedSubtitleAss ? parseAssForPreview(finalizedSubtitleAss) : null),
+      [finalizedSubtitleAss],
+    );
     const canvasRef = useRef<HTMLCanvasElement | null>(null);
     const bgElRef = useRef<HTMLImageElement | HTMLVideoElement | null>(null);
     const mainElRef = useRef<HTMLImageElement | HTMLVideoElement | null>(null);
@@ -786,6 +905,29 @@ export const ShortsTemplateCanvas = forwardRef<ShortsTemplateCanvasHandle, Short
       }
     }, [isPlaying, currentTime]);
 
+    // Ambient clock for smooth procedural motion graphics animation (~20fps preview cap)
+    const motionTimeRef = useRef(1.5);
+    useEffect(() => {
+      if (template.bgMode !== 'motion') return;
+      if (videoStyle?.rendererKind === 'vhs-grunge' && !isPlaying) return;
+      let raf = 0;
+      let lastPerf = performance.now();
+      let accum = 0;
+      const tick = (now: number) => {
+        const dt = Math.min(0.1, (now - lastPerf) / 1000);
+        lastPerf = now;
+        motionTimeRef.current += dt;
+        accum += dt;
+        if (accum >= 1 / 20) {
+          accum = 0;
+          renderTickRef.current();
+        }
+        raf = requestAnimationFrame(tick);
+      };
+      raf = requestAnimationFrame(tick);
+      return () => cancelAnimationFrame(raf);
+    }, [template.bgMode, videoStyle?.rendererKind, isPlaying]);
+
     // Keep repainting smoothly while either <video> is actively playing
     useEffect(() => {
       if (!isPlaying) return;
@@ -798,17 +940,92 @@ export const ShortsTemplateCanvas = forwardRef<ShortsTemplateCanvasHandle, Short
       return () => cancelAnimationFrame(raf);
     }, [isPlaying]);
 
-    // Main render callback
+    // Main render callback (uses 0.5x internal preview resolution for smooth 60fps UI; exports stay full 1080x1920)
     useEffect(() => {
       const doRender = () => {
         const canvas = canvasRef.current;
         if (!canvas) return;
         const ctx = canvas.getContext('2d');
         if (!ctx) return;
-        if (canvas.width !== template.width || canvas.height !== template.height) {
-          canvas.width = template.width;
-          canvas.height = template.height;
+        const previewScale = 0.5;
+        const pw = Math.round(template.width * previewScale);
+        const ph = Math.round(template.height * previewScale);
+        if (canvas.width !== pw || canvas.height !== ph) {
+          canvas.width = pw;
+          canvas.height = ph;
         }
+        ctx.save();
+        ctx.setTransform(previewScale, 0, 0, previewScale, 0, 0);
+        if (videoStyle && videoStyle.rendererKind === 'vhs-grunge') {
+          renderVhsBlueprintScene({
+            ctx,
+            tpl: template,
+            blueprint: videoStyle,
+            eqConfig,
+            frame,
+            mainEl: mainElRef.current,
+            faceTrack,
+            currentTime,
+            effectiveDuration,
+            mode: 'preview',
+            subtitleDoc: parsedSubDoc,
+          });
+        } else {
+          renderShortsScene(
+            ctx,
+            template,
+            eqConfig,
+            frame,
+            progressRatio,
+            bgElRef.current,
+            mainElRef.current,
+            faceTrack,
+            currentTime,
+            motionTimeRef.current,
+            'preview',
+            parsedSubDoc,
+          );
+        }
+        ctx.restore();
+      };
+      renderTickRef.current = doRender;
+      doRender();
+    }, [
+      template,
+      eqConfig,
+      frame,
+      progressRatio,
+      faceTrack,
+      currentTime,
+      effectiveDuration,
+      videoStyle,
+      bgMedia,
+      mainMedia,
+      parsedSubDoc,
+      subtitleFontRevision,
+    ]);
+
+    const renderOffscreen = (mode: 'preview' | 'overlay'): HTMLCanvasElement | null => {
+      const off = document.createElement('canvas');
+      off.width = template.width;
+      off.height = template.height;
+      const ctx = off.getContext('2d');
+      if (!ctx) return null;
+      if (videoStyle && videoStyle.rendererKind === 'vhs-grunge') {
+        renderVhsBlueprintScene({
+          ctx,
+          tpl: template,
+          blueprint: videoStyle,
+          eqConfig,
+          frame,
+          mainEl: mainElRef.current,
+          faceTrack,
+          currentTime,
+          effectiveDuration,
+          mode,
+          subtitleDoc: mode === 'preview' ? parsedSubDoc : null,
+        });
+      } else {
         renderShortsScene(
           ctx,
           template,
@@ -819,31 +1036,11 @@ export const ShortsTemplateCanvas = forwardRef<ShortsTemplateCanvasHandle, Short
           mainElRef.current,
           faceTrack,
           currentTime,
-          'preview',
+          motionTimeRef.current,
+          mode,
+          mode === 'preview' ? parsedSubDoc : null,
         );
-      };
-      renderTickRef.current = doRender;
-      doRender();
-    }, [template, eqConfig, frame, progressRatio, faceTrack, currentTime, bgMedia, mainMedia]);
-
-    const renderOffscreen = (mode: 'preview' | 'overlay'): HTMLCanvasElement | null => {
-      const off = document.createElement('canvas');
-      off.width = template.width;
-      off.height = template.height;
-      const ctx = off.getContext('2d');
-      if (!ctx) return null;
-      renderShortsScene(
-        ctx,
-        template,
-        eqConfig,
-        frame,
-        progressRatio,
-        bgElRef.current,
-        mainElRef.current,
-        faceTrack,
-        currentTime,
-        mode,
-      );
+      }
       return off;
     };
 
@@ -878,6 +1075,30 @@ export const ShortsTemplateCanvas = forwardRef<ShortsTemplateCanvasHandle, Short
           off.toBlob((blob) => resolve(blob), 'image/png');
         });
       },
+      renderBgFrameBlob() {
+        const off = document.createElement('canvas');
+        off.width = template.width;
+        off.height = template.height;
+        const ctx = off.getContext('2d');
+        if (!ctx) return Promise.resolve(null);
+        drawActiveBackdrop(
+          ctx,
+          template,
+          bgElRef.current,
+          false,
+          0,
+          0,
+          motionTimeRef.current,
+          computeAudioEnergy(frame),
+        );
+        if (template.bgDim > 0) {
+          ctx.fillStyle = `rgba(0, 0, 0, ${Math.min(0.85, template.bgDim)})`;
+          ctx.fillRect(0, 0, template.width, template.height);
+        }
+        return new Promise<Blob | null>((resolve) => {
+          off.toBlob((blob) => resolve(blob), 'image/png');
+        });
+      },
     }));
 
     return (
@@ -885,10 +1106,10 @@ export const ShortsTemplateCanvas = forwardRef<ShortsTemplateCanvasHandle, Short
         <canvas
           ref={canvasRef}
           data-testid="shorts-template-canvas"
-          aria-label="Live 9:16 YouTube Shorts template preview"
+          aria-label={`Live ${template.width}×${template.height} video template preview`}
           style={{
             aspectRatio: `${template.width} / ${template.height}`,
-            maxHeight: '560px',
+            maxHeight: template.width > template.height ? '460px' : '560px',
           }}
           className="h-auto w-auto max-w-full rounded border border-[#2E343D] shadow-2xl"
         />

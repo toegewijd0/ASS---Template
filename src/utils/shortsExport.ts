@@ -4,21 +4,36 @@ import {
   type ShortsCardLayout,
   type ShortsTemplateConfig,
 } from '../types/template';
-import type { FaceCropTarget } from './faceFraming';
+import {
+  buildBlueprintFfmpegFilters,
+  type VideoStyleBlueprint,
+} from '../types/videoStyle';
+import type { FaceCropTarget, RecordedFaceTrackPlan } from './faceFraming';
 
 export interface ShortsExportMeta {
   bgFilename?: string;
   bgIsVideo?: boolean;
+  savedBgPath?: string;
   mainFilename?: string;
   mainIsVideo?: boolean;
+  savedMainPath?: string;
   audioFilename?: string;
   overlayFilename?: string;
   assFilename?: string;
+  subtitleAssFilename?: string;
+  mergedAssFilename?: string;
+  includeSubtitlesInRender?: boolean;
   outputFilename?: string;
   durationSec?: number;
   faceJsonFilename?: string;
   faceTargets?: FaceCropTarget[];
   includeAssInRender?: boolean;
+  appRoot?: string;
+  fontsDir?: string;
+  customMotionPySnippet?: string;
+  customMotionStyleId?: string;
+  videoStyle?: VideoStyleBlueprint | null;
+  recordedFaceTrack?: RecordedFaceTrackPlan | null;
 }
 
 export interface ShortsSpecDocument {
@@ -65,6 +80,11 @@ export interface ShortsSpecDocument {
     manualOffsetXPct: number;
     manualOffsetYPct: number;
     faceHeadroomBias: number;
+    autoFaceScaleMatch: boolean;
+    faceScaleMode: ShortsTemplateConfig['faceScaleMode'];
+    faceMinZoom: number;
+    faceMaxZoom: number;
+    faceTransitionMode: ShortsTemplateConfig['faceTransitionMode'];
     sceneCount: number;
   };
   playerControls: {
@@ -111,6 +131,7 @@ export interface ShortsSpecDocument {
     fontFamily: string;
   };
   faceTrackingTargets?: FaceCropTarget[];
+  recordedFaceTrack?: RecordedFaceTrackPlan | null;
 }
 
 function sanitizeFilename(name: string | undefined, fallback: string): string {
@@ -137,11 +158,13 @@ export function buildShortsSpec(
   const layout = computeShortsCardLayout(tpl);
   const bgFile = sanitizeFilename(meta.bgFilename, 'background.jpg');
   const mainFile = sanitizeFilename(meta.mainFilename, 'main_video.mp4');
-  const overlayFile = sanitizeFilename(meta.overlayFilename, 'shorts_card_overlay_transparent.png');
-  const assFile = sanitizeFilename(meta.assFilename, 'shorts_1080x1920_equalizer.ass');
-  const outFile = sanitizeFilename(meta.outputFilename, 'shorts_final_render.mp4');
+  const slug = tpl.width > tpl.height ? 'youtube' : 'shorts';
+  const overlayFile = sanitizeFilename(meta.overlayFilename, `${slug}_card_overlay_transparent.png`);
+  const assFile = sanitizeFilename(meta.assFilename, `${slug}_${tpl.width}x${tpl.height}_equalizer.ass`);
+  const outFile = sanitizeFilename(meta.outputFilename, `${slug}_final_render.mp4`);
   const durationSec = Math.max(0.5, Number((meta.durationSec ?? 15).toFixed(2)));
   const targets = meta.faceTargets ?? [];
+  const eqCenterX = Math.round(tpl.width / 2 + (tpl.eqXOffset ?? 0));
 
   return {
     format: 'ass-eq-studio-shorts-spec/v1',
@@ -162,7 +185,7 @@ export function buildShortsSpec(
       `3. Main speaker video (${layout.video.w}x${layout.video.h} at ${layout.video.x},${layout.video.y}, mode=${tpl.videoFrameMode}, zoom=${tpl.videoZoom.toFixed(2)}x)`,
       `4. Transparent overlay PNG (${overlayFile} — glass tint, rounded cutout window, player UI, watermark)`,
       ...(tpl.showEqualizer && meta.includeAssInRender !== false
-        ? [`5. Equalizer .ass overlay (${assFile} centered at ${Math.round(tpl.width / 2)},${Math.round(tpl.eqY)})`]
+        ? [`5. Equalizer .ass overlay (${assFile} centered at ${eqCenterX},${Math.round(tpl.eqY)})`]
         : []),
     ],
     background: {
@@ -195,7 +218,12 @@ export function buildShortsSpec(
       manualOffsetXPct: tpl.videoOffsetX,
       manualOffsetYPct: tpl.videoOffsetY,
       faceHeadroomBias: tpl.faceHeadroomBias,
-      sceneCount: new Set(targets.map((t) => t.sceneIndex)).size,
+      autoFaceScaleMatch: tpl.autoFaceScaleMatch,
+      faceScaleMode: tpl.faceScaleMode,
+      faceMinZoom: tpl.faceMinZoom,
+      faceMaxZoom: tpl.faceMaxZoom,
+      faceTransitionMode: tpl.faceTransitionMode,
+      sceneCount: meta.recordedFaceTrack?.sceneCount ?? new Set(targets.map((t) => t.sceneIndex)).size,
     },
     playerControls: {
       enabled: tpl.showPlayerControls,
@@ -218,7 +246,7 @@ export function buildShortsSpec(
       enabled: tpl.showEqualizer,
       style: eq.style,
       themeId: eq.activeThemeId,
-      centerX: Math.round(tpl.width / 2),
+      centerX: eqCenterX,
       centerY: Math.round(tpl.eqY),
       scale: tpl.eqScale,
       bandCount: eq.bandCount,
@@ -241,6 +269,7 @@ export function buildShortsSpec(
       fontFamily: tpl.handleFont,
     },
     ...(targets.length > 0 ? { faceTrackingTargets: targets } : {}),
+    ...(meta.recordedFaceTrack ? { recordedFaceTrack: meta.recordedFaceTrack } : {}),
   };
 }
 
@@ -258,13 +287,18 @@ export function generateShortsFfmpegCommand(
   const layout = computeShortsCardLayout(tpl);
   const bgFile = sanitizeFilename(meta.bgFilename, 'background.jpg');
   const mainFile = sanitizeFilename(meta.mainFilename, 'main_video.mp4');
-  const overlayFile = sanitizeFilename(meta.overlayFilename, 'shorts_card_overlay_transparent.png');
-  const assFile = sanitizeFilename(meta.assFilename, 'shorts_1080x1920_equalizer.ass');
-  const outFile = sanitizeFilename(meta.outputFilename, 'shorts_final_render.mp4');
+  const slug = tpl.width > tpl.height ? 'youtube' : 'shorts';
+  const overlayFile = sanitizeFilename(meta.overlayFilename, `${slug}_card_overlay_transparent.png`);
+  const assFile = sanitizeFilename(meta.assFilename, `${slug}_${tpl.width}x${tpl.height}_equalizer.ass`);
+  const subFile = sanitizeFilename(meta.subtitleAssFilename, 'subtitle.ass');
+  const mergedFile = sanitizeFilename(meta.mergedAssFilename, 'merged_eq_and_subs.ass');
+  const outFile = sanitizeFilename(meta.outputFilename, `${slug}_final_render.mp4`);
   const dur = Math.max(0.5, Number((meta.durationSec ?? 15).toFixed(2)));
   const bgIsVideo = Boolean(meta.bgIsVideo);
   const mainIsVideo = meta.mainIsVideo !== false;
   const includeAss = tpl.showEqualizer && meta.includeAssInRender !== false;
+  const includeSubs = Boolean(meta.includeSubtitlesInRender);
+  const burnAssFile = includeAss && includeSubs ? mergedFile : includeAss ? assFile : includeSubs ? subFile : '';
 
   const q = (v: string) => quoteShellArg(v, shell);
   const cont = shell === 'windows' ? '^' : '\\';
@@ -315,28 +349,45 @@ export function generateShortsFfmpegCommand(
   // Main video filter chain (manual pan/zoom OR per-scene auto-face crop)
   const vw = layout.video.w;
   const vh = layout.video.h;
-  const safeZoom = Math.max(1, Math.min(2.5, tpl.videoZoom));
+  const safeZoom = Math.max(1, Math.min(5, tpl.videoZoom));
   const oxNorm = (Math.max(-100, Math.min(100, tpl.videoOffsetX)) + 100) / 200; // 0..1
   const oyNorm = (Math.max(-100, Math.min(100, tpl.videoOffsetY)) + 100) / 200; // 0..1
   const targets = (meta.faceTargets ?? []).filter((t) => t.startTime < dur);
 
+  const recordedKeyframes = (meta.recordedFaceTrack?.keyframes ?? []).filter((k) => k.startTime < dur);
   let mainChain: string;
   if (tpl.videoFit === 'contain') {
     mainChain = `[1:v]scale=${vw}:${vh}:force_original_aspect_ratio=decrease,pad=${vw}:${vh}:(ow-iw)/2:(oh-ih)/2:black,fps=${tpl.fps},setsar=1[mainclip]`;
-  } else if (tpl.videoFrameMode === 'auto-face' && targets.length > 0 && mainIsVideo) {
+  } else if (tpl.videoFrameMode === 'auto-face' && (recordedKeyframes.length > 0 || targets.length > 0) && mainIsVideo) {
     const segs: string[] = [];
     const labels: string[] = [];
-    const clampedTargets = targets.slice(0, 24);
-    for (let i = 0; i < clampedTargets.length; i++) {
-      const t = clampedTargets[i];
-      const st = Math.max(0, t.startTime).toFixed(2);
-      const en = Math.min(dur, t.endTime).toFixed(2);
+    const sceneList = recordedKeyframes.length > 0
+      ? recordedKeyframes.slice(0, 24).map((k) => ({
+          startTime: k.startTime,
+          endTime: k.endTime,
+          cx: k.cx,
+          cy: k.cy,
+          zoom: Math.max(1, Math.min(6, k.adaptiveZoom)),
+          headroom: k.headroomBias,
+        }))
+      : targets.slice(0, 24).map((t) => ({
+          startTime: t.startTime,
+          endTime: t.endTime,
+          cx: t.cx,
+          cy: t.cy,
+          zoom: safeZoom,
+          headroom: tpl.faceHeadroomBias,
+        }));
+    for (let i = 0; i < sceneList.length; i++) {
+      const s = sceneList[i];
+      const st = Math.max(0, s.startTime).toFixed(2);
+      const en = Math.min(dur, s.endTime).toFixed(2);
       const lbl = `fseg${i}`;
       labels.push(`[${lbl}]`);
-      const xExpr = `max(0\\,min(iw-ow\\,iw*${t.cx.toFixed(4)}-ow/2))`;
-      const yExpr = `max(0\\,min(ih-oh\\,ih*${t.cy.toFixed(4)}-oh*${tpl.faceHeadroomBias.toFixed(2)}))`;
-      const cropW = `min(iw\\,ih*${(vw / vh).toFixed(4)}/${safeZoom.toFixed(2)})`;
-      const cropH = `min(ih\\,iw/${(vw / vh).toFixed(4)}/${safeZoom.toFixed(2)})`;
+      const xExpr = `max(0\\,min(iw-ow\\,iw*${s.cx.toFixed(4)}-ow/2))`;
+      const yExpr = `max(0\\,min(ih-oh\\,ih*${s.cy.toFixed(4)}-oh*${s.headroom.toFixed(2)}))`;
+      const cropW = `min(iw\\,ih*${(vw / vh).toFixed(4)}/${s.zoom.toFixed(3)})`;
+      const cropH = `min(ih\\,iw/${(vw / vh).toFixed(4)}/${s.zoom.toFixed(3)})`;
       segs.push(
         `[1:v]trim=start=${st}:end=${en},setpts=PTS-STARTPTS,` +
           `crop=w='${cropW}':h='${cropH}':x='${xExpr}':y='${yExpr}',` +
@@ -355,10 +406,26 @@ export function generateShortsFfmpegCommand(
   }
 
   // Composite main clip underneath the transparent overlay PNG cutout
+  const fontsDirEsc = escapeFilterValue(meta.fontsDir || 'fonts');
+  const isVhs = meta.videoStyle?.rendererKind === 'vhs-grunge';
+  const vhsFx = isVhs ? buildBlueprintFfmpegFilters(meta.videoStyle, w, h) : null;
+  const vhsExtras: string[] = [];
+  if (vhsFx) {
+    vhsExtras.push(...vhsFx.gradeFilters);
+    if (vhsFx.scanlineFilter) vhsExtras.push(vhsFx.scanlineFilter);
+    if (vhsFx.filmBorderHeightPx > 0) {
+      const hex = vhsFx.filmBorderColor.replace('#', '0x');
+      vhsExtras.push(
+        `drawbox=x=0:y=0:w=iw:h=${vhsFx.filmBorderHeightPx}:color=${hex}:t=fill`,
+        `drawbox=x=0:y=ih-${vhsFx.filmBorderHeightPx}:w=iw:h=${vhsFx.filmBorderHeightPx}:color=${hex}:t=fill`,
+      );
+    }
+  }
   const compChain =
-    `[stage0][mainclip]overlay=${layout.video.x}:${layout.video.y}:shortest=1[stage1];` +
+    `[stage0][mainclip]overlay=${layout.video.x}:${layout.video.y}:eof_action=repeat[stage1];` +
     `[stage1][2:v]overlay=0:0:shortest=1` +
-    (includeAss ? `,ass=${escapeFilterValue(assFile)}` : '') +
+    (vhsExtras.length ? `,${vhsExtras.join(',')}` : '') +
+    (burnAssFile ? `,ass='${escapeFilterValue(`temp_audio/${burnAssFile}`)}':fontsdir='${fontsDirEsc}'` : '') +
     `,format=yuv420p[vout]`;
 
   const filterComplex = [bgChain, glassChain, mainChain, compChain].join(';');
@@ -368,13 +435,13 @@ export function generateShortsFfmpegCommand(
     ...inputs.map((inp) => `  ${inp} ${cont}`),
     `  -filter_complex ${q(filterComplex)} ${cont}`,
     `  -map "[vout]" ${mainIsVideo ? '-map 1:a?' : '-map 0:a?'} ${cont}`,
-    `  -c:v libx264 -preset medium -crf 18 -c:a aac -b:a 192k -t ${dur} -movflags +faststart ${q(outFile)}`,
+    `  -c:v libx264 -preset ${tpl.mainPreset} -crf ${Math.round(tpl.mainCrf)} -c:a aac -b:a 192k -t ${dur} -movflags +faststart ${q(outFile)}`,
   ];
 
   const header =
     shell === 'windows'
-      ? `:: Put ${bgFile}, ${mainFile}, ${overlayFile}${includeAss ? `, and ${assFile}` : ''} in the same folder.\n:: Export "${overlayFile}" using "Overlay PNG (cutout)" above first.\n:: (Run in Command Prompt / cmd.exe — for PowerShell, remove "^" line breaks and run on one line.)\n\n`
-      : `# Put ${bgFile}, ${mainFile}, ${overlayFile}${includeAss ? `, and ${assFile}` : ''} in the same folder.\n# Export "${overlayFile}" using "Overlay PNG (cutout)" above first.\n\n`;
+      ? `:: Put ${bgFile}, ${mainFile}, ${overlayFile}${burnAssFile ? `, temp_audio/${burnAssFile}, and fonts inside fonts\\` : ''} in the app root.\n:: Export "${overlayFile}" using "Overlay PNG (cutout)" above first.\n:: (Run in Command Prompt / cmd.exe — for PowerShell, remove "^" line breaks and run on one line.)\n\n`
+      : `# Put ${bgFile}, ${mainFile}, ${overlayFile}${burnAssFile ? `, temp_audio/${burnAssFile}, and fonts inside fonts/` : ''} in the app root.\n# Export "${overlayFile}" using "Overlay PNG (cutout)" above first.\n\n`;
 
   return header + lines.join('\n');
 }
@@ -441,6 +508,13 @@ HEADROOM = ${tpl.faceHeadroomBias.toFixed(2)}
 EQ_ENABLED = ${tpl.showEqualizer ? 'True' : 'False'}
 EQ_STYLE = ${JSON.stringify(eq.style)}
 
+AUTO_FACE_SCALE_MATCH = ${tpl.autoFaceScaleMatch ? 'True' : 'False'}
+FACE_MIN_ZOOM = ${tpl.faceMinZoom.toFixed(2)}
+FACE_MAX_ZOOM = ${tpl.faceMaxZoom.toFixed(2)}
+FACE_SCALE_SENSITIVITY = ${tpl.faceScaleSensitivity.toFixed(2)}
+FACE_TRANSITION_MODE = ${JSON.stringify(tpl.faceTransitionMode)}
+
+RECORDED_FACE_KEYFRAMES = ${JSON.stringify((meta.recordedFaceTrack?.keyframes ?? []).slice(0, 48), null, 2)}
 FACE_TARGETS = ${JSON.stringify(targets.slice(0, 48), null, 2)}
 
 def escape_filter_path(p: str) -> str:
@@ -486,19 +560,22 @@ def main():
     ratio = vw / max(1, vh)
     if VIDEO_FIT == "contain":
         main_chain = f"[1:v]scale={vw}:{vh}:force_original_aspect_ratio=decrease,pad={vw}:{vh}:(ow-iw)/2:(oh-ih)/2:black,fps={FPS},setsar=1[mainclip]"
-    elif FRAME_MODE == "auto-face" and FACE_TARGETS and MAIN_IS_VIDEO:
+    elif FRAME_MODE == "auto-face" and (RECORDED_FACE_KEYFRAMES or FACE_TARGETS) and MAIN_IS_VIDEO:
         segs, labels = [], []
-        for idx, t in enumerate(FACE_TARGETS):
+        active_scenes = RECORDED_FACE_KEYFRAMES if RECORDED_FACE_KEYFRAMES else FACE_TARGETS
+        for idx, t in enumerate(active_scenes):
             st = max(0.0, float(t["startTime"]))
             en = min(DURATION_SEC, float(t["endTime"]))
             if en <= st + 0.02:
                 continue
+            seg_zoom = max(1.0, min(6.0, float(t.get("adaptiveZoom") or ZOOM)))
+            seg_head = float(t.get("headroomBias") or HEADROOM)
             lbl = f"fseg{idx}"
             labels.append(f"[{lbl}]")
-            cw_expr = f"min(iw\\\\,ih*{ratio:.4f}/{ZOOM:.2f})"
-            ch_expr = f"min(ih\\\\,iw/{ratio:.4f}/{ZOOM:.2f})"
+            cw_expr = f"min(iw\\\\,ih*{ratio:.4f}/{seg_zoom:.3f})"
+            ch_expr = f"min(ih\\\\,iw/{ratio:.4f}/{seg_zoom:.3f})"
             x_expr = f"max(0\\\\,min(iw-ow\\\\,iw*{float(t['cx']):.4f}-ow/2))"
-            y_expr = f"max(0\\\\,min(ih-oh\\\\,ih*{float(t['cy']):.4f}-oh*{HEADROOM:.2f}))"
+            y_expr = f"max(0\\\\,min(ih-oh\\\\,ih*{float(t['cy']):.4f}-oh*{seg_head:.2f}))"
             segs.append(
                 f"[1:v]trim=start={st:.2f}:end={en:.2f},setpts=PTS-STARTPTS,"
                 f"crop=w='{cw_expr}':h='{ch_expr}':x='{x_expr}':y='{y_expr}',"
@@ -559,12 +636,16 @@ export function generateShortsAiPrompt(
   meta: ShortsExportMeta = {},
 ): string {
   const spec = buildShortsSpec(eq, tpl, meta);
-  return `Build a video editing render script (FFmpeg or Python) for a ${spec.canvas.width}x${spec.canvas.height} (${spec.canvas.fps} fps, ${spec.canvas.durationSec}s) vertical YouTube Shorts frosted-glass player template using these exact coordinates and assets:
-
+  const orientLabel = spec.canvas.width > spec.canvas.height ? 'widescreen 16:9 YouTube' : 'vertical 9:16 YouTube Shorts';
+  const styleBlock = meta.videoStyle
+    ? `\nWhole-video style blueprint: ${meta.videoStyle.name} (${meta.videoStyle.blueprint_name})\nFX palette items: ${meta.videoStyle.motion_and_vfx_palette.map((p) => p.id).join(', ')}\n`
+    : '';
+  return `Build a video editing render script (FFmpeg or Python) for a ${spec.canvas.width}x${spec.canvas.height} (${spec.canvas.fps} fps, ${spec.canvas.durationSec}s) ${orientLabel} template using these exact coordinates and assets:
+${styleBlock}
 Input files:
 - Background (${spec.files.backgroundType}): ${spec.files.background}
 - Main speaker clip (${spec.files.mainType}): ${spec.files.mainVideo}
-- Transparent glass/UI cutout overlay PNG: ${spec.files.overlayPng}
+- Transparent overlay PNG: ${spec.files.overlayPng}
 - Equalizer Aegisub subtitle (.ass): ${spec.files.equalizerAss}
 - Face-tracking JSON (optional): ${spec.files.faceTrackingJson ?? 'none'}
 - Output MP4: ${spec.files.outputMp4}
@@ -578,8 +659,8 @@ ${JSON.stringify(spec, null, 2)}
 \`\`\`
 
 Requirements:
-1. Keep the frosted glass card blur behind rectangle (${spec.glassCard.x}, ${spec.glassCard.y}, ${spec.glassCard.w}x${spec.glassCard.h}) with corner radius ${spec.glassCard.cornerRadiusPx}px.
+1. Respect exact canvas resolution ${spec.canvas.width}x${spec.canvas.height} and keep EQ centered at (${spec.equalizer.centerX}, ${spec.equalizer.centerY}).
 2. Place the main speaker video inside (${spec.mainVideoFrame.x}, ${spec.mainVideoFrame.y}, ${spec.mainVideoFrame.w}x${spec.mainVideoFrame.h}) using ${spec.mainVideoFrame.framingMode} framing (zoom ${spec.mainVideoFrame.zoom}x, manual pan ${spec.mainVideoFrame.manualOffsetXPct}%/${spec.mainVideoFrame.manualOffsetYPct}%).
-3. Composite ${spec.files.overlayPng} directly over the frame (it already contains the rounded transparent cutout hole, translucent glass tint, player controls, and watermark).
+3. Composite ${spec.files.overlayPng} directly over the frame (it already contains the rounded transparent cutout hole, style tint/frame, controls, and watermark).
 4. Burn in ${spec.files.equalizerAss} if present and keep audio from the main video.`;
 }

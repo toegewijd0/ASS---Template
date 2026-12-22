@@ -1,7 +1,14 @@
-import { Link2, Pause, Play, RotateCcw, Upload } from 'lucide-react';
-import { useRef, useState } from 'react';
+import { Download, Link2, Pause, Play, RotateCcw, Upload } from 'lucide-react';
+import { useEffect, useRef, useState } from 'react';
 import type { AudioDataSummary } from '../types/equalizer';
 import { DriveBrowserPanel } from './DriveBrowserPanel';
+
+export interface ExtractedAudioInfo {
+  savedName: string;
+  savedPath: string;
+  command: string;
+  codec: string;
+}
 
 interface WaveformTimelineProps {
   audioSummary: AudioDataSummary;
@@ -19,6 +26,7 @@ interface WaveformTimelineProps {
   isDecoding: boolean;
   statusMessage: string | null;
   errorMessage: string | null;
+  extractedAudioInfo?: ExtractedAudioInfo | null;
 }
 
 function fmtShortTime(sec: number): string {
@@ -44,11 +52,26 @@ export function WaveformTimeline({
   isDecoding,
   statusMessage,
   errorMessage,
+  extractedAudioInfo,
 }: WaveformTimelineProps) {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const [showUrlDrawer, setShowUrlDrawer] = useState(false);
   const [drawerTab, setDrawerTab] = useState<'drive' | 'url'>('drive');
   const [urlInput, setUrlInput] = useState('');
+  const [ffmpegMissing, setFfmpegMissing] = useState<string | null>(null);
+
+  useEffect(() => {
+    fetch('/api/capabilities')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data) => {
+        if (data && data.ffmpegCopy === false) {
+          setFfmpegMissing(
+            data.ffmpegError || 'FFmpeg not detected on PATH. Install FFmpeg to extract audio from videos.',
+          );
+        }
+      })
+      .catch(() => undefined);
+  }, []);
 
   const duration = Math.max(0.1, audioSummary.duration);
   const playPct = Math.max(0, Math.min(100, (currentTime / duration) * 100));
@@ -118,7 +141,7 @@ export function WaveformTimeline({
           <input
             ref={fileInputRef}
             type="file"
-            accept="audio/*,video/*"
+            accept="audio/*,video/*,.mp4,.mkv,.mov,.webm,.avi,.flv,.wmv,.m4v,.ts,.mts,.m2ts,.mpg,.mpeg,.3gp,.ogv,.aac,.m4a,.mp3,.wav,.flac,.ogg,.opus"
             className="hidden"
             onChange={(e) => {
               const file = e.target.files?.[0];
@@ -225,9 +248,41 @@ export function WaveformTimeline({
         </div>
       )}
 
+      {ffmpegMissing && (
+        <div
+          role="alert"
+          className="mt-3 rounded-md border border-[#6E532C] bg-[#261E14] px-3 py-2 text-xs text-[#F6C885]"
+        >
+          <strong>PC FFmpeg notice:</strong> {ffmpegMissing} (Windows PowerShell:{' '}
+          <span className="font-mono">winget install Gyan.FFmpeg</span>, then restart the app.)
+        </div>
+      )}
+
       {statusMessage && !errorMessage && (
         <div className="mt-3 rounded-md border border-[#2E4D3B] bg-[#14231A] px-3 py-2 text-xs text-[#9CE3B8]">
           {statusMessage}
+        </div>
+      )}
+
+      {extractedAudioInfo && !errorMessage && (
+        <div className="mt-2 flex flex-wrap items-center justify-between gap-2 rounded-md border border-[#2B3748] bg-[#12171E] px-3 py-2 text-[11px]">
+          <div className="min-w-0 space-y-0.5">
+            <div className="font-semibold text-[#CBD5E1]">
+              Auto-selected extracted audio:{' '}
+              <span className="font-mono text-[#9CE3B8]">{extractedAudioInfo.savedPath}</span>
+            </div>
+            <div className="truncate font-mono text-[10px] text-[#8B939E]" title={extractedAudioInfo.command}>
+              $ {extractedAudioInfo.command}
+            </div>
+          </div>
+          <a
+            href={`/api/temp-audio/${encodeURIComponent(extractedAudioInfo.savedName)}`}
+            download={extractedAudioInfo.savedName}
+            className="inline-flex h-7 shrink-0 items-center gap-1 rounded border border-[#3B4A5E] bg-[#1A222C] px-2.5 text-[11px] font-medium text-[#E6E9ED] hover:bg-[#24303E]"
+          >
+            <Download className="h-3 w-3" aria-hidden="true" />
+            <span>Save audio</span>
+          </a>
         </div>
       )}
 

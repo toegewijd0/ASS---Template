@@ -1,0 +1,1105 @@
+#@title ASS EQ Studio — Fixed Shorts Render Engine (Colab v3) { display-mode: "form" }
+# Fixes in v3:
+# - Separate fast-seeking -ss/-t input per scene (fixes FFmpeg duplicate [2:v] crash!)
+# - Prints exact FFmpeg stderr tail on failure instead of truncated CalledProcessError
+# - Preview image extracts & crops a REAL frame from main_video_path inside the glass card
+# - Audio uses -c:a copy (zero re-encoding!) via copy_audio_stream=True
+# - Skips Mono fonts & installs DejaVu/Liberation proportional fonts cleanly
+# - Checks /content/ too when auto-discovering .srt files
+# - Keeps exact PlayRes rescaling + EQ auto-centering (fixed 267px -> 540px!)
+
+#@markdown ### 1. Google Drive & Input Paths
+mount_google_drive = False #@param {type:"boolean"}
+clone_github_repo = False #@param {type:"boolean"}
+github_repo_url = "https://github.com/toegewijd0/ASS---Template" #@param {type:"string"}
+main_video_path = "/content/drive/MyDrive/ai_video_pipeline/Heyat/07_isfahan_benediction_mother_of_moses_promise/7merged.mp4" #@param {type:"string"}
+audio_or_video_path = "/content/drive/MyDrive/ai_video_pipeline/Heyat/07_isfahan_benediction_mother_of_moses_promise/7merged.mp4" #@param {type:"string"}
+copy_audio_stream = True #@param {type:"boolean"}
+custom_bg_path = "" #@param {type:"string"}
+overlay_png_path = "temp_audio/shorts_card_overlay_transparent.png" #@param {type:"string"}
+force_rebuild_overlay = True #@param {type:"boolean"}
+eq_ass_path = "/content/drive/MyDrive/ai_video_pipeline/Heyat/07_isfahan_benediction_mother_of_moses_promise/7.ass" #@param {type:"string"}
+subtitle_path = "" #@param {type:"string"}
+auto_discover_srt = True #@param {type:"boolean"}
+general_data_json_path = "/content/drive/MyDrive/ai_video_pipeline/Heyat/07_isfahan_benediction_mother_of_moses_promise/7.json" #@param {type:"string"}
+output_mp4 = "/content/drive/MyDrive/ai_video_pipeline/Heyat/07_isfahan_benediction_mother_of_moses_promise/7-30-shorts_final_render.mp4" #@param {type:"string"}
+duration_sec = 60 #@param {type:"number"}
+fps = 30 #@param {type:"integer"}
+
+#@markdown ### 2. Style Background Render (Cached in style_cache/ — reused if unchanged)
+style_preset = "veryslow" #@param ["ultrafast","superfast","veryfast","faster","fast","medium","slow","slower","veryslow"]
+style_crf = 30 #@param {type:"slider", min:0, max:51, step:1}
+style_duration_t = 0 #@param {type:"number"}
+
+#@markdown ### 3. Main Final Video Render
+main_preset = "veryslow" #@param ["ultrafast","superfast","veryfast","faster","fast","medium","slow","slower","veryslow"]
+main_crf = 30 #@param {type:"slider", min:0, max:51, step:1}
+main_duration_t = 0 #@param {type:"number"}
+
+#@markdown ### 4. Background Mode & Procedural Motion Graphics
+bg_mode = "motion" #@param ["default", "motion", "custom"]
+motion_bg_style = "aurora-silk" #@param ["ambient-pillar","aurora-silk","silver-mist","floating-bokeh","liquid-mesh","starfield-drift","rain-glass","geometric-rings","ember-rise","synth-horizon"]
+motion_bg_base_color = "#07131A" #@param {type:"string"}
+motion_bg_accent_color = "#5EEAD4" #@param {type:"string"}
+motion_bg_speed = 1.00 #@param {type:"slider", min:0.2, max:2.5, step:0.05}
+motion_bg_intensity = 1.00 #@param {type:"slider", min:0.2, max:1.5, step:0.05}
+bg_blur = 0 #@param {type:"slider", min:0, max:30, step:1}
+bg_dim = 0.14 #@param {type:"slider", min:0, max:0.85, step:0.02}
+
+#@markdown ### 5. Main Video Framing & Smart Scale-Aware Auto-Face Tracking
+video_frame_mode = "auto-face" #@param ["manual", "auto-face"]
+video_fit = "cover" #@param ["cover", "contain"]
+video_zoom = 1.00 #@param {type:"slider", min:1.0, max:5.0, step:0.05}
+video_offset_x = 0 #@param {type:"slider", min:-100, max:100, step:2}
+video_offset_y = 0 #@param {type:"slider", min:-100, max:100, step:2}
+face_headroom_bias = 0.38 #@param {type:"slider", min:0.2, max:0.55, step:0.02}
+auto_face_scale_match = True #@param {type:"boolean"}
+face_scale_mode = "manual-ratio" #@param ["auto-first", "manual-ratio"]
+face_target_height_ratio = 0.28 #@param {type:"slider", min:0.10, max:0.65, step:0.01}
+face_min_zoom = 1.00 #@param {type:"slider", min:1.0, max:3.0, step:0.05}
+face_max_zoom = 5.00 #@param {type:"slider", min:1.2, max:5.0, step:0.05}
+face_scale_sensitivity = 1.00 #@param {type:"slider", min:0.0, max:1.5, step:0.05}
+face_transition_mode = "cut" #@param ["cut", "smooth"]
+
+#@markdown ### 6. EQ Alignment & Subtitles (.srt or .ass)
+include_ass = True #@param {type:"boolean"}
+auto_center_eq_ass = True #@param {type:"boolean"}
+eq_x_shift_px = 0 #@param {type:"integer"}
+eq_y_shift_px = 0 #@param {type:"integer"}
+include_subtitles = True #@param {type:"boolean"}
+sub_font_name = "DejaVu Sans" #@param {type:"string"}
+sub_font_size = 56 #@param {type:"slider", min:24, max:110, step:2}
+sub_margin_v = 240 #@param {type:"slider", min:40, max:700, step:10}
+sub_primary_color = "#FFFFFF" #@param {type:"string"}
+sub_outline_width = 4 #@param {type:"slider", min:0, max:10, step:1}
+
+#@markdown ### 7. Glass Card, Controls, Handle & Preview
+card_opacity = 0.38 #@param {type:"slider", min:0.05, max:0.95, step:0.02}
+card_blur = 24 #@param {type:"slider", min:0, max:45, step:1}
+card_tint = "#7A756E" #@param {type:"string"}
+device_label = "AirPods" #@param {type:"string"}
+handle_text = "Masaf Fars" #@param {type:"string"}
+show_preview_image = True #@param {type:"boolean"}
+preview_time_sec = 2.0 #@param {type:"number"}
+auto_download_mp4 = False #@param {type:"boolean"}
+
+# ── ENGINE ───────────────────────────────────────────────────────────────────
+
+import json
+import math
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+if mount_google_drive:
+    try:
+        from google.colab import drive
+        drive.mount("/content/drive")
+    except Exception as _e:
+        print(f"[INFO] Drive mount skipped: {_e}")
+
+try:
+    import numpy as np
+    from PIL import Image, ImageDraw, ImageFilter, ImageFont
+except ImportError:
+    subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", "pillow", "numpy"])
+    import numpy as np
+    from PIL import Image, ImageDraw, ImageFilter, ImageFont
+
+
+def _ensure_linux_fonts():
+    if sys.platform.startswith("linux") and shutil.which("apt-get"):
+        has_sans = any(Path(p).exists() for p in (
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+            "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+            "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+        ))
+        if not has_sans:
+            print("[FONTS] Installing fonts-dejavu-core & fonts-liberation for crisp proportional text...")
+            subprocess.run(["apt-get", "-qq", "update"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            subprocess.run(["apt-get", "-qq", "install", "-y", "fonts-dejavu-core", "fonts-liberation"],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def _is_mono_font(path_str):
+    low = str(path_str).lower()
+    return "mono" in low or "cour" in low or "consol" in low
+
+
+def _hex_rgb(h):
+    s = (h or "#FFFFFF").strip().lstrip("#")
+    if len(s) == 3:
+        s = "".join(c * 2 for c in s)
+    s = s.ljust(6, "0")[:6]
+    return (int(s[0:2], 16), int(s[2:4], 16), int(s[4:6], 16))
+
+
+def _hex_to_ass_color(h, alpha_byte=0):
+    r, g, b = _hex_rgb(h)
+    return f"&H{max(0, min(255, int(alpha_byte))):02X}{b:02X}{g:02X}{r:02X}"
+
+
+def _mix_rgb(a, b, k):
+    k = max(0.0, min(1.0, k))
+    return tuple(int(round(a[i] + (b[i] - a[i]) * k)) for i in range(3))
+
+
+def _hash01(seed):
+    x = math.sin(seed * 127.1 + 311.7) * 43758.5453123
+    return x - math.floor(x)
+
+
+def _find_font(size, serif=False):
+    sz = max(12, int(round(size)))
+    preferred = (
+        [
+            "/usr/share/fonts/truetype/dejavu/DejaVuSerif.ttf",
+            "/usr/share/fonts/truetype/liberation/LiberationSerif-Regular.ttf",
+            "/usr/share/fonts/truetype/noto/NotoSerif-Regular.ttf",
+            "/usr/share/fonts/truetype/freefont/FreeSerif.ttf",
+            "/System/Library/Fonts/Supplemental/Georgia.ttf",
+        ]
+        if serif
+        else [
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+            "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+            "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+            "/usr/share/fonts/truetype/freefont/FreeSans.ttf",
+            "/System/Library/Fonts/Supplemental/Arial.ttf",
+        ]
+    )
+
+    try:
+        import matplotlib.font_manager as fm
+        family = "DejaVu Serif" if serif else "DejaVu Sans"
+        for f in fm.fontManager.ttflist:
+            if f.name == family and f.weight in (400, "normal", "regular") and os.path.exists(f.fname) and not _is_mono_font(f.fname):
+                preferred.insert(0, f.fname)
+                break
+        found = fm.findfont(family, fallback_to_default=False)
+        if found and os.path.exists(found) and not _is_mono_font(found):
+            preferred.insert(0, found)
+    except Exception:
+        pass
+
+    if shutil.which("fc-match"):
+        try:
+            q = "DejaVu Serif,Liberation Serif,serif" if serif else "DejaVu Sans,Liberation Sans,sans"
+            res = subprocess.run(["fc-match", "-f", "%{file}", q], capture_output=True, text=True, timeout=3)
+            fp = res.stdout.strip()
+            if fp and os.path.exists(fp) and not _is_mono_font(fp):
+                preferred.append(fp)
+        except Exception:
+            pass
+
+    for cand in preferred:
+        try:
+            if cand and os.path.exists(str(cand)) and not _is_mono_font(cand):
+                return ImageFont.truetype(str(cand), sz), str(cand)
+        except Exception:
+            continue
+    try:
+        return ImageFont.load_default(size=sz), "PIL.default(scalable)"
+    except Exception:
+        return ImageFont.load_default(), "PIL.default(bitmap!)"
+
+
+def _run_ffmpeg_checked(cmd, label="FFMPEG"):
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    _, stderr = proc.communicate()
+    if proc.returncode != 0:
+        tail = "\n".join((stderr or "").splitlines()[-45:])
+        raise RuntimeError(f"[{label}] FFmpeg exited with code {proc.returncode}:\n{tail}")
+    return stderr
+
+
+def _fnv1a_hex8(text):
+    h = 0x811C9DC5
+    for ch in text:
+        h ^= ord(ch)
+        h = (h * 0x01000193) & 0xFFFFFFFF
+    return f"{h:08x}"
+
+
+def _probe_video_info(video_path):
+    if not video_path or not os.path.exists(video_path) or not shutil.which("ffprobe"):
+        return 1920, 1080, 0.0, False
+    try:
+        pr = subprocess.run(
+            ["ffprobe", "-v", "error", "-show_streams", "-show_format", "-of", "json", str(video_path)],
+            capture_output=True, text=True, timeout=15,
+        )
+        data = json.loads(pr.stdout or "{}")
+        vw, vh, has_audio, got_v = 1920, 1080, False, False
+        for s in data.get("streams", []):
+            if s.get("codec_type") == "video" and not got_v:
+                got_v = True
+                vw = int(s.get("width") or 1920)
+                vh = int(s.get("height") or 1080)
+                rot = 0
+                tags = s.get("tags") or {}
+                if "rotate" in tags:
+                    try:
+                        rot = abs(int(float(tags["rotate"]))) % 180
+                    except Exception:
+                        pass
+                for sd in s.get("side_data_list") or []:
+                    if "rotation" in sd:
+                        try:
+                            rot = abs(int(float(sd["rotation"]))) % 180
+                        except Exception:
+                            pass
+                if rot == 90:
+                    vw, vh = vh, vw
+            elif s.get("codec_type") == "audio":
+                has_audio = True
+        dur = float((data.get("format") or {}).get("duration") or 0.0)
+        return vw, vh, dur, has_audio
+    except Exception as e:
+        print(f"[WARNING] ffprobe failed on {video_path}: {e}")
+        return 1920, 1080, 0.0, False
+
+
+def get_style_cache_path(cfg, effective_dur, cache_dir):
+    cache_dir = Path(cache_dir)
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    style_id = "ambient-pillar" if cfg.get("bg_mode") == "default" else cfg.get("motion_bg_style", "ambient-pillar")
+    w, h, fps_v = int(cfg["width"]), int(cfg["height"]), int(cfg["fps"])
+    base_hex = (cfg.get("motion_bg_base_color") or "#0F161D").replace("#", "").upper()
+    acc_hex = (cfg.get("motion_bg_accent_color") or "#E8C290").replace("#", "").upper()
+    sp = int(round(float(cfg.get("motion_bg_speed", 1.0)) * 100))
+    inten = int(round(float(cfg.get("motion_bg_intensity", 1.0)) * 100))
+    dim = int(round(float(cfg.get("bg_dim", 0.0)) * 100))
+    raw_t = float(cfg.get("style_duration_t", 0.0) or 0.0)
+    dur = round(max(0.5, raw_t if raw_t > 0 else effective_dur), 2)
+    preset = str(cfg.get("style_preset", "veryslow"))
+    crf = int(round(float(cfg.get("style_crf", 30))))
+    sig = "|".join([style_id, f"{w}x{h}", f"{fps_v}fps", base_hex, acc_hex, f"sp{sp}", f"in{inten}", f"d{dim}", f"t{dur}", preset, f"crf{crf}"])
+    tag = _fnv1a_hex8(sig)
+    dur_tok = str(dur).replace(".", "p")
+    return str(cache_dir / f"{style_id}_{w}x{h}_{fps_v}fps_{base_hex}_{acc_hex}_sp{sp}_in{inten}_d{dim}_t{dur_tok}s_{preset}_crf{crf}_{tag}.mp4"), dur
+
+
+def resolve_media_path(raw_path, app_root, work_dir):
+    if not raw_path:
+        return ""
+    s = str(raw_path).strip().strip("'").strip('"')
+    if not s:
+        return ""
+    p = Path(s).expanduser()
+    if p.exists():
+        return str(p.resolve())
+    name = p.name
+    for cand in (app_root / s, work_dir / s, work_dir / name, app_root / name, Path.cwd() / s, Path.cwd() / name):
+        try:
+            if cand.exists() and cand.is_file():
+                return str(cand.resolve())
+        except Exception:
+            continue
+    return str(p)
+
+
+def extract_audio_to_temp(video_or_audio_path, temp_dir="temp_audio"):
+    src = Path(video_or_audio_path)
+    if not src.exists():
+        return None
+    out_dir = Path(temp_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    video_exts = {".mp4", ".mkv", ".mov", ".webm", ".avi", ".flv", ".wmv", ".m4v", ".ts", ".mts", ".m2ts"}
+    if src.suffix.lower() not in video_exts:
+        return str(src)
+    codec = "aac"
+    if shutil.which("ffprobe"):
+        pr = subprocess.run(
+            ["ffprobe", "-v", "error", "-select_streams", "a:0", "-show_entries", "stream=codec_name",
+             "-of", "default=noprint_wrappers=1:nokey=1", str(src)],
+            capture_output=True, text=True,
+        )
+        found = (pr.stdout.strip().splitlines() or [""])[0].strip().lower()
+        if not found:
+            return None
+        codec = found
+    ext_map = {"aac": ".m4a", "alac": ".m4a", "mp3": ".mp3", "opus": ".opus", "vorbis": ".ogg", "flac": ".flac"}
+    out_audio = out_dir / f"{src.stem}_audio{ext_map.get(codec, '.mka')}"
+    res = subprocess.run(["ffmpeg", "-y", "-i", str(src), "-vn", "-map", "0:a:0", "-c:a", "copy", str(out_audio)],
+                         capture_output=True, text=True)
+    if res.returncode != 0:
+        out_audio = out_dir / f"{src.stem}_audio.mka"
+        res2 = subprocess.run(["ffmpeg", "-y", "-i", str(src), "-vn", "-map", "0:a:0", "-c:a", "copy", str(out_audio)],
+                              capture_output=True, text=True)
+        if res2.returncode != 0:
+            print(f"[WARNING] Audio extract failed: {res2.stderr[-400:]}")
+            return None
+    print(f"[AUDIO] Extracted (stream copy) -> {out_audio}")
+    return str(out_audio)
+
+
+# ── SRT -> ASS CONVERSION & ASS RESOLUTION NORMALIZER / AUTO-CENTER ──────────
+
+def _read_text_smart(path):
+    raw = Path(path).read_bytes()
+    for enc in ("utf-8-sig", "utf-8", "cp1256", "cp1252", "latin-1"):
+        try:
+            return raw.decode(enc)
+        except Exception:
+            continue
+    return raw.decode("utf-8", errors="ignore")
+
+
+def _srt_ts_to_ass(ts):
+    m = re.match(r"(\d+):(\d+):(\d+)[,.](\d+)", ts.strip())
+    if not m:
+        return "0:00:00.00"
+    hh, mm, ss, ms = int(m.group(1)), int(m.group(2)), int(m.group(3)), int(m.group(4).ljust(3, "0")[:3])
+    cs = int(round(ms / 10.0))
+    if cs >= 100:
+        cs -= 100
+        ss += 1
+    if ss >= 60:
+        ss -= 60
+        mm += 1
+    if mm >= 60:
+        mm -= 60
+        hh += 1
+    return f"{hh}:{mm:02d}:{ss:02d}.{cs:02d}"
+
+
+def srt_to_ass_sections(srt_text, cfg):
+    font_name = str(cfg.get("sub_font_name") or "DejaVu Sans")
+    font_size = int(cfg.get("sub_font_size") or 56)
+    margin_v = int(cfg.get("sub_margin_v") or 240)
+    outline_w = int(cfg.get("sub_outline_width") if cfg.get("sub_outline_width") is not None else 4)
+    primary = _hex_to_ass_color(cfg.get("sub_primary_color") or "#FFFFFF", 0)
+    secondary = _hex_to_ass_color("#CCCCCC", 0)
+    outline = _hex_to_ass_color("#000000", 20)
+    back = _hex_to_ass_color("#000000", 140)
+    style_line = (
+        f"Style: DefaultSub,{font_name},{font_size},{primary},{secondary},{outline},{back},"
+        f"-1,0,0,0,100,100,0,0,1,{outline_w},2,2,60,60,{margin_v},1"
+    )
+    events = []
+    for blk in re.split(r"\r?\n\s*\r?\n", srt_text.lstrip("\ufeff").strip()):
+        lines = [ln.strip() for ln in blk.splitlines() if ln.strip()]
+        ts_idx = next((i for i, ln in enumerate(lines) if "-->" in ln), None)
+        if ts_idx is None:
+            continue
+        left, right = lines[ts_idx].split("-->", 1)
+        st, en = _srt_ts_to_ass(left), _srt_ts_to_ass(right.split()[0])
+        txt_lines = lines[ts_idx + 1:]
+        if not txt_lines:
+            continue
+        txt = r"\N".join(txt_lines)
+        txt = re.sub(r"<i>(.*?)</i>", r"{\i1}\1{\i0}", txt, flags=re.I)
+        txt = re.sub(r"<b>(.*?)</b>", r"{\b1}\1{\b0}", txt, flags=re.I)
+        txt = re.sub(r"<[^>]+>", "", txt).strip()
+        if txt:
+            events.append(f"Dialogue: 5,{st},{en},DefaultSub,,0,0,0,,{txt}")
+    return [style_line], events
+
+
+def _parse_ass_doc(text):
+    play_x, play_y, styles, events, sec = None, None, [], [], ""
+    for raw in text.lstrip("\ufeff").splitlines():
+        line = raw.strip()
+        low = line.lower()
+        if low == "[script info]":
+            sec = "info"; continue
+        if low in ("[v4+ styles]", "[v4 styles]"):
+            sec = "styles"; continue
+        if low == "[events]":
+            sec = "events"; continue
+        if line.startswith("[") and line.endswith("]"):
+            sec = "other"; continue
+        if sec == "info":
+            if low.startswith("playresx:"):
+                try: play_x = float(line.split(":", 1)[1].strip())
+                except Exception: pass
+            elif low.startswith("playresy:"):
+                try: play_y = float(line.split(":", 1)[1].strip())
+                except Exception: pass
+        elif sec == "styles" and low.startswith("style:"):
+            styles.append(line)
+        elif sec == "events" and (low.startswith("dialogue:") or low.startswith("comment:")):
+            events.append(line)
+    return play_x, play_y, styles, events
+
+
+def _fmt_num(v):
+    s = f"{v:.2f}"
+    return s.rstrip("0").rstrip(".") if "." in s else s
+
+
+def _transform_vector_draw(draw_str, sx, sy, dx, dy):
+    out, axis = [], 0
+    for tok in draw_str.split():
+        if re.fullmatch(r"[mnlbspcb]", tok, flags=re.I):
+            out.append(tok); axis = 0
+        elif re.fullmatch(r"-?\d+(?:\.\d+)?", tok):
+            out.append(_fmt_num(float(tok) * sx + dx) if axis % 2 == 0 else _fmt_num(float(tok) * sy + dy))
+            axis += 1
+        else:
+            out.append(tok)
+    return " ".join(out)
+
+
+def _transform_ass_event_text(text, sx, sy, dx=0.0, dy=0.0, scale_mode=True):
+    def _repl_tag(m):
+        tag, body = m.group(1), m.group(2)
+        parts = [p.strip() for p in body.split(",")]
+        try:
+            if tag in ("pos", "org") and len(parts) == 2:
+                return f"\\{tag}({_fmt_num(float(parts[0]) * sx + dx)},{_fmt_num(float(parts[1]) * sy + dy)})"
+            if tag == "move" and len(parts) in (4, 6):
+                rest = "," + ",".join(parts[4:]) if len(parts) == 6 else ""
+                return f"\\move({_fmt_num(float(parts[0])*sx+dx)},{_fmt_num(float(parts[1])*sy+dy)},{_fmt_num(float(parts[2])*sx+dx)},{_fmt_num(float(parts[3])*sy+dy)}{rest})"
+            if tag in ("clip", "iclip") and len(parts) == 4:
+                vals = [_fmt_num(float(parts[i]) * (sx if i % 2 == 0 else sy) + (dx if i % 2 == 0 else dy)) for i in range(4)]
+                return f"\\{tag}({','.join(vals)})"
+        except Exception:
+            pass
+        return m.group(0)
+
+    pieces = re.split(r"(\{[^}]*\})", text)
+    in_draw = False
+    has_pos = bool(re.search(r"\\(?:pos|move)\", text))
+    result = []
+    for part in pieces:
+        if part.startswith("{") and part.endswith("}"):
+            pm = re.findall(r"\\p(\d+)", part)
+            if pm:
+                in_draw = int(pm[-1]) > 0
+            out = re.sub(r"\\(pos|org|move|clip|iclip)\(([^)]+)\)", _repl_tag, part)
+            if scale_mode and abs(sy - 1.0) > 0.005:
+                out = re.sub(
+                    r"\\(fs|bord|xbord|ybord|shad|xshad|yshad|blur|be|fsp)(-?\d+(?:\.\d+)?)",
+                    lambda mm: f"\\{mm.group(1)}{_fmt_num(float(mm.group(2)) * sy)}",
+                    out,
+                )
+            result.append(out)
+        else:
+            if in_draw and (not has_pos or abs(sx - 1.0) > 0.005 or abs(sy - 1.0) > 0.005):
+                ddx, ddy = (0.0, 0.0) if has_pos else (dx, dy)
+                result.append(_transform_vector_draw(part, sx, sy, ddx, ddy))
+            else:
+                result.append(part)
+    return "".join(result)
+
+
+def _scale_style_line(line, sx, sy):
+    if (abs(sx - 1.0) < 0.005 and abs(sy - 1.0) < 0.005) or ":" not in line:
+        return line
+    prefix, rest = line.split(":", 1)
+    cols = [c.strip() for c in rest.split(",")]
+    if len(cols) >= 22:
+        try:
+            cols[2] = _fmt_num(float(cols[2]) * sy)
+            cols[13] = _fmt_num(float(cols[13]) * sx)
+            cols[16] = _fmt_num(float(cols[16]) * sy)
+            cols[17] = _fmt_num(float(cols[17]) * sy)
+            cols[19] = str(int(round(float(cols[19]) * sx)))
+            cols[20] = str(int(round(float(cols[20]) * sx)))
+            cols[21] = str(int(round(float(cols[21]) * sy)))
+        except Exception:
+            return line
+        return f"{prefix}: {','.join(cols)}"
+    return line
+
+
+def _measure_event_x_bounds(events):
+    xs = []
+    for ev in events:
+        if not ev.lower().startswith("dialogue:"):
+            continue
+        parts = ev.split(",", 9)
+        if len(parts) < 10:
+            continue
+        txt = parts[9]
+        for m in re.finditer(r"\\pos\(\s*(-?\d+(?:\.\d+)?)\s*,\s*-?\d+(?:\.\d+)?\s*\)", txt):
+            xs.append(float(m.group(1)))
+        for m in re.finditer(r"\\move\(\s*(-?\d+(?:\.\d+)?)\s*,\s*-?\d+(?:\.\d+)?\s*,\s*(-?\d+(?:\.\d+)?)", txt):
+            xs.extend([float(m.group(1)), float(m.group(2))])
+    return (min(xs), max(xs), (min(xs) + max(xs)) / 2.0) if xs else None
+
+
+def _transform_event_line(ev, sx, sy, dx=0.0, dy=0.0, scale_mode=True):
+    parts = ev.split(",", 9)
+    if len(parts) < 10:
+        return ev
+    if scale_mode and (abs(sx - 1.0) > 0.005 or abs(sy - 1.0) > 0.005):
+        try:
+            parts[5] = str(int(round(float(parts[5] or 0) * sx)))
+            parts[6] = str(int(round(float(parts[6] or 0) * sx)))
+            parts[7] = str(int(round(float(parts[7] or 0) * sy)))
+        except Exception:
+            pass
+    parts[9] = _transform_ass_event_text(parts[9], sx, sy, dx, dy, scale_mode=scale_mode)
+    return ",".join(parts)
+
+
+def build_final_ass(eq_path, sub_path, out_path, w, h, cfg):
+    all_styles, all_events, seen_styles = [], [], set()
+
+    def _add_styles(st_list):
+        for ln in st_list:
+            nm = ln.split(":", 1)[1].split(",", 1)[0].strip().lower() if ":" in ln else ln.lower()
+            if nm not in seen_styles:
+                seen_styles.add(nm)
+                all_styles.append(ln)
+
+    if eq_path and os.path.exists(eq_path):
+        px, py, st, ev = _parse_ass_doc(_read_text_smart(eq_path))
+        src_x, src_y = float(px) if px else 384.0, float(py) if py else 288.0
+        sx, sy = w / max(1.0, src_x), h / max(1.0, src_y)
+        print(f"[EQ ASS] {len(ev)} events | PlayRes={int(src_x)}x{int(src_y)} -> {w}x{h} (scale {sx:.3f}x, {sy:.3f}y)")
+        if abs(sx - 1.0) > 0.005 or abs(sy - 1.0) > 0.005:
+            st = [_scale_style_line(ln, sx, sy) for ln in st]
+            ev = [_transform_event_line(ln, sx, sy, 0.0, 0.0, scale_mode=True) for ln in ev]
+
+        bounds = _measure_event_x_bounds(ev)
+        dx, dy = float(cfg.get("eq_x_shift_px") or 0.0), float(cfg.get("eq_y_shift_px") or 0.0)
+        if bounds:
+            bx0, bx1, bcx = bounds
+            print(f"[EQ BOUNDS] min_x={bx0:.1f} max_x={bx1:.1f} center_x={bcx:.1f} (target={w/2:.1f})")
+            if cfg.get("auto_center_eq_ass", True) and (bx0 < -20 or bx1 > w + 20 or abs(bcx - w / 2.0) > w * 0.12):
+                auto_dx = (w / 2.0) - bcx
+                print(f"[EQ AUTO-CENTER] Off-center/clipped EQ detected -> shifting dx={auto_dx:+.1f}px")
+                dx += auto_dx
+        if abs(dx) > 0.5 or abs(dy) > 0.5:
+            ev = [_transform_event_line(ln, 1.0, 1.0, dx, dy, scale_mode=False) for ln in ev]
+            bounds2 = _measure_event_x_bounds(ev)
+            if bounds2:
+                print(f"[EQ SHIFTED] min_x={bounds2[0]:.1f} max_x={bounds2[1]:.1f} center_x={bounds2[2]:.1f}")
+        _add_styles(st)
+        all_events.extend(ev)
+
+    if sub_path and os.path.exists(sub_path):
+        txt = _read_text_smart(sub_path)
+        is_srt = Path(sub_path).suffix.lower() == ".srt" or ("-->" in txt and "[Events]" not in txt)
+        if is_srt:
+            st, ev = srt_to_ass_sections(txt, cfg)
+            print(f"[SUBTITLES SRT] Converted {len(ev)} cues -> ASS ({cfg.get('sub_font_name')}, {cfg.get('sub_font_size')}px, MarginV={cfg.get('sub_margin_v')})")
+            _add_styles(st)
+            all_events.extend(ev)
+        else:
+            px, py, st, ev = _parse_ass_doc(txt)
+            src_x, src_y = float(px) if px else 384.0, float(py) if py else 288.0
+            sx, sy = w / max(1.0, src_x), h / max(1.0, src_y)
+            print(f"[SUBTITLES ASS] {len(ev)} events | PlayRes={int(src_x)}x{int(src_y)} -> {w}x{h}")
+            if abs(sx - 1.0) > 0.005 or abs(sy - 1.0) > 0.005:
+                st = [_scale_style_line(ln, sx, sy) for ln in st]
+                ev = [_transform_event_line(ln, sx, sy, 0.0, 0.0, scale_mode=True) for ln in ev]
+            _add_styles(st)
+            all_events.extend(ev)
+
+    if not all_events:
+        return None
+
+    header = [
+        "[Script Info]",
+        "; Normalized & merged by ASS EQ Studio (Colab v3)",
+        "ScriptType: v4.00+",
+        f"PlayResX: {int(w)}",
+        f"PlayResY: {int(h)}",
+        f"LayoutResX: {int(w)}",
+        f"LayoutResY: {int(h)}",
+        "WrapStyle: 0",
+        "ScaledBorderAndShadow: yes",
+        "",
+        "[V4+ Styles]",
+        "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding",
+        *all_styles,
+        "",
+        "[Events]",
+        "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
+    ]
+    Path(out_path).parent.mkdir(parents=True, exist_ok=True)
+    Path(out_path).write_text("\n".join(header + all_events) + "\n", encoding="utf-8")
+    return str(out_path)
+
+
+# ── LAYOUT GEOMETRY ──────────────────────────────────────────────────────────
+
+def compute_shorts_layout(cfg):
+    W, H = int(cfg["width"]), int(cfg["height"])
+    card_w = max(240, min(W - 24, int(cfg.get("card_width", 964))))
+    card_h = max(180, min(H - 80, int(cfg.get("card_height", 540))))
+    card_x = max(0, min(W - card_w, int(round(cfg.get("card_x", W // 2) - card_w / 2.0))))
+    card_y = max(0, min(H - card_h, int(round(cfg.get("card_y", 822) - card_h / 2.0))))
+
+    pad = max(12, min(80, int(cfg.get("video_padding", 44))))
+    inner_h = max(80, card_h - pad * 2)
+    avail_w = max(160, card_w - pad * 2)
+    ratio = max(0.32, min(0.60, float(cfg.get("video_width_ratio", 0.48))))
+    vid_w = int(round(min(inner_h, avail_w * ratio)))
+    vid_h = int(round(inner_h))
+    vid_x, vid_y = card_x + pad, card_y + int(round((card_h - vid_h) / 2.0))
+
+    ctrl_left = vid_x + vid_w + int(round(pad * 0.72))
+    ctrl_right = card_x + card_w - int(round(pad * 0.85))
+    ctrl_w = max(120, ctrl_right - ctrl_left)
+    ctrl_top, ctrl_h = vid_y + int(round(vid_h * 0.04)), int(round(vid_h * 0.92))
+
+    airplay_r = max(18, int(round(card_h * 0.056)))
+    prog_h = max(5, int(round(card_h * 0.014)))
+    transport_y = ctrl_top + int(round(ctrl_h * 0.56))
+    vol_y = ctrl_top + int(round(ctrl_h * 0.89))
+    icon_pad = max(24, int(round(ctrl_w * 0.10)))
+    track_l, track_r = ctrl_left + icon_pad, ctrl_right - icon_pad
+    track_h = max(4, int(round(card_h * 0.009)))
+
+    return {
+        "card_rect": [card_x, card_y, card_w, card_h],
+        "video_rect": [vid_x, vid_y, vid_w, vid_h],
+        "controls_rect": [ctrl_left, ctrl_top, ctrl_w, ctrl_h],
+        "airplay_center": [ctrl_right - airplay_r, ctrl_top + int(round(airplay_r * 1.15)), airplay_r],
+        "progress_rect": [ctrl_left, ctrl_top + int(round(ctrl_h * 0.23)), ctrl_w, prog_h],
+        "play_center": [int(round(ctrl_left + ctrl_w * 0.5)), transport_y],
+        "volume_rect": [track_l, vol_y - int(round(track_h / 2.0)), max(60, track_r - track_l), track_h],
+        "vol_icon_xs": [ctrl_left + int(round(icon_pad * 0.35)), ctrl_right - int(round(icon_pad * 0.35))],
+    }
+
+
+# ── MOTION GRAPHICS BACKGROUND ───────────────────────────────────────────────
+
+def render_motion_bg_frame(w, h, time_sec, cfg):
+    style = cfg.get("motion_bg_style", "ambient-pillar")
+    t = time_sec * max(0.15, min(3.0, float(cfg.get("motion_bg_speed", 1.0))))
+    inten = max(0.2, min(1.6, float(cfg.get("motion_bg_intensity", 1.0))))
+    base = np.array(_hex_rgb(cfg.get("motion_bg_base_color") or "#07131A"), dtype=np.float32)
+    accent = np.array(_hex_rgb(cfg.get("motion_bg_accent_color") or "#5EEAD4"), dtype=np.float32)
+    deep = base * 0.65
+    bright = accent * 0.65 + np.array([255.0, 255.0, 255.0], dtype=np.float32) * 0.35
+
+    rw, rh = max(180, w // 2), max(320, h // 2)
+    yy, xx = np.mgrid[0:rh, 0:rw].astype(np.float32)
+    xn, yn = xx / max(1, rw - 1), yy / max(1, rh - 1)
+    grad_t = np.clip(0.35 * xn + 0.65 * yn, 0.0, 1.0)[..., None]
+    rgb = deep * (1.0 - grad_t) + (base * 0.86 + accent * 0.14) * grad_t
+
+    if style == "ambient-pillar":
+        sway = math.sin(t * 0.45) * 0.08
+        rgb += np.exp(-((xn - (0.60 + sway)) / 0.22) ** 2)[..., None] * bright * (0.38 * inten)
+        rgb += np.exp(-(((xn - 0.52) / 0.46) ** 2 + ((yn - 0.86) / 0.28) ** 2))[..., None] * accent * (0.34 * inten)
+    elif style == "aurora-silk":
+        sec = np.array(_mix_rgb(tuple(accent.astype(int)), (96, 130, 255), 0.52), dtype=np.float32)
+        for band in range(4):
+            y0 = 0.16 + band * 0.21
+            wave = y0 + np.sin(xn * 6.9 + t * (0.55 + band * 0.12) + band * 1.9) * (0.045 + band * 0.012)
+            mask = np.clip(1.0 - np.abs(yn - wave) / 0.16, 0.0, 1.0) ** 2
+            rgb += mask[..., None] * (accent if band % 2 == 0 else sec) * (0.28 * inten)
+    elif style == "silver-mist":
+        cool = np.array(_mix_rgb(tuple(accent.astype(int)), (240, 248, 255), 0.45), dtype=np.float32)
+        sheen_pos = ((t * 0.18) % 1.8) - 0.4
+        rgb += np.exp(-(((xn * 0.7 + yn * 0.3) - sheen_pos) / 0.26) ** 2)[..., None] * cool * (0.18 * inten)
+        for i in range(5):
+            y0 = 0.25 + i * 0.15 + np.sin(xn * 6.28 + t * (0.4 + i * 0.1) + i * 1.4) * 0.032
+            mask = np.where(yn > y0, np.exp(-((yn - y0) / 0.22) ** 2), 0.0)
+            rgb += mask[..., None] * (accent if i % 2 == 0 else cool) * (0.13 * inten)
+    elif style == "liquid-mesh":
+        p2 = np.array(_mix_rgb(tuple(accent.astype(int)), (236, 72, 153), 0.48), dtype=np.float32)
+        p3 = np.array(_mix_rgb(tuple(accent.astype(int)), (56, 189, 248), 0.50), dtype=np.float32)
+        for bx, by, col in [
+            (0.28 + math.sin(t * 0.52) * 0.18, 0.24 + math.cos(t * 0.41) * 0.12, accent),
+            (0.75 + math.cos(t * 0.44) * 0.17, 0.42 + math.sin(t * 0.37) * 0.16, p2),
+            (0.46 + math.sin(t * 0.33 + 1.5) * 0.22, 0.76 + math.cos(t * 0.47) * 0.14, p3),
+        ]:
+            rgb += np.exp(-(((xn - bx) / 0.36) ** 2 + ((yn - by) / 0.26) ** 2))[..., None] * col * (0.42 * inten)
+    elif style == "floating-bokeh":
+        for i in range(18):
+            s = i + 1
+            spd = 0.22 + _hash01(s * 9.1) * 0.42
+            bx = _hash01(s * 4.7) + math.sin(t * 0.45 * spd + s) * 0.07
+            by = ((_hash01(s * 8.3) - t * 0.045 * spd) % 1.2) - 0.1
+            rad = 0.04 + _hash01(s * 13.7) * 0.12
+            rgb += np.exp(-(((xn - bx) / (rad * 1.15)) ** 2 + ((yn - by) / (rad * 0.65)) ** 2))[..., None] * (bright if i % 3 == 0 else accent) * (0.20 * inten)
+    elif style == "ember-rise":
+        rgb += np.exp(-((yn - 1.0) / 0.35) ** 2)[..., None] * accent * (0.26 * inten)
+    elif style == "synth-horizon":
+        rgb += np.exp(-((yn - 0.58) / 0.09) ** 2)[..., None] * accent * (0.30 * inten)
+    elif style == "geometric-rings":
+        rgb += np.exp(-(((xn - 0.5) / 0.42) ** 2 + ((yn - 0.43) / 0.26) ** 2))[..., None] * accent * (0.18 * inten)
+
+    img = Image.fromarray(np.clip(rgb, 0, 255).astype(np.uint8), mode="RGB").resize((w, h), resample=Image.BILINEAR)
+    draw = ImageDraw.Draw(img, "RGBA")
+    ac_t = tuple(int(v) for v in np.clip(accent, 0, 255))
+    br_t = tuple(int(v) for v in np.clip(bright, 0, 255))
+
+    if style == "starfield-drift":
+        for i in range(95):
+            px = (_hash01(i * 3.1) * w + t * 8.0 * _hash01(i * 5.3)) % w
+            py = (_hash01(i * 7.3) * h - t * (10.0 + _hash01(i * 2.1) * 18.0)) % h
+            tw = 0.35 + 0.65 * (0.5 + 0.5 * math.sin(t * 2.2 + i * 1.7))
+            a = int(tw * 230 * min(1.0, inten))
+            r_size = max(1, int(round((1.0 + _hash01(i * 11.7) * 2.4) * (w / 1080.0))))
+            draw.ellipse([px - r_size, py - r_size, px + r_size, py + r_size], fill=(*(br_t if i % 4 == 0 else (255, 255, 255)), a))
+    elif style == "rain-glass":
+        for i in range(52):
+            sx = _hash01(i * 6.7) * w
+            spd = 0.65 + _hash01(i * 11.9) * 0.95
+            ln = (0.045 + _hash01(i * 14.3) * 0.095) * h
+            sy = ((_hash01(i * 2.9) * (h + ln) + t * 190.0 * spd * (h / 1920.0)) % (h + ln)) - ln
+            a = int((0.12 + _hash01(i * 19.1) * 0.28) * 255 * min(1.0, inten))
+            draw.line([(sx, sy), (sx, sy + ln)], fill=(*br_t, a), width=max(1, int(2 * w / 1080)))
+    elif style == "geometric-rings":
+        cx_g, cy_g = w * 0.5, h * 0.43
+        max_r = math.hypot(w, h) * 0.62
+        for i in range(9):
+            ph = ((i / 9.0) + t * 0.14) % 1.0
+            rad = max(6, ph * max_r)
+            a = int(math.sin(ph * math.pi) * 78 * min(1.0, inten))
+            col = ac_t if i % 2 == 0 else br_t
+            draw.ellipse([cx_g - rad, cy_g - rad, cx_g + rad, cy_g + rad], outline=(*col, a), width=max(1, int(2.4 * w / 1080)))
+    elif style == "ember-rise":
+        for i in range(44):
+            s = i + 3
+            spd = 0.55 + _hash01(s * 7.7) * 0.9
+            yy_e = h - ((_hash01(s * 12.3) * h + t * 110.0 * spd * (h / 1920.0)) % (h * 1.1))
+            pr = max(0.0, min(1.0, 1.0 - yy_e / h))
+            xx_e = _hash01(s * 5.9) * w + math.sin(t * 1.5 + s) * w * 0.06
+            rr = max(1, int(round((1.5 + _hash01(s * 9.8) * 3.8) * (1.0 - pr * 0.45) * (w / 1080.0))))
+            a = int(math.sin(pr * math.pi) * 225 * min(1.0, inten))
+            draw.ellipse([xx_e - rr, yy_e - rr, xx_e + rr, yy_e + rr], fill=(*(br_t if i % 2 == 0 else ac_t), a))
+    elif style == "synth-horizon":
+        hy_g = h * 0.58
+        a_line = int(65 * min(1.0, inten))
+        for i in range(-7, 8):
+            draw.line([(w * 0.5 + i * w * 0.032, hy_g), (w * 0.5 + i * w * 0.24, h)], fill=(*ac_t, a_line), width=max(1, int(1.5 * w / 1080)))
+        for r in range(11):
+            p = ((r / 11.0) + t * 0.25) % 1.0
+            ly = hy_g + (p ** 2.2) * (h - hy_g)
+            draw.line([(0, ly), (w, ly)], fill=(*ac_t, int((0.08 + p * 0.26) * 255 * min(1.0, inten))), width=max(1, int(1.5 * w / 1080)))
+
+    dim = float(cfg.get("bg_dim", 0.0))
+    if dim > 0:
+        overlay = Image.new("RGBA", (w, h), (0, 0, 0, int(min(0.85, dim) * 255)))
+        img = Image.alpha_composite(img.convert("RGBA"), overlay).convert("RGB")
+    return img
+
+
+def _draw_airplay_waves(draw, cx, cy, r, ccol, cop):
+    a_col = (*ccol, int(cop * 0.85 * 255))
+    lw = max(2, int(round(r * 0.14)))
+    for frac in (0.95, 0.62):
+        rr = r * frac
+        draw.arc([cx - rr, cy - rr, cx + rr, cy + rr], start=138, end=42, fill=a_col, width=lw)
+    dr = max(3, int(round(r * 0.15)))
+    draw.ellipse([cx - dr, cy - dr, cx + dr, cy + dr], fill=a_col)
+    ty = cy + r * 0.34
+    tw = r * 0.55
+    th = r * 0.45
+    draw.polygon([(cx, ty), (cx - tw, ty + th), (cx + tw, ty + th)], fill=a_col)
+
+
+def _draw_speaker(draw, cx, cy, size, high, ccol, cop):
+    col = (*ccol, int(cop * 0.72 * 255))
+    bw = size * 0.34
+    bh = size * 0.42
+    draw.polygon([
+        (cx - bw * 0.9, cy - bh * 0.45),
+        (cx - bw * 0.2, cy - bh * 0.45),
+        (cx + bw * 0.45, cy - bh * 1.0),
+        (cx + bw * 0.45, cy + bh * 1.0),
+        (cx - bw * 0.2, cy + bh * 0.45),
+        (cx - bw * 0.9, cy + bh * 0.45),
+    ], fill=col)
+    lw = max(2, int(round(size * 0.09)))
+    waves = (0.34, 0.62) if high else (0.34,)
+    for wf in waves:
+        wr = size * wf
+        draw.arc([cx + size * 0.08 - wr, cy - wr, cx + size * 0.08 + wr, cy + wr], start=-48, end=48, fill=col, width=lw)
+
+
+def build_card_overlay_png(out_path, cfg):
+    w, h = int(cfg["width"]), int(cfg["height"])
+    cx, cy, cw, ch = cfg["card_rect"]
+    vx, vy, vw, vh = cfg["video_rect"]
+    img = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(img, "RGBA")
+
+    tint = _hex_rgb(cfg.get("card_tint", "#7A756E"))
+    card_alpha = int(round(max(0.05, min(0.95, float(cfg.get("card_opacity", 0.38)))) * 255))
+    draw.rounded_rectangle([cx, cy, cx + cw, cy + ch], radius=int(cfg.get("card_radius", 48)), fill=(*tint, card_alpha))
+
+    rim_op = float(cfg.get("card_border_opacity", 0.16))
+    if rim_op > 0:
+        draw.rounded_rectangle([cx, cy, cx + cw, cy + ch], radius=int(cfg.get("card_radius", 48)),
+                               outline=(255, 255, 255, int(round(rim_op * 255))), width=2)
+
+    mask = Image.new("L", (w, h), 255)
+    md = ImageDraw.Draw(mask)
+    md.rounded_rectangle([vx, vy, vx + vw, vy + vh], radius=int(cfg.get("video_radius", 4)), fill=0)
+    alpha = img.getchannel("A")
+    alpha = Image.fromarray(np.minimum(np.array(alpha), np.array(mask)), mode="L")
+    img.putalpha(alpha)
+
+    draw = ImageDraw.Draw(img, "RGBA")
+    ccol = _hex_rgb(cfg.get("control_color", "#FFFFFF"))
+    cop = float(cfg.get("control_opacity", 0.86))
+
+    if cfg.get("show_player_controls", True):
+        ctrl_x, ctrl_y, ctrl_w, ctrl_h = cfg["controls_rect"]
+        font_lbl, _ = _find_font(max(16, int(ch * 0.044)), serif=False)
+        label = (cfg.get("device_label") or "").strip()
+        if label:
+            draw.text((ctrl_x, ctrl_y + int(ctrl_h * 0.04)), label, fill=(*ccol, int(cop * 0.72 * 255)), font=font_lbl)
+        if cfg.get("show_airplay_icon", True) and "airplay_center" in cfg:
+            ax, ay, ar = cfg["airplay_center"]
+            _draw_airplay_waves(draw, ax, ay, ar, ccol, cop)
+        if cfg.get("show_progress_bar", True):
+            px, py, pw, ph = cfg["progress_rect"]
+            draw.rounded_rectangle([px, py, px + pw, py + ph], radius=max(2, ph // 2), fill=(*ccol, int(cop * 0.36 * 255)))
+            draw.rounded_rectangle([px, py, px + max(ph, int(pw * 0.32)), py + ph], radius=max(2, ph // 2), fill=(*ccol, int(cop * 0.92 * 255)))
+        if cfg.get("show_transport_buttons", True):
+            pcx, pcy = cfg["play_center"]
+            sz = int(ch * 0.105)
+            bw, bh, gap = max(6, int(sz * 0.28)), int(sz * 1.12), max(6, int(sz * 0.24))
+            if cfg.get("is_paused_icon", True):
+                draw.rounded_rectangle([pcx - gap // 2 - bw, pcy - bh // 2, pcx - gap // 2, pcy + bh // 2], radius=4, fill=(*ccol, int(cop * 0.88 * 255)))
+                draw.rounded_rectangle([pcx + gap // 2, pcy - bh // 2, pcx + gap // 2 + bw, pcy + bh // 2], radius=4, fill=(*ccol, int(cop * 0.88 * 255)))
+            else:
+                draw.polygon([(pcx - sz * 0.38, pcy - bh // 2), (pcx - sz * 0.38, pcy + bh // 2), (pcx + sz * 0.56, pcy)], fill=(*ccol, int(cop * 0.88 * 255)))
+            spread = int(ctrl_w * 0.29)
+            s2 = sz * 0.78
+            col_side = (*ccol, int(cop * 0.65 * 255))
+            lx = pcx - spread
+            draw.polygon([(lx, pcy - s2 * 0.45), (lx, pcy + s2 * 0.45), (lx - s2 * 0.62, pcy)], fill=col_side)
+            draw.polygon([(lx + s2 * 0.52, pcy - s2 * 0.45), (lx + s2 * 0.52, pcy + s2 * 0.45), (lx - s2 * 0.1, pcy)], fill=col_side)
+            rx = pcx + spread
+            draw.polygon([(rx, pcy - s2 * 0.45), (rx, pcy + s2 * 0.45), (rx + s2 * 0.62, pcy)], fill=col_side)
+            draw.polygon([(rx - s2 * 0.52, pcy - s2 * 0.45), (rx - s2 * 0.52, pcy + s2 * 0.45), (rx + s2 * 0.1, pcy)], fill=col_side)
+        if cfg.get("show_volume_slider", True):
+            tx, ty, tw, th = cfg["volume_rect"]
+            lvl = max(0.0, min(1.0, float(cfg.get("volume_level", 0.72))))
+            kx = tx + int(tw * lvl)
+            kr = max(8, int(ch * 0.03))
+            draw.rounded_rectangle([tx, ty, tx + tw, ty + th], radius=max(2, th // 2), fill=(*ccol, int(cop * 0.34 * 255)))
+            draw.rounded_rectangle([tx, ty, kx, ty + th], radius=max(2, th // 2), fill=(*ccol, int(cop * 0.88 * 255)))
+            draw.ellipse([kx - kr, ty + th // 2 - kr, kx + kr, ty + th // 2 + kr], fill=(*ccol, int(min(1.0, cop + 0.1) * 255)))
+            if "vol_icon_xs" in cfg:
+                lx, rx_v = cfg["vol_icon_xs"]
+                _draw_speaker(draw, lx, ty + th // 2, int(ch * 0.044), False, ccol, cop)
+                _draw_speaker(draw, rx_v, ty + th // 2, int(ch * 0.044), True, ccol, cop)
+
+    if cfg.get("show_handle", True) and (cfg.get("handle_text") or "").strip():
+        txt = cfg["handle_text"].strip()
+        hsize = int(cfg.get("handle_size", 32))
+        hfont, _ = _find_font(hsize, serif=True)
+        hc = _hex_rgb(cfg.get("handle_color", "#EDE3CD"))
+        ha = int(max(0.1, min(1.0, float(cfg.get("handle_opacity", 0.78)))) * 255)
+        sp = int(cfg.get("handle_spacing", 4))
+        total = sum(draw.textlength(ch_i, font=hfont) for ch_i in txt) + sp * max(0, len(txt) - 1)
+        cursor = w / 2.0 - total / 2.0
+        hy = int(cfg.get("handle_y", 1474)) - hsize // 2
+        for ch_i in txt:
+            draw.text((cursor, hy), ch_i, fill=(*hc, ha), font=hfont)
+            cursor += draw.textlength(ch_i, font=hfont) + sp
+
+    Path(out_path).parent.mkdir(parents=True, exist_ok=True)
+    img.save(out_path, "PNG")
+    return out_path
+
+
+def _parse_face_targets(json_path):
+    if not json_path or not os.path.exists(json_path):
+        return []
+    with open(json_path, "r", encoding="utf-8") as f:
+        root = json.load(f)
+    items = root if isinstance(root, list) else (
+        root.get("scenes") or root.get("shots") or root.get("segments") or root.get("frames") or root.get("data") or []
+    )
+    rw = float((root.get("width") or root.get("video_width") or 1920) if isinstance(root, dict) else 1920)
+    rh = float((root.get("height") or root.get("video_height") or 1080) if isinstance(root, dict) else 1080)
+    out = []
+    for it in items:
+        if not isinstance(it, dict):
+            continue
+        box = it.get("speaker_box") or it.get("best_face") or it.get("bbox") or it.get("box") or it
+        cx, cy, fh = None, None, None
+        if isinstance(box, dict):
+            if "cx" in box and "cy" in box:
+                cx, cy = float(box["cx"]), float(box["cy"])
+                if cx > 1.2 or cy > 1.2:
+                    cx, cy = cx / rw, cy / rh
+                raw_fh = box.get("h") or box.get("height")
+                if raw_fh is not None:
+                    fh_v = float(raw_fh)
+                    fh = fh_v / rh if fh_v > 1.2 else fh_v
+            elif "x1" in box and "x2" in box:
+                x1, y1, x2, y2 = float(box["x1"]), float(box["y1"]), float(box["x2"]), float(box["y2"])
+                cx, cy = (x1 + x2) / 2.0, (y1 + y2) / 2.0
+                bh = abs(y2 - y1)
+                if max(abs(x1), abs(y1), abs(x2), abs(y2)) > 1.2:
+                    cx, cy, fh = cx / rw, cy / rh, bh / rh
+                else:
+                    fh = bh
+            elif "x" in box and ("w" in box or "width" in box):
+                bw = float(box.get("w") or box.get("width"))
+                bh = float(box.get("h") or box.get("height"))
+                cx, cy = float(box["x"]) + bw / 2.0, float(box["y"]) + bh / 2.0
+                if cx > 1.2 or cy > 1.2 or bw > 1.2 or bh > 1.2:
+                    cx, cy, fh = cx / rw, cy / rh, bh / rh
+                else:
+                    fh = bh
+        elif isinstance(box, list) and len(box) >= 4:
+            a, b, c, d = [float(v) for v in box[:4]]
+            looks_norm = max(a, b, c, d) <= 1.2
+            if c > a and d > b and (not looks_norm or (a > 0 and b > 0)):
+                cx, cy, bh = (a + c) / 2.0, (b + d) / 2.0, (d - b)
+            else:
+                cx, cy, bh = a + c / 2.0, b + d / 2.0, d
+            if not looks_norm:
+                cx, cy, fh = cx / rw, cy / rh, bh / rh
+            else:
+                fh = bh
+        if cx is None or cy is None:
+            continue
+        if fh is not None:
+            fh = max(0.02, min(1.0, float(fh)))
+        st = float(it.get("start") or it.get("start_time") or it.get("startTime") or (out[-1]["end"] if out else 0.0))
+        en = float(it.get("end") or it.get("end_time") or it.get("endTime") or (st + 3.0))
+        out.append({"start": max(0.0, st), "end": max(st + 0.05, en), "cx": max(0.0, min(1.0, cx)), "cy": max(0.0, min(1.0, cy)), "fh": fh})
+    return out
+
+
+def _compute_adaptive_zoom(target, baseline_fh, cfg):
+    base_z = max(1.0, min(6.0, float(cfg.get("video_zoom", 1.0))))
+    min_z = max(1.0, min(5.0, float(cfg.get("face_min_zoom", 1.0))))
+    max_z = max(min_z, min(6.0, float(cfg.get("face_max_zoom", 3.5))))
+    if target.get("adaptiveZoom"):
+        return max(min_z, min(max_z, float(target["adaptiveZoom"])))
+    if not bool(cfg.get("auto_face_scale_match", True)):
+        return max(min_z, min(max_z, base_z))
+    fh = target.get("fh")
+    if not fh or float(fh) <= 0.02:
+        return max(min_z, min(max_z, base_z))
+    mode = str(cfg.get("face_scale_mode") or "auto-first")
+    target_fh = float(cfg.get("face_target_height_ratio", 0.28)) if mode == "manual-ratio" else (baseline_fh or float(fh))
+    sens = max(0.0, min(1.5, float(cfg.get("face_scale_sensitivity", 1.0))))
+    mult = (max(0.02, target_fh) / max(0.02, float(fh))) ** sens
+    return max(min_z, min(max_z, base_z * mult))
+
+
+def render_motion_bg_video(out_mp4, w, h, fps, dur, cfg):
+    total = max(1, int(round(dur * fps)))
+    preset = str(cfg.get("style_preset", "veryslow"))
+    crf = str(int(round(float(cfg.get("style_crf", 30)))))
+    cmd = [
+        "ffmpeg", "-y",
+        "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{w}x{h}", "-r", str(fps), "-i", "-",
+        "-c:v", "libx264", "-preset", preset, "-crf", crf,
+        "-t", f"{dur:.2f}", "-pix_fmt", "yuv420p", "-movflags", "+faststart", out_mp4,
+    ]
+    print(f"Rendering style video ({preset}, CRF {crf}, -t {dur:.2f}s, {total} frames) -> {out_mp4}")
+    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE)
+    assert proc.stdin is not None
+    try:
+        for i in range(total):
+            frame = render_motion_bg_frame(w, h, i / float(fps), cfg)
+            proc.stdin.write(frame.tobytes())
+    finally:
+        proc.stdin.close()
+        proc.wait()
+    if proc.returncode != 0:
+        raise RuntimeError("Style motion graphics FFmpeg encode failed.")
+    return out_mp4
+
+
+def escape_ass_filter_path(p):
+    return str(p).replace("\\", "/").replace(":", "\\:").replace("'", "\\'")
+
+
+def run_shorts_render(cfg):
+    if not shutil.which("ffmpeg"):
+        raise RuntimeError("FFmpeg not found on PATH. Install FFmpeg first (Windows: winget install Gyan.FFmpeg).")
+
+    app_root = resolve_app_root(cfg)
+    raw_work = str(cfg.get("work_dir") or "temp_audio").strip()
+    work = Path(raw_work) if Path(raw_work).is_absolute() else (app_root / raw_work)
+    work.mkdir(parents=True, exist_ok=True)
+    raw_cache = str(cfg.get("style_cache_dir") or "style_cache").strip()
+    cache_root = Path(raw_cache) if Path(raw_cache).is_absolute() else (app_root / raw_cache)
+    cache_root.mkdir(parents=True, exist_ok=True)
+    raw_fonts = str(cfg.get("fonts_dir") or "/content/font").strip()
+    fonts_dir = Path(raw_fonts) if Path(raw_fonts).is_absolute() else (app_root / raw_fonts)
+    fonts_dir.mkdir(parents=True, exist_ok=True)
+
+    print("=" * 64)
+    print(f"APP_ROOT        -> {app_root}")
+    print(f"STYLE_CACHE_DIR -> {cache_root}")
+    print(f"TEMP_AUDIO_DIR  -> {work}")
+    print(f"FONTS_DIR       -> {fonts_dir}")
+    print("=" * 64)
+
+    w, h, fps = int(cfg["width"]), int(cfg["height"]), int(cfg["fps"])
+    raw_main_t = float(cfg.get("main_duration_t", 0.0) or 0.0)
+    dur = max(0.5, raw_main_t if raw_main_t > 0 else float(cfg.get("duration_sec", 12)))
+
+    # Resolve all input media cleanly against app_root / temp_audio / Downloads
+    raw_main = str(cfg.get("main_video_path") or "").strip()
+    main_path = resolve_media_path(raw_main, app_root, work) if raw_main else ""
+    has_main = bool(main_path and os.path.exists(main_path))
+    main_is_video = has_main and Path(main_path).suffix.lower() in {".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v", ".flv", ".wmv", ".ts"}
+    if has_main:
+        print(f"[MAIN VIDEO] Using -> {main_path}")
+    elif raw_main:
+        print(f"[WARNING] Main video NOT found: '{raw_main}'. Place it inside {work} or set CONFIG['main_video_path'] to its full path!")
+
+    raw_audio = str(cfg.get("audio_or_video_path") or "").strip()
+    audio_src = resolve_media_path(raw_audio, app_root, work) if raw_audio else (main_path if has_main else "")
+    extracted_audio = extract_audio_to_temp(audio_src, temp_dir=str(work)) if audio_src and os.path.exists(audio_src) else None
+
+    raw_ov = str(cfg.get("overlay_png_path") or "temp_audio/shorts_card_overlay_transparent.png").strip()
+    overlay_png = resolve_media_path(raw_ov, app_root, work)
+    if not overlay_png or not os.path.exists(overlay_png):
+        overlay_png = str(work / "shorts_card_overlay_transparent.png")
+        build_card_overlay_png(overlay_png, cfg)
+    print(f"[OVERLAY PNG] Using -> {overlay_png}")
+
+    # Separate reusable style render cache inside <APP_ROOT>/style_cache/
+    bg_mode = cfg.get("bg_mode", "motion")
+    raw_bg = str(cfg.get("custom_bg_path") or "").strip()
+    custom_bg = resolve_media_path(raw_bg, app_root, work) if raw_bg else ""
+    bg_is_video = False
+    if bg_mode == "custom" and custom_bg and os.path.exists(custom_bg):
+        bg_path = custom_bg
+        bg_is_video = Path(custom_bg).suffix.lower() in {".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v"}
+        print(f"[BACKGROUND] Using custom media -> {bg_path}")
+    else:
+        if bg_mode == "custom" and raw_bg:
+            print(f"[WARNING] Custom background NOT found: '{raw_bg}'. Falling back to motion background.")
+        bg_cfg = dict(cfg)
+        if bg_mode == "default":
+            bg_cfg["motion_bg_style"] = "ambient-pillar"
+        cached_style_mp4, style_dur = get_style_cache_path(bg_cfg, dur, app_root=app_root)
+        if os.path.exists(cached_style_mp4) and os.path.getsize(cached_style_mp4) > 1024:
+            print(f"[CACHE HIT] Reusing saved style render -> {cached_style_mp4}")
+        else:
+            render_motion_bg_video(cached_style_mp4, w, h, fps, style_dur, bg_cfg)
+        bg_path = cached_style_mp4
+        bg_is_video = True
+
+    ff_args = ["ffmpeg", "-y"]
+    if bg_is_video:
+        ff_args += ["-stream_loop", "-1", "-i", bg_path]
+    else:
+        ff_args += ["-loop", "1", "-t", f"{dur:.2f}", "-i", bg_path]
+    ov_idx = 1
+    ff_args += ["-loop", "1", "-t", f"{dur:.2f}", "-i", overlay_png]
+
+    main_idx = None
+    if has_main:
+        main_idx = 2
+        if main_is_video:
+            ff_args += ["-i", main_path]
+        else:
+            ff_args += ["-loop", "1", "-t", f"{dur:.2f}", "-i", main_path]
+
+    filters = []
+    bg_fit = cfg.get("bg_fit", "cover")
+    bg_scale = (f"scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:black"
+                if bg_fit == "contain"
+                else f

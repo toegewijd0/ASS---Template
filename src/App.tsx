@@ -7,6 +7,7 @@ import { type ActiveTab, Header } from './components/Header';
 import { InspectorPanel } from './components/InspectorPanel';
 import { ShortsTemplateView } from './components/ShortsTemplateView';
 import { ThemeGallery } from './components/ThemeGallery';
+import { UpdatesView } from './components/UpdatesView';
 import { WaveformTimeline } from './components/WaveformTimeline';
 import {
   type AudioDataSummary,
@@ -15,7 +16,11 @@ import {
   type SpectrumFrame,
   type ThemePreset,
 } from './types/equalizer';
-import { DEFAULT_SHORTS_TEMPLATE, type ShortsTemplateConfig } from './types/template';
+import {
+  DEFAULT_SHORTS_TEMPLATE,
+  DEFAULT_YOUTUBE_TEMPLATE,
+  type ShortsTemplateConfig,
+} from './types/template';
 import { formatBytes, generateAssDocument } from './utils/assGenerator';
 import {
   analyzeSpectrumFrames,
@@ -61,10 +66,17 @@ export default function App() {
   const [activeTab, setActiveTab] = useState<ActiveTab>('generator');
   const [config, setConfig] = useState<EqualizerConfig>(DEFAULT_CONFIG);
   const [template, setTemplate] = useState<ShortsTemplateConfig>(DEFAULT_SHORTS_TEMPLATE);
+  const [youtubeTemplate, setYoutubeTemplate] = useState<ShortsTemplateConfig>(DEFAULT_YOUTUBE_TEMPLATE);
   const [pcm, setPcm] = useState<LoadedPcm>(() => createDemoPcm());
   const [isDecoding, setIsDecoding] = useState(false);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [extractedAudioInfo, setExtractedAudioInfo] = useState<{
+    savedName: string;
+    savedPath: string;
+    command: string;
+    codec: string;
+  } | null>(null);
 
   const [isPlaying, setIsPlaying] = useState(false);
   const [currentTime, setCurrentTime] = useState(1.54);
@@ -313,8 +325,11 @@ export default function App() {
     }
     const codec = resp.headers.get('X-Extracted-Codec') || 'audio';
     const method = resp.headers.get('X-FFmpeg-Method') || 'ffmpeg -vn -c:a copy';
+    const savedName = resp.headers.get('X-Saved-Audio-Name') || '';
+    const savedPath = resp.headers.get('X-Saved-Audio-Path') || '';
+    const command = resp.headers.get('X-FFmpeg-Command') || '';
     const buf = await resp.arrayBuffer();
-    return { buf, codec, method };
+    return { buf, codec, method, savedName, savedPath, command };
   }, []);
 
   const handleUploadFile = useCallback(
@@ -323,17 +338,26 @@ export default function App() {
       setIsDecoding(true);
       setErrorMessage(null);
       setStatusMessage(null);
+      setExtractedAudioInfo(null);
 
       try {
         if (isLikelyVideoFile(file)) {
-          // 1. Extract audio losslessly using server-side FFmpeg (-vn -c:a copy)
-          setStatusMessage(`Extracting audio stream from "${file.name}" with ffmpeg -c:a copy…`);
+          // 1. Extract audio losslessly using server-side FFmpeg (-vn -c:a copy) into ./temp_audio/
+          setStatusMessage(`Extracting audio from "${file.name}" into temp_audio/ via ffmpeg -vn -c:a copy…`);
           const first = await requestServerAudioExtract(file, false);
+          if (first.savedName && first.savedPath) {
+            setExtractedAudioInfo({
+              savedName: first.savedName,
+              savedPath: first.savedPath,
+              command: first.command || `ffmpeg -y -i "${file.name}" -vn -map 0:a:0 -c:a copy "${first.savedPath}"`,
+              codec: first.codec,
+            });
+          }
           let decodedMeta: { duration: number; defaultEnd: number };
           let usedMethod = first.method;
           try {
             decodedMeta = await decodeArrayBufferToPcm(first.buf, {
-              name: file.name,
+              name: first.savedName || file.name,
               extractedCodec: first.codec,
               sourceMethod: 'ffmpeg-copy',
             });
@@ -345,17 +369,18 @@ export default function App() {
             const fallback = await requestServerAudioExtract(file, true);
             usedMethod = fallback.method;
             decodedMeta = await decodeArrayBufferToPcm(fallback.buf, {
-              name: file.name,
+              name: first.savedName || file.name,
               extractedCodec: fallback.codec,
               sourceMethod: 'ffmpeg-copy',
             });
           }
           const rangeNote =
             decodedMeta.duration > 20
-              ? ` Export range set to 0–${decodedMeta.defaultEnd}s of ${decodedMeta.duration.toFixed(1)}s (adjust Export end below if needed).`
+              ? ` Export range set to 0–${decodedMeta.defaultEnd}s of ${decodedMeta.duration.toFixed(1)}s.`
               : '';
+          const pathNote = first.savedPath ? ` Saved & auto-selected: ${first.savedPath}.` : '';
           setStatusMessage(
-            `Extracted "${first.codec}" from "${file.name}" via ${usedMethod}.${rangeNote}`,
+            `Extracted "${first.codec}" from "${file.name}" via ${usedMethod}.${pathNote}${rangeNote}`,
           );
           return;
         }
@@ -452,6 +477,7 @@ export default function App() {
     stopAudioPlayback();
     setErrorMessage(null);
     setStatusMessage(null);
+    setExtractedAudioInfo(null);
     const demo = createDemoPcm();
     setPcm(demo);
     setConfig((prev) => ({
@@ -476,36 +502,47 @@ export default function App() {
     window.setTimeout(() => URL.revokeObjectURL(url), 1500);
   }, [frames, config, pcm.summary.name]);
 
-  const buildShortsEqAss = useCallback(() => {
-    const sc = template.eqScale;
-    const shortsEqConfig: EqualizerConfig = {
-      ...config,
-      playResX: template.width,
-      playResY: template.height,
-      posX: Math.round(template.width / 2),
-      posY: Math.round(template.eqY),
-      barWidth: Math.max(2, Math.round(config.barWidth * sc)),
-      barGap: Math.max(0, Math.round(config.barGap * sc)),
-      maxHeight: Math.max(12, Math.round(config.maxHeight * sc)),
-      minHeight: Math.max(2, Math.round(config.minHeight * sc)),
-      radialInnerRadius: Math.max(40, Math.round(config.radialInnerRadius * sc)),
-    };
-    return generateAssDocument(frames, shortsEqConfig, pcm.summary.name);
-  }, [frames, config, template, pcm.summary.name]);
+  const activeTemplate = activeTab === 'youtube' ? youtubeTemplate : template;
 
-  const handleDownloadShortsEqAss = useCallback(() => {
-    const freshAss = buildShortsEqAss();
-    const blob = new Blob([freshAss.fullAss], { type: 'text/plain;charset=utf-8' });
-    const url = URL.createObjectURL(blob);
-    const baseName = pcm.summary.name.replace(/\.[^.]+$/, '').replace(/[^a-zA-Z0-9_-]+/g, '_');
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `${baseName || 'shorts'}_${template.width}x${template.height}_equalizer.ass`;
-    document.body.appendChild(a);
-    a.click();
-    document.body.removeChild(a);
-    window.setTimeout(() => URL.revokeObjectURL(url), 1500);
-  }, [buildShortsEqAss, pcm.summary.name, template.width, template.height]);
+  const buildShortsEqAss = useCallback(
+    (targetTemplate: ShortsTemplateConfig = activeTemplate) => {
+      const sc = targetTemplate.eqScale;
+      const shortsEqConfig: EqualizerConfig = {
+        ...config,
+        playResX: targetTemplate.width,
+        playResY: targetTemplate.height,
+        posX: Math.round(targetTemplate.width / 2 + (targetTemplate.eqXOffset ?? 0)),
+        posY: Math.round(targetTemplate.eqY),
+        barWidth: Math.max(2, Math.round(config.barWidth * sc)),
+        barGap: Math.max(0, Math.round(config.barGap * sc)),
+        maxHeight: Math.max(12, Math.round(config.maxHeight * sc)),
+        minHeight: Math.max(2, Math.round(config.minHeight * sc)),
+        cornerRadius: Math.max(0, Math.round(config.cornerRadius * sc)),
+        borderWidth: Number((config.borderWidth * sc).toFixed(2)),
+        blur: Number((config.blur * sc).toFixed(2)),
+        radialInnerRadius: Math.max(40, Math.round(config.radialInnerRadius * sc)),
+      };
+      return generateAssDocument(frames, shortsEqConfig, pcm.summary.name);
+    },
+    [frames, config, activeTemplate, pcm.summary.name],
+  );
+
+  const handleDownloadShortsEqAss = useCallback(
+    (targetTemplate: ShortsTemplateConfig = activeTemplate) => {
+      const freshAss = buildShortsEqAss(targetTemplate);
+      const blob = new Blob([freshAss.fullAss], { type: 'text/plain;charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      const baseName = pcm.summary.name.replace(/\.[^.]+$/, '').replace(/[^a-zA-Z0-9_-]+/g, '_');
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `${baseName || 'template'}_${targetTemplate.width}x${targetTemplate.height}_equalizer.ass`;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      window.setTimeout(() => URL.revokeObjectURL(url), 1500);
+    },
+    [buildShortsEqAss, pcm.summary.name, activeTemplate],
+  );
 
   return (
     <div className="min-h-screen bg-[#111315] text-[#E6E9ED]">
@@ -563,6 +600,7 @@ export default function App() {
                   isDecoding={isDecoding}
                   statusMessage={statusMessage}
                   errorMessage={errorMessage}
+                  extractedAudioInfo={extractedAudioInfo}
                 />
 
                 <ThemeGallery
@@ -593,6 +631,7 @@ export default function App() {
 
         {activeTab === 'template' && (
           <ShortsTemplateView
+            studioMode="shorts"
             template={template}
             eqConfig={config}
             activeFrame={activeFrame}
@@ -608,8 +647,32 @@ export default function App() {
             onTemplateChange={(patch) => setTemplate((prev) => ({ ...prev, ...patch }))}
             onResetTemplate={() => setTemplate(DEFAULT_SHORTS_TEMPLATE)}
             onExtractAudioFromVideo={handleUploadFile}
-            onDownloadShortsEqAss={handleDownloadShortsEqAss}
-            getShortsEqAssText={() => buildShortsEqAss().fullAss}
+            onDownloadShortsEqAss={() => handleDownloadShortsEqAss(template)}
+            getShortsEqAssText={() => buildShortsEqAss(template).fullAss}
+            onOpenColabTab={() => setActiveTab('colab')}
+          />
+        )}
+
+        {activeTab === 'youtube' && (
+          <ShortsTemplateView
+            studioMode="youtube"
+            template={youtubeTemplate}
+            eqConfig={config}
+            activeFrame={activeFrame}
+            currentTime={currentTime}
+            duration={pcm.duration}
+            isPlaying={isPlaying}
+            isDecoding={isDecoding}
+            audioSummary={pcm.summary}
+            statusMessage={statusMessage}
+            errorMessage={errorMessage}
+            onTogglePlay={handleTogglePlay}
+            onSeek={handleSeek}
+            onTemplateChange={(patch) => setYoutubeTemplate((prev) => ({ ...prev, ...patch }))}
+            onResetTemplate={() => setYoutubeTemplate(DEFAULT_YOUTUBE_TEMPLATE)}
+            onExtractAudioFromVideo={handleUploadFile}
+            onDownloadShortsEqAss={() => handleDownloadShortsEqAss(youtubeTemplate)}
+            getShortsEqAssText={() => buildShortsEqAss(youtubeTemplate).fullAss}
             onOpenColabTab={() => setActiveTab('colab')}
           />
         )}
@@ -623,10 +686,12 @@ export default function App() {
         )}
 
         {activeTab === 'colab' && (
-          <ColabPcView eqConfig={config} template={template} />
+          <ColabPcView eqConfig={config} template={activeTemplate} />
         )}
 
         {activeTab === 'guide' && <GuideView />}
+
+        {activeTab === 'updates' && <UpdatesView />}
       </main>
     </div>
   );

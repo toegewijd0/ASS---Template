@@ -1,13 +1,71 @@
 import type { VideoFrameMode } from '../utils/faceFraming';
+import type { MotionBgStyle } from '../utils/motionBackgrounds';
 
 export type MediaFitMode = 'cover' | 'contain';
-export type { VideoFrameMode };
+export type BackgroundMode = 'default' | 'motion' | 'custom';
+export type X264Preset =
+  | 'ultrafast'
+  | 'superfast'
+  | 'veryfast'
+  | 'faster'
+  | 'fast'
+  | 'medium'
+  | 'slow'
+  | 'slower'
+  | 'veryslow';
+
+export const X264_PRESETS: X264Preset[] = [
+  'ultrafast',
+  'superfast',
+  'veryfast',
+  'faster',
+  'fast',
+  'medium',
+  'slow',
+  'slower',
+  'veryslow',
+];
+
+export type { VideoFrameMode, MotionBgStyle };
+
+export interface VideoFormatPreset {
+  id: string;
+  label: string;
+  shortLabel: string;
+  width: number;
+  height: number;
+  aspect: string;
+}
+
+export const VIDEO_FORMAT_PRESETS: VideoFormatPreset[] = [
+  { id: 'shorts-1080x1920', label: 'Shorts / Reels (1080×1920 · 9:16)', shortLabel: '9:16 Shorts', width: 1080, height: 1920, aspect: '9:16' },
+  { id: 'shorts-720x1280', label: 'Vertical HD (720×1280 · 9:16)', shortLabel: '720p 9:16', width: 720, height: 1280, aspect: '9:16' },
+  { id: 'youtube-1920x1080', label: 'YouTube Full HD (1920×1080 · 16:9)', shortLabel: '16:9 YT', width: 1920, height: 1080, aspect: '16:9' },
+  { id: 'youtube-1280x720', label: 'YouTube HD (1280×720 · 16:9)', shortLabel: '720p YT', width: 1280, height: 720, aspect: '16:9' },
+  { id: 'youtube-3840x2160', label: 'YouTube 4K (3840×2160 · 16:9)', shortLabel: '4K YT', width: 3840, height: 2160, aspect: '16:9' },
+  { id: 'square-1080x1080', label: 'Square (1080×1080 · 1:1)', shortLabel: '1:1 Sq', width: 1080, height: 1080, aspect: '1:1' },
+  { id: 'portrait-1080x1350', label: 'Portrait Feed (1080×1350 · 4:5)', shortLabel: '4:5 Port', width: 1080, height: 1350, aspect: '4:5' },
+];
 
 export interface ShortsTemplateConfig {
   width: number;
   height: number;
   fps: number;
+  // Whole-video style blueprint selection
+  videoStyleId: string;
+  // VHS Red Grunge outro title card fields
+  outroSpeaker: string;
+  outroTitle: string;
+  outroHighlight: string;
+  outroDate: string;
   // Background layer
+  bgMode: BackgroundMode;
+  motionBgStyle: MotionBgStyle;
+  motionBgBaseColor: string;
+  motionBgAccentColor: string;
+  motionBgSpeed: number; // 0.2..2.5
+  motionBgIntensity: number; // 0.2..1.5
+  motionBgAudioReactive: boolean;
   bgDim: number; // 0..0.85
   bgBlur: number; // 0..30 px
   bgFit: MediaFitMode;
@@ -27,11 +85,18 @@ export interface ShortsTemplateConfig {
   videoRadius: number;
   videoFit: MediaFitMode;
   videoFrameMode: VideoFrameMode;
-  videoZoom: number; // 1.0..2.5
+  videoZoom: number; // 1.0..5.0
   videoOffsetX: number; // -100..100 %
   videoOffsetY: number; // -100..100 %
   faceHeadroomBias: number; // 0.2..0.55
   showFaceGuide: boolean;
+  autoFaceScaleMatch: boolean;
+  faceScaleMode: 'auto-first' | 'manual-ratio';
+  faceTargetHeightRatio: number; // 0.10..0.65
+  faceMinZoom: number; // 1.0..3.0
+  faceMaxZoom: number; // 1.2..5.0
+  faceScaleSensitivity: number; // 0.25..1.5
+  faceTransitionMode: 'cut' | 'smooth';
   // Right-side audio player UI chrome
   showPlayerControls: boolean;
   deviceLabel: string;
@@ -46,6 +111,7 @@ export interface ShortsTemplateConfig {
   controlOpacity: number; // 0.2..1
   // Equalizer integration below card
   showEqualizer: boolean;
+  eqXOffset: number; // horizontal offset from canvas center in px
   eqY: number; // center Y in canvas pixels
   eqScale: number; // 0.35..1.4
   // Reserved subtitle slot guide (for future subtitle cell)
@@ -60,12 +126,31 @@ export interface ShortsTemplateConfig {
   handleColor: string;
   handleOpacity: number; // 0.1..1
   handleFont: string;
+  // Separate encoding & caching controls for Style background render vs Main video render
+  stylePreset: X264Preset;
+  styleCrf: number; // 0..51 (default 30)
+  styleDurationSec: number; // 0 = auto match main duration
+  mainPreset: X264Preset;
+  mainCrf: number; // 0..51 (default 30)
+  mainDurationSec: number; // 0 = auto match media duration
 }
 
 export const DEFAULT_SHORTS_TEMPLATE: ShortsTemplateConfig = {
   width: 1080,
   height: 1920,
   fps: 30,
+  videoStyleId: 'music_player_eq_card',
+  outroSpeaker: 'SPEAKER NAME',
+  outroTitle: 'The Core Question Of',
+  outroHighlight: 'HISTORY & TRUTH',
+  outroDate: '2026 · FULL LECTURE',
+  bgMode: 'motion',
+  motionBgStyle: 'ambient-pillar',
+  motionBgBaseColor: '#0F161D',
+  motionBgAccentColor: '#E8C290',
+  motionBgSpeed: 1.0,
+  motionBgIntensity: 1.0,
+  motionBgAudioReactive: true,
   bgDim: 0.14,
   bgBlur: 0,
   bgFit: 'cover',
@@ -88,6 +173,13 @@ export const DEFAULT_SHORTS_TEMPLATE: ShortsTemplateConfig = {
   videoOffsetY: 0,
   faceHeadroomBias: 0.38,
   showFaceGuide: true,
+  autoFaceScaleMatch: true,
+  faceScaleMode: 'auto-first',
+  faceTargetHeightRatio: 0.28,
+  faceMinZoom: 1.0,
+  faceMaxZoom: 3.5,
+  faceScaleSensitivity: 1.0,
+  faceTransitionMode: 'cut',
   showPlayerControls: true,
   deviceLabel: 'AirPods',
   showAirplayIcon: true,
@@ -100,6 +192,7 @@ export const DEFAULT_SHORTS_TEMPLATE: ShortsTemplateConfig = {
   controlColor: '#FFFFFF',
   controlOpacity: 0.86,
   showEqualizer: true,
+  eqXOffset: 0,
   eqY: 1384,
   eqScale: 0.68,
   showSubtitleGuide: false,
@@ -112,7 +205,104 @@ export const DEFAULT_SHORTS_TEMPLATE: ShortsTemplateConfig = {
   handleColor: '#EDE3CD',
   handleOpacity: 0.78,
   handleFont: 'Georgia, serif',
+  stylePreset: 'veryslow',
+  styleCrf: 30,
+  styleDurationSec: 0,
+  mainPreset: 'veryslow',
+  mainCrf: 30,
+  mainDurationSec: 0,
 };
+
+/**
+ * Cleanly adapts any template config to a new resolution (e.g. 9:16 Shorts <-> 16:9 YouTube <-> 4K <-> 1:1)
+ * while preserving user choices (style, media prefs, colors, handle text, render preset/CRF).
+ */
+export function adaptTemplateForResolution(
+  base: ShortsTemplateConfig,
+  nextWidth: number,
+  nextHeight: number,
+): ShortsTemplateConfig {
+  const w = Math.max(320, Math.round(nextWidth));
+  const h = Math.max(240, Math.round(nextHeight));
+  const isLandscape = w > h * 1.15;
+  const isSquare = Math.abs(w - h) / Math.max(w, h) <= 0.15;
+
+  if (isLandscape) {
+    const s = h / 1080;
+    return {
+      ...base,
+      width: w,
+      height: h,
+      cardX: Math.round(w / 2),
+      cardY: Math.round(h * 0.43),
+      cardWidth: Math.round(Math.min(w - 140 * s, 1320 * s)),
+      cardHeight: Math.round(580 * s),
+      cardRadius: Math.round(40 * s),
+      videoPadding: Math.round(42 * s),
+      videoWidthRatio: 0.52,
+      eqXOffset: Math.round(base.eqXOffset * (w / Math.max(1, base.width))),
+      eqY: Math.round(h * 0.80),
+      eqScale: Number(Math.max(0.4, Math.min(1.4, 0.78 * s)).toFixed(2)),
+      subtitleGuideY: Math.round(h * 0.73),
+      handleY: Math.round(h * 0.90),
+      handleSize: Math.round(28 * s),
+      handleSpacing: Math.round(4 * s),
+    };
+  }
+
+  if (isSquare) {
+    const s = w / 1080;
+    return {
+      ...base,
+      width: w,
+      height: h,
+      cardX: Math.round(w / 2),
+      cardY: Math.round(h * 0.40),
+      cardWidth: Math.round(w * 0.88),
+      cardHeight: Math.round(h * 0.48),
+      cardRadius: Math.round(38 * s),
+      videoPadding: Math.round(36 * s),
+      videoWidthRatio: 0.48,
+      eqXOffset: Math.round(base.eqXOffset * (w / Math.max(1, base.width))),
+      eqY: Math.round(h * 0.78),
+      eqScale: Number(Math.max(0.4, Math.min(1.3, 0.64 * s)).toFixed(2)),
+      subtitleGuideY: Math.round(h * 0.71),
+      handleY: Math.round(h * 0.88),
+      handleSize: Math.round(26 * s),
+      handleSpacing: Math.round(3 * s),
+    };
+  }
+
+  // Portrait (9:16 or 4:5)
+  const sx = w / 1080;
+  const sy = h / 1920;
+  const is45 = h / w < 1.5;
+  return {
+    ...base,
+    width: w,
+    height: h,
+    cardX: Math.round(w / 2),
+    cardY: Math.round(is45 ? h * 0.41 : 822 * sy),
+    cardWidth: Math.round(964 * sx),
+    cardHeight: Math.round(is45 ? h * 0.42 : 540 * sy),
+    cardRadius: Math.round(48 * sx),
+    videoPadding: Math.round(44 * sx),
+    videoWidthRatio: 0.48,
+    eqXOffset: Math.round(base.eqXOffset * (w / Math.max(1, base.width))),
+    eqY: Math.round(is45 ? h * 0.76 : 1384 * sy),
+    eqScale: Number(Math.max(0.35, Math.min(1.35, 0.68 * sx)).toFixed(2)),
+    subtitleGuideY: Math.round(is45 ? h * 0.69 : 1296 * sy),
+    handleY: Math.round(is45 ? h * 0.87 : 1474 * sy),
+    handleSize: Math.round(32 * sx),
+    handleSpacing: Math.round(4 * sx),
+  };
+}
+
+export const DEFAULT_YOUTUBE_TEMPLATE: ShortsTemplateConfig = adaptTemplateForResolution(
+  DEFAULT_SHORTS_TEMPLATE,
+  1920,
+  1080,
+);
 
 export interface RectBox {
   x: number;

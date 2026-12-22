@@ -91,11 +91,17 @@ function rectSubpath(x: number, y: number, w: number, h: number, radius: number)
 /**
  * Tapered glowing horizon needle line (sharp needles at both ends, sleek center thickness).
  */
-function taperedHorizonSubpath(halfSpan: number, centerY: number, halfThick: number, step: number): string {
-  const xL = q(-halfSpan, step);
-  const xR = q(halfSpan, step);
-  const xMidL = q(-halfSpan * 0.42, step);
-  const xMidR = q(halfSpan * 0.42, step);
+function taperedHorizonSubpath(
+  centerX: number,
+  halfSpan: number,
+  centerY: number,
+  halfThick: number,
+  step: number,
+): string {
+  const xL = q(centerX - halfSpan, step);
+  const xR = q(centerX + halfSpan, step);
+  const xMidL = q(centerX - halfSpan * 0.42, step);
+  const xMidR = q(centerX + halfSpan * 0.42, step);
   const yT = q(centerY - halfThick, step);
   const yB = q(centerY + halfThick, step);
   const yC = q(centerY, step);
@@ -107,8 +113,10 @@ function taperedHorizonSubpath(halfSpan: number, centerY: number, halfThick: num
 }
 
 /**
- * Builds the ASS \p1 vector path for one complete frame, centered around (0, 0).
- * Anchored with \an5 (middle-center) and \pos(config.posX, config.posY).
+ * Builds the ASS \p1 vector path for one complete frame, positioned directly in
+ * absolute positive canvas coordinates around (config.posX, config.posY).
+ * Anchored with \an7\pos(0,0) so Aegisub, libass, VSFilter, VLC, and MPV never
+ * shift or jump bounding boxes frame-to-frame!
  */
 export function buildFrameDrawings(
   frame: SpectrumFrame,
@@ -122,80 +130,90 @@ export function buildFrameDrawings(
   const maxH = Math.max(10, config.maxHeight);
   const minH = Math.max(2, config.minHeight);
   const totalW = n * bw + Math.max(0, n - 1) * gap;
+  const ox = Math.round(config.posX);
+  const oy = Math.round(config.posY);
   const leftStart = -totalW / 2;
 
   const primaryParts: string[] = [];
   const secondaryParts: string[] = [];
 
   if (config.style === 'horizon') {
-    // Matches the uploaded reference image: rounded dot-to-capsule ticks floating above a tapered needle line
-    const baseY = q(-6, step);
+    const scaleHint = Math.max(0.45, Math.min(1.6, bw / 8));
+    const baseY = q(-6 * scaleHint, step);
     const pillRadius = Math.max(config.cornerRadius, Math.floor(bw / 2));
     for (let i = 0; i < n; i++) {
       const h = Math.max(bw, q(minH + values[i] * (maxH - minH), step));
-      const x = q(leftStart + i * (bw + gap), step);
-      const y = q(baseY - h, step);
+      const x = q(ox + leftStart + i * (bw + gap), step);
+      const y = q(oy + baseY - h, step);
       primaryParts.push(rectSubpath(x, y, bw, h, pillRadius));
     }
     if (config.showHorizonLine) {
-      secondaryParts.push(taperedHorizonSubpath(totalW * 0.56, q(14, step), 3.5, step));
+      secondaryParts.push(
+        taperedHorizonSubpath(
+          ox,
+          totalW * 0.56,
+          q(oy + 14 * scaleHint, step),
+          Math.max(1.5, 3.5 * scaleHint),
+          step,
+        ),
+      );
     }
   } else if (config.style === 'bars' || config.style === 'peaks') {
     const baseY = maxH / 2;
     for (let i = 0; i < n; i++) {
       const h = Math.max(minH, q(minH + values[i] * (maxH - minH), step));
-      const x = q(leftStart + i * (bw + gap), step);
-      const y = q(baseY - h, step);
+      const x = q(ox + leftStart + i * (bw + gap), step);
+      const y = q(oy + baseY - h, step);
       primaryParts.push(rectSubpath(x, y, bw, h, config.cornerRadius));
 
       if (config.style === 'peaks' && config.useSecondaryColor) {
         const capH = Math.max(3, Math.min(8, Math.round(bw * 0.32)));
-        const peakY = q(baseY - Math.max(minH, peaks[i] * maxH) - capH - 4, step);
+        const peakY = q(oy + baseY - Math.max(minH, peaks[i] * maxH) - capH - 4, step);
         secondaryParts.push(rectSubpath(x, peakY, bw, capH, Math.min(2, config.cornerRadius)));
       }
     }
     if (config.showHorizonLine) {
-      secondaryParts.push(taperedHorizonSubpath(totalW * 0.54, baseY + 12, 2.5, step));
+      secondaryParts.push(taperedHorizonSubpath(ox, totalW * 0.54, oy + baseY + 12, 2.5, step));
     }
   } else if (config.style === 'mirror') {
     for (let i = 0; i < n; i++) {
       const h = Math.max(minH, q(minH + values[i] * (maxH - minH), step));
       const halfH = Math.max(2, Math.round(h / 2));
-      const x = q(leftStart + i * (bw + gap), step);
-      const y = q(-halfH, step);
+      const x = q(ox + leftStart + i * (bw + gap), step);
+      const y = q(oy - halfH, step);
       primaryParts.push(rectSubpath(x, y, bw, halfH * 2, config.cornerRadius));
 
       if (config.useSecondaryColor) {
         const capH = Math.max(2, Math.min(6, Math.round(bw * 0.25)));
         const peakHalf = Math.max(halfH, q(peaks[i] * (maxH / 2), step));
-        secondaryParts.push(rectSubpath(x, -peakHalf - capH - 3, bw, capH, 1));
-        secondaryParts.push(rectSubpath(x, peakHalf + 3, bw, capH, 1));
+        secondaryParts.push(rectSubpath(x, oy - peakHalf - capH - 3, bw, capH, 1));
+        secondaryParts.push(rectSubpath(x, oy + peakHalf + 3, bw, capH, 1));
       }
     }
     if (config.showHorizonLine) {
-      secondaryParts.push(taperedHorizonSubpath(totalW * 0.54, 0, 2, step));
+      secondaryParts.push(taperedHorizonSubpath(ox, totalW * 0.54, oy, 2, step));
     }
   } else if (config.style === 'diamonds') {
     for (let i = 0; i < n; i++) {
-      const cx = q(leftStart + i * (bw + gap) + bw / 2, step);
+      const cx = q(ox + leftStart + i * (bw + gap) + bw / 2, step);
       const halfH = Math.max(Math.round(minH / 2), q((minH + values[i] * (maxH - minH)) / 2, step));
       const halfW = Math.max(3, q(bw * 0.65, step));
-      primaryParts.push(`m ${cx} ${-halfH} l ${cx + halfW} 0 ${cx} ${halfH} ${cx - halfW} 0`);
+      primaryParts.push(`m ${cx} ${oy - halfH} l ${cx + halfW} ${oy} ${cx} ${oy + halfH} ${cx - halfW} ${oy}`);
       if (config.useSecondaryColor) {
         const dotR = 3;
         const py = q(peaks[i] * (maxH / 2) + 10, step);
-        secondaryParts.push(`m ${cx} ${-py - dotR} l ${cx + dotR} ${-py} ${cx} ${-py + dotR} ${cx - dotR} ${-py}`);
-        secondaryParts.push(`m ${cx} ${py - dotR} l ${cx + dotR} ${py} ${cx} ${py + dotR} ${cx - dotR} ${py}`);
+        secondaryParts.push(`m ${cx} ${oy - py - dotR} l ${cx + dotR} ${oy - py} ${cx} ${oy - py + dotR} ${cx - dotR} ${oy - py}`);
+        secondaryParts.push(`m ${cx} ${oy + py - dotR} l ${cx + dotR} ${oy + py} ${cx} ${oy + py + dotR} ${cx - dotR} ${oy + py}`);
       }
     }
     if (config.showHorizonLine) {
-      secondaryParts.push(taperedHorizonSubpath(totalW * 0.55, 0, 2, step));
+      secondaryParts.push(taperedHorizonSubpath(ox, totalW * 0.55, oy, 2, step));
     }
   } else if (config.style === 'waveform') {
-    const baseY = maxH / 2;
+    const baseY = oy + maxH / 2;
     const pts: Array<[number, number]> = [];
     for (let i = 0; i < n; i++) {
-      const x = q(leftStart + (n <= 1 ? 0 : (i / (n - 1)) * totalW), step);
+      const x = q(ox + leftStart + (n <= 1 ? 0 : (i / (n - 1)) * totalW), step);
       const h = Math.max(minH, q(minH + values[i] * (maxH - minH), step));
       pts.push([x, q(baseY - h, step)]);
     }
@@ -237,27 +255,27 @@ export function buildFrameDrawings(
       const outerR = innerR + len;
       const shiftY = innerR * 0.72;
 
-      const x1 = q(cos * innerR + px, step);
-      const y1 = q(sin * innerR + py + shiftY, step);
-      const x2 = q(cos * innerR - px, step);
-      const y2 = q(sin * innerR - py + shiftY, step);
-      const x3 = q(cos * outerR - px, step);
-      const y3 = q(sin * outerR - py + shiftY, step);
-      const x4 = q(cos * outerR + px, step);
-      const y4 = q(sin * outerR + py + shiftY, step);
+      const x1 = q(ox + cos * innerR + px, step);
+      const y1 = q(oy + sin * innerR + py + shiftY, step);
+      const x2 = q(ox + cos * innerR - px, step);
+      const y2 = q(oy + sin * innerR - py + shiftY, step);
+      const x3 = q(ox + cos * outerR - px, step);
+      const y3 = q(oy + sin * outerR - py + shiftY, step);
+      const x4 = q(ox + cos * outerR + px, step);
+      const y4 = q(oy + sin * outerR + py + shiftY, step);
       primaryParts.push(`m ${x1} ${y1} l ${x4} ${y4} ${x3} ${y3} ${x2} ${y2}`);
 
       if (config.useSecondaryColor) {
         const peakR = Math.max(outerR + 5, innerR + peaks[i] * maxH * 0.78 + 5);
         const capLen = 4;
-        const cx1 = q(cos * peakR + px, step);
-        const cy1 = q(sin * peakR + py + shiftY, step);
-        const cx2 = q(cos * peakR - px, step);
-        const cy2 = q(sin * peakR - py + shiftY, step);
-        const cx3 = q(cos * (peakR + capLen) - px, step);
-        const cy3 = q(sin * (peakR + capLen) - py + shiftY, step);
-        const cx4 = q(cos * (peakR + capLen) + px, step);
-        const cy4 = q(sin * (peakR + capLen) + py + shiftY, step);
+        const cx1 = q(ox + cos * peakR + px, step);
+        const cy1 = q(oy + sin * peakR + py + shiftY, step);
+        const cx2 = q(ox + cos * peakR - px, step);
+        const cy2 = q(oy + sin * peakR - py + shiftY, step);
+        const cx3 = q(ox + cos * (peakR + capLen) - px, step);
+        const cy3 = q(oy + sin * (peakR + capLen) - py + shiftY, step);
+        const cx4 = q(ox + cos * (peakR + capLen) + px, step);
+        const cy4 = q(oy + sin * (peakR + capLen) + py + shiftY, step);
         secondaryParts.push(`m ${cx1} ${cy1} l ${cx4} ${cy4} ${cx3} ${cy3} ${cx2} ${cy2}`);
       }
     }
@@ -273,28 +291,28 @@ export function buildFrameDrawings(
       const len = Math.max(minH, minH + values[i] * maxH * 0.65);
       const outerR = innerR + len;
 
-      const x1 = q(cos * innerR + px, step);
-      const y1 = q(sin * innerR + py, step);
-      const x2 = q(cos * innerR - px, step);
-      const y2 = q(sin * innerR - py, step);
-      const x3 = q(cos * outerR - px, step);
-      const y3 = q(sin * outerR - py, step);
-      const x4 = q(cos * outerR + px, step);
-      const y4 = q(sin * outerR + py, step);
+      const x1 = q(ox + cos * innerR + px, step);
+      const y1 = q(oy + sin * innerR + py, step);
+      const x2 = q(ox + cos * innerR - px, step);
+      const y2 = q(oy + sin * innerR - py, step);
+      const x3 = q(ox + cos * outerR - px, step);
+      const y3 = q(oy + sin * outerR - py, step);
+      const x4 = q(ox + cos * outerR + px, step);
+      const y4 = q(oy + sin * outerR + py, step);
 
       primaryParts.push(`m ${x1} ${y1} l ${x4} ${y4} ${x3} ${y3} ${x2} ${y2}`);
 
       if (config.useSecondaryColor) {
         const peakR = Math.max(outerR + 4, innerR + peaks[i] * maxH * 0.65 + 4);
         const capLen = 5;
-        const cx1 = q(cos * peakR + px, step);
-        const cy1 = q(sin * peakR + py, step);
-        const cx2 = q(cos * peakR - px, step);
-        const cy2 = q(sin * peakR - py, step);
-        const cx3 = q(cos * (peakR + capLen) - px, step);
-        const cy3 = q(sin * (peakR + capLen) - py, step);
-        const cx4 = q(cos * (peakR + capLen) + px, step);
-        const cy4 = q(sin * (peakR + capLen) + py, step);
+        const cx1 = q(ox + cos * peakR + px, step);
+        const cy1 = q(oy + sin * peakR + py, step);
+        const cx2 = q(ox + cos * peakR - px, step);
+        const cy2 = q(oy + sin * peakR - py, step);
+        const cx3 = q(ox + cos * (peakR + capLen) - px, step);
+        const cy3 = q(oy + sin * (peakR + capLen) - py, step);
+        const cx4 = q(ox + cos * (peakR + capLen) + px, step);
+        const cy4 = q(oy + sin * (peakR + capLen) + py, step);
         secondaryParts.push(`m ${cx1} ${cy1} l ${cx4} ${cy4} ${cx3} ${cy3} ${cx2} ${cy2}`);
       }
     }
@@ -321,6 +339,8 @@ function buildPerBarDrawings(
   const maxH = Math.max(10, config.maxHeight);
   const minH = Math.max(2, config.minHeight);
   const totalW = n * bw + Math.max(0, n - 1) * gap;
+  const ox = Math.round(config.posX);
+  const oy = Math.round(config.posY);
   const leftStart = -totalW / 2;
   const items: Array<{ effect: string; path: string; colorHex: string; layerOffset: number }> = [];
 
@@ -336,32 +356,33 @@ function buildPerBarDrawings(
       const px = -sin * halfW;
       const py = cos * halfW;
       const outerR = innerR + Math.max(minH, minH + values[i] * maxH * 0.65);
-      const p = `m ${q(cos * innerR + px, step)} ${q(sin * innerR + py, step)} l ${q(cos * outerR + px, step)} ${q(sin * outerR + py, step)} ${q(cos * outerR - px, step)} ${q(sin * outerR - py, step)} ${q(cos * innerR - px, step)} ${q(sin * innerR - py, step)}`;
+      const p = `m ${q(ox + cos * innerR + px, step)} ${q(oy + sin * innerR + py, step)} l ${q(ox + cos * outerR + px, step)} ${q(oy + sin * outerR + py, step)} ${q(ox + cos * outerR - px, step)} ${q(oy + sin * outerR - py, step)} ${q(ox + cos * innerR - px, step)} ${q(oy + sin * innerR - py, step)}`;
       items.push({ effect: `eq-b${i + 1}`, path: p, colorHex, layerOffset: 0 });
     } else if (config.style === 'mirror' || config.style === 'diamonds') {
       const h = Math.max(minH, q(minH + values[i] * (maxH - minH), step));
       const halfH = Math.max(2, Math.round(h / 2));
-      const x = q(leftStart + i * (bw + gap), step);
+      const x = q(ox + leftStart + i * (bw + gap), step);
       items.push({
         effect: `eq-b${i + 1}`,
-        path: rectSubpath(x, -halfH, bw, halfH * 2, config.cornerRadius),
+        path: rectSubpath(x, oy - halfH, bw, halfH * 2, config.cornerRadius),
         colorHex,
         layerOffset: 0,
       });
     } else if (config.style === 'horizon') {
+      const scaleHint = Math.max(0.45, Math.min(1.6, bw / 8));
       const h = Math.max(bw, q(minH + values[i] * (maxH - minH), step));
-      const x = q(leftStart + i * (bw + gap), step);
+      const x = q(ox + leftStart + i * (bw + gap), step);
       const pillRadius = Math.max(config.cornerRadius, Math.floor(bw / 2));
       items.push({
         effect: `eq-b${i + 1}`,
-        path: rectSubpath(x, q(-6 - h, step), bw, h, pillRadius),
+        path: rectSubpath(x, q(oy - 6 * scaleHint - h, step), bw, h, pillRadius),
         colorHex,
         layerOffset: 0,
       });
     } else {
-      const baseY = maxH / 2;
+      const baseY = oy + maxH / 2;
       const h = Math.max(minH, q(minH + values[i] * (maxH - minH), step));
-      const x = q(leftStart + i * (bw + gap), step);
+      const x = q(ox + leftStart + i * (bw + gap), step);
       items.push({
         effect: `eq-b${i + 1}`,
         path: rectSubpath(x, q(baseY - h, step), bw, h, config.cornerRadius),
@@ -384,7 +405,7 @@ export function generateAssDocument(
   const safeStyleName = config.styleName.replace(/[^a-zA-Z0-9_-]/g, '') || 'AudioEQ';
   const stylePrimary = hexToAssStyleColor(config.primaryColor, config.opacity);
   const styleBorder = hexToAssStyleColor(config.borderColor, config.opacity);
-  const styleLine = `Style: ${safeStyleName},Arial,20,${stylePrimary},&H000000FF,${styleBorder},&H00000000,0,0,0,0,100,100,0,0,1,${config.borderWidth},0,5,0,0,0,1`;
+  const styleLine = `Style: ${safeStyleName},Arial,20,${stylePrimary},&H000000FF,${styleBorder},&H00000000,0,0,0,0,100,100,0,0,1,${config.borderWidth},0,7,0,0,0,1`;
 
   const alphaByte = opacityToAssAlphaByte(config.opacity);
   const primaryAss = hexToAssColor(config.primaryColor);
@@ -394,8 +415,6 @@ export function generateAssDocument(
   const bordTag = `\\bord${config.borderWidth}`;
   const bordColorTag = config.borderWidth > 0 ? `\\3c${borderAss}` : '';
   const alphaTag = alphaByte !== '00' ? `\\1a&H${alphaByte}&` : '';
-  const posX = Math.round(config.posX);
-  const posY = Math.round(config.posY);
 
   const frameDur = 1 / Math.max(1, config.fps);
   const baseOffset = config.timeOffset;
@@ -436,13 +455,13 @@ export function generateAssDocument(
       for (const entry of compactEntries) {
         const s = formatAssTime(entry.start);
         const e = formatAssTime(entry.end);
-        const baseTags = `\\an5\\pos(${posX},${posY})${bordTag}${bordColorTag}${blurTag}${alphaTag}\\shad0`;
+        const baseTags = `\\an7\\pos(0,0)${bordTag}${bordColorTag}${blurTag}${alphaTag}\\shad0`;
         events.push(
           `Dialogue: ${config.layer},${s},${e},${safeStyleName},,0,0,0,eq-main,{${baseTags}\\1c${primaryAss}\\p1}${entry.primary}{\\p0}`,
         );
         if (entry.secondary) {
           const secBlur = config.style === 'horizon' ? `\\blur${Number(Math.max(1.2, config.blur * 1.6).toFixed(1))}` : blurTag;
-          const secTags = `\\an5\\pos(${posX},${posY})${bordTag}${bordColorTag}${secBlur}${alphaTag}\\shad0`;
+          const secTags = `\\an7\\pos(0,0)${bordTag}${bordColorTag}${secBlur}${alphaTag}\\shad0`;
           events.push(
             `Dialogue: ${config.layer + 1},${s},${e},${safeStyleName},,0,0,0,eq-peak,{${secTags}\\1c${secondaryAss}\\p1}${entry.secondary}{\\p0}`,
           );
@@ -459,20 +478,24 @@ export function generateAssDocument(
         for (const bar of bars) {
           const cAss = hexToAssColor(bar.colorHex);
           events.push(
-            `Dialogue: ${config.layer + bar.layerOffset},${s},${e},${safeStyleName},,0,0,0,${bar.effect},{\\an5\\pos(${posX},${posY})${bordTag}${bordColorTag}${blurTag}${alphaTag}\\shad0\\1c${cAss}\\p1}${bar.path}{\\p0}`,
+            `Dialogue: ${config.layer + bar.layerOffset},${s},${e},${safeStyleName},,0,0,0,${bar.effect},{\\an7\\pos(0,0)${bordTag}${bordColorTag}${blurTag}${alphaTag}\\shad0\\1c${cAss}\\p1}${bar.path}{\\p0}`,
           );
         }
       }
     }
   }
 
+  const rx = Math.round(config.playResX);
+  const ry = Math.round(config.playResY);
   const headerLines = [
     '[Script Info]',
     `; Generated by ASS EQ Studio`,
     `; Source: ${sourceTitle}`,
     'ScriptType: v4.00+',
-    `PlayResX: ${Math.round(config.playResX)}`,
-    `PlayResY: ${Math.round(config.playResY)}`,
+    `PlayResX: ${rx}`,
+    `PlayResY: ${ry}`,
+    `LayoutResX: ${rx}`,
+    `LayoutResY: ${ry}`,
     'WrapStyle: 0',
     'ScaledBorderAndShadow: yes',
     '',

@@ -13,7 +13,7 @@
     font-family: var(--font-sans);
     background-color: #111315;
     color: #e6e9ed;
-    overflow-x: hidden;
+    overflow-x: clip;
   }
 }
 

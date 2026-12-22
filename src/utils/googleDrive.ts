@@ -114,6 +114,77 @@ export async function listDriveMediaFiles(
   return Array.isArray(data.files) ? data.files : [];
 }
 
+export async function listDriveVisualMediaFiles(
+  accessToken: string,
+  search = '',
+): Promise<DriveMediaFile[]> {
+  let q = "trashed = false and (mimeType contains 'video/' or mimeType contains 'image/')";
+  const trimmed = search.trim();
+  if (trimmed) {
+    q += ` and name contains '${escapeDriveQuery(trimmed)}'`;
+  }
+
+  const params = new URLSearchParams({
+    q,
+    fields: 'files(id,name,mimeType,size,modifiedTime)',
+    orderBy: 'modifiedTime desc',
+    pageSize: '40',
+    supportsAllDrives: 'true',
+    includeItemsFromAllDrives: 'true',
+  });
+
+  const resp = await fetch(`https://www.googleapis.com/drive/v3/files?${params.toString()}`, {
+    headers: { Authorization: `Bearer ${accessToken}` },
+  });
+
+  if (resp.status === 401) {
+    cachedAccessToken = null;
+    throw new DriveAuthError();
+  }
+  if (!resp.ok) {
+    throw new Error(`Google Drive request failed (HTTP ${resp.status}).`);
+  }
+
+  const data = (await resp.json()) as { files?: DriveMediaFile[] };
+  return Array.isArray(data.files) ? data.files : [];
+}
+
+export async function listDriveFontFiles(
+  accessToken: string,
+  search = '',
+): Promise<DriveMediaFile[]> {
+  let q =
+    "trashed = false and (name contains '.ttf' or name contains '.otf' or name contains '.ttc' or name contains '.woff' or mimeType contains 'font/')";
+  const trimmed = search.trim();
+  if (trimmed) {
+    q += ` and name contains '${escapeDriveQuery(trimmed)}'`;
+  }
+
+  const params = new URLSearchParams({
+    q,
+    fields: 'files(id,name,mimeType,size,modifiedTime)',
+    orderBy: 'modifiedTime desc',
+    pageSize: '40',
+    supportsAllDrives: 'true',
+    includeItemsFromAllDrives: 'true',
+  });
+
+  const resp = await fetch(`https://www.googleapis.com/drive/v3/files?${params.toString()}`, {
+    headers: { Authorization: `Bearer ${accessToken}` },
+  });
+
+  if (resp.status === 401) {
+    cachedAccessToken = null;
+    throw new DriveAuthError();
+  }
+  if (!resp.ok) {
+    throw new Error(`Google Drive request failed (HTTP ${resp.status}).`);
+  }
+
+  const data = (await resp.json()) as { files?: DriveMediaFile[] };
+  return Array.isArray(data.files) ? data.files : [];
+}
+
 export async function downloadDriveFileAsBlobFile(
   accessToken: string,
   item: DriveMediaFile,
