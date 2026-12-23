@@ -296,3 +296,143 @@ test('parseCustomStyleInput supports raw snippet, function wrapper, and JSON pre
   assert.equal(jsonPreset.pySnippet, 'rgb = rgb * 1.1');
 });
 
+test('Python engine overrides truncated recorded_face_keyframes, crops full frame accurately, holds cut keyframes, and rescales merged ASS PlayRes', () => {
+  const script = generateWindowsRenderEngine(
+    DEFAULT_CONFIG,
+    { ...DEFAULT_SHORTS_TEMPLATE, videoFrameMode: 'auto-face', faceTransitionMode: 'cut' },
+    { mainFilename: 'speaker.mp4', mainIsVideo: true, durationSec: 88.36, includeSubtitlesInRender: true },
+  );
+  // Extract module defs before the __main__ / CONFIG execution guard
+  const cutMarker = '\nif __name__ == "__main__":';
+  const mainIdx = script.indexOf(cutMarker);
+  assert.ok(mainIdx > 0, 'Expected __main__ guard in generated Windows script');
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ass_eq_py_test_'));
+  const modPath = path.join(tmpDir, 'engine_mod.py');
+  const testPath = path.join(tmpDir, 'run_checks.py');
+  const jsonPath = path.join(tmpDir, '7.json');
+  const eqAssPath = path.join(tmpDir, 'eq.ass');
+  const subAssPath = path.join(tmpDir, 'sub.ass');
+  const mergedAssPath = path.join(tmpDir, 'merged.ass');
+
+  fs.writeFileSync(modPath, script.slice(0, mainIdx) + '\n', 'utf8');
+  fs.writeFileSync(
+    jsonPath,
+    JSON.stringify({
+      width: 1920,
+      height: 1080,
+      scenes: [
+        { start: 0.0, end: 22.28, bbox: { left: 300, top: 200, right: 420, bottom: 320 } },
+        { start: 22.28, end: 34.24, faces: [{ bbox: [1500, 180, 1700, 380], is_speaker: true, score: 0.9 }, { bbox: [200, 200, 450, 450], is_speaker: false, score: 0.9 }] },
+        { start: 34.24, end: 52.0, center_x: 0.55, center_y: 0.4, height: 0.3 },
+        { start: 52.0, end: 88.36, speaker_box: [900, 200, 1100, 500] },
+      ],
+    }),
+    'utf8',
+  );
+  fs.writeFileSync(
+    eqAssPath,
+    [
+      '[Script Info]',
+      'ScriptType: v4.00+',
+      'PlayResX: 1080',
+      'PlayResY: 1920',
+      '[V4+ Styles]',
+      'Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding',
+      'Style: AudioEQ,Arial,20,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,0,0,7,0,0,0,1',
+      'Style: Channel,Terminal Greek 737 (437G),67,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,-1,0,0,0,100,100,0,0,1,2,2,2,10,10,10,1',
+      '[Events]',
+      'Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text',
+      'Dialogue: 0,0:00:00.00,0:01:28.36,Channel,,0,0,0,,{\\pos(540,1660)}Masaf Fars',
+      'Dialogue: 0,0:00:00.00,0:00:00.05,AudioEQ,,0,0,0,,{\\an7\\pos(0,0)\\p1}m 100 100 l 110 100 110 120 100 120',
+    ].join('\n'),
+    'utf8',
+  );
+  fs.writeFileSync(
+    subAssPath,
+    [
+      '[Script Info]',
+      'ScriptType: v4.00+',
+      'PlayResX: 720',
+      'PlayResY: 1280',
+      '[V4+ Styles]',
+      'Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding',
+      'Style: Sub,Morabba,61,&H00FFFFFF,&H0000FFFF,&H00000000,&H00000000,-1,0,0,0,100,100,0,0,1,0,0,5,60,60,40,1',
+      '[Events]',
+      'Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text',
+      'Dialogue: 10,0:00:44.00,0:00:46.00,Sub,,0,0,0,,{\\pos(360,900)}و نسل بابرکت',
+    ].join('\n'),
+    'utf8',
+  );
+  fs.writeFileSync(
+    testPath,
+    `import importlib.util, json, sys, types
+sys.modules.setdefault("numpy", types.ModuleType("numpy"))
+pil_mod = types.ModuleType("PIL")
+for _sub in ("Image", "ImageDraw", "ImageFilter", "ImageFont"):
+    setattr(pil_mod, _sub, types.ModuleType(f"PIL.{_sub}"))
+sys.modules.setdefault("PIL", pil_mod)
+spec = importlib.util.spec_from_file_location("engine_mod", ${JSON.stringify(modPath)})
+m = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(m)
+
+# 1. Truncated recorded_face_keyframes (0..1s) MUST NOT override fuller 4-scene JSON (0..88.36s)
+cfg = {
+    "video_frame_mode": "auto-face",
+    "face_headroom_bias": 0.38,
+    "recorded_face_keyframes": [{"startTime": 0.0, "endTime": 1.0, "cx": 0.529, "cy": 0.447, "adaptiveZoom": 3.5}],
+}
+targets = m._select_face_targets(cfg, ${JSON.stringify(jsonPath)}, 88.36, 1.0)
+assert len(targets) == 4, f"Expected 4 JSON scenes, got {len(targets)}"
+assert abs(targets[1]["cx"] - (1600.0 / 1920.0)) < 0.01, f"Expected is_speaker face on right, got {targets[1]['cx']}"
+assert abs(targets[2]["cx"] - 0.55) < 0.001
+
+# 2. Full-frame crop preserves off-center faces without pre-center-crop distortion
+sx_l, sy_l, sw_l, sh_l = m._compute_exact_scene_crop(0.18, 0.45, 1.0, 0.38, 1920, 1080, 420, 452)
+sx_r, sy_r, sw_r, sh_r = m._compute_exact_scene_crop(0.82, 0.45, 1.0, 0.38, 1920, 1080, 420, 452)
+assert sx_l == 0, f"Expected left crop anchored at x=0, got {sx_l}"
+assert sx_r > 800, f"Expected right crop near far right edge, got {sx_r}"
+assert sw_l % 2 == 0 and sh_l % 2 == 0
+
+# 3. Cut mode holds keyframe a (NOT b) during [t0, t1)
+kfs = [{"t": 0.0, "zoom": 1.35, "cx": 0.2, "cy": 0.4, "headroom": 0.38}, {"t": 22.0, "zoom": 1.0, "cx": 0.8, "cy": 0.5, "headroom": 0.38}, {"t": 90.0, "zoom": 1.0, "cx": 0.8, "cy": 0.5, "headroom": 0.38}]
+z0, cx0, _, _ = m._evaluate_keyframe_at_time(kfs, 5.0, "cut")
+assert abs(z0 - 1.35) < 1e-6 and abs(cx0 - 0.2) < 1e-6, f"Cut mode jumped early: z={z0}, cx={cx0}"
+z1, cx1, _, _ = m._evaluate_keyframe_at_time(kfs, 25.0, "cut")
+assert abs(z1 - 1.0) < 1e-6 and abs(cx1 - 0.8) < 1e-6
+
+# 4. merge_ass_files rescales 720x1280 Morabba style -> 1080x1920 (61 -> 92) and \\pos(360,900) -> (540,1350)
+out_p = m.merge_ass_files(${JSON.stringify(eqAssPath)}, ${JSON.stringify(subAssPath)}, ${JSON.stringify(mergedAssPath)}, 1080, 1920)
+merged = open(out_p, encoding="utf-8").read()
+assert "Style: Sub,Morabba,92," in merged, f"Expected rescaled Fontsize 92 in:\\n{merged}"
+assert "\\\\pos(540.0,1350.0)" in merged, f"Expected rescaled \\\\pos in:\\n{merged}"
+assert "و نسل بابرکت" in merged
+assert "Masaf Fars" in merged
+
+# 5. apply_channel_handle_to_eq_ass defaults match exact requested style and position
+ch_out_p = m.apply_channel_handle_to_eq_ass(${JSON.stringify(eqAssPath)}, ${JSON.stringify(path.join(tmpDir, 'ch_default.ass'))}, {"show_handle": True, "handle_text": "Masaf Fars", "width": 1080}, 90.0)
+ch_txt = open(ch_out_p, encoding="utf-8").read()
+assert "Style: Channel,Terminal Greek 737 (437G),67,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,-1,0,0,0,100,100,0.0,0,1,2,2,2,10,10,10,1" in ch_txt or "Style: Channel,Terminal Greek 737 (437G),67,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,-1,0,0,0,100,100,0,0,1,2,2,2,10,10,10,1" in ch_txt, f"Unexpected Channel style in:\\n{ch_txt}"
+assert "Dialogue: 0,0:00:00.00,0:01:30.00,Channel,,0,0,0,,{\\\\pos(540,1660)}Masaf Fars" in ch_txt, f"Unexpected Channel dialogue in:\\n{ch_txt}"
+
+print("ALL PYTHON ENGINE CHECKS PASSED")
+`,
+    'utf8',
+  );
+  // Regression guards: never emit parallel [main:v]trim=...concat=n= or format=rgba compositor bloat
+  assert.match(script, /def _render_framed_main_video\(/);
+  assert.doesNotMatch(script, /concat=n=/);
+  assert.doesNotMatch(script, /format=rgba\[blackbase\]/);
+  assert.doesNotMatch(script, /format=rgba\[bgv\]/);
+  assert.doesNotMatch(script, /format=rgba\[bgraw\]/);
+  assert.doesNotMatch(script, /format=rgba\[mainclip\]/);
+  assert.match(script, /"handle_font": "Terminal Greek 737 \(437G\)"/);
+  assert.match(script, /"handle_size": 67/);
+  assert.match(script, /"handle_bold": True/);
+  assert.match(script, /"handle_y": 1660/);
+  try {
+    const out = execFileSync('python3', [testPath], { encoding: 'utf8' });
+    assert.match(out, /ALL PYTHON ENGINE CHECKS PASSED/);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

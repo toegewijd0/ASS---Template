@@ -1145,7 +1145,11 @@ export function ShortsTemplateView({
 
   const recordedFaceTrack = useMemo(() => {
     const layout = computeShortsCardLayout(template);
-    const dur = template.mainDurationSec > 0 ? template.mainDurationSec : renderDuration;
+    const maxTrackEnd = faceTrack?.targets?.reduce((acc, t) => Math.max(acc, t.endTime || 0), 0) ?? 0;
+    const dur =
+      template.mainDurationSec > 0
+        ? template.mainDurationSec
+        : Math.max(mainMeta?.duration ?? 0, maxTrackEnd, effectiveDuration, renderDuration);
     return buildRecordedFaceTrackPlan({
       track: faceTrack,
       srcW: mainMeta?.width ?? faceTrack?.videoWidth ?? 1920,
@@ -1166,6 +1170,7 @@ export function ShortsTemplateView({
   }, [
     faceTrack,
     mainMeta,
+    effectiveDuration,
     renderDuration,
     template,
   ]);
@@ -1181,7 +1186,10 @@ export function ShortsTemplateView({
       mainIsVideo: mainMedia?.type === 'video',
       savedMainPath: savedMediaPaths.main,
       audioFilename: audioSummary.name,
-      durationSec: template.mainDurationSec > 0 ? template.mainDurationSec : renderDuration,
+      durationSec:
+        template.mainDurationSec > 0
+          ? template.mainDurationSec
+          : Math.max(mainMeta?.duration ?? 0, effectiveDuration, renderDuration),
       faceJsonFilename: faceTrack?.sourceName,
       faceTargets: faceTrack?.targets ?? [],
       recordedFaceTrack,
@@ -1220,6 +1228,8 @@ export function ShortsTemplateView({
       fontsDir,
       bgMedia,
       mainMedia,
+      mainMeta,
+      effectiveDuration,
       savedMediaPaths,
       audioSummary.name,
       renderDuration,

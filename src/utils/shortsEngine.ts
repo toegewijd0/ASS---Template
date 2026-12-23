@@ -280,7 +280,7 @@ def _build_keyframe_zoompan_exprs(kfs, transition_mode):
         if transition_mode == "smooth" and abs(b - a) > 1e-9:
             s = _smoothstep_seg(kfs[i]["t"], kfs[i + 1]["t"])
             return f"{a:.6f}+({b:.6f}-{a:.6f})*({s})"
-        return f"{b:.6f}"
+        return f"{a:.6f}"
 
     def build(getter):
         expr = f"{float(getter(kfs[-1])):.6f}"
@@ -320,7 +320,7 @@ def _evaluate_keyframe_at_time(kfs, time_sec, transition_mode):
                     va, vb = float(a.get(key, default)), float(b.get(key, default))
                     return va + (vb - va) * s
                 return _lr("zoom", 1.0), _lr("cx", 0.5), _lr("cy", 0.5), _lr("headroom", 0.38)
-            return float(b["zoom"]), float(b["cx"]), float(b["cy"]), float(b.get("headroom", 0.38))
+            return float(a["zoom"]), float(a["cx"]), float(a["cy"]), float(a.get("headroom", 0.38))
     kl = kfs[-1]
     return float(kl["zoom"]), float(kl["cx"]), float(kl["cy"]), float(kl.get("headroom", 0.38))
 
@@ -534,13 +534,14 @@ def apply_channel_handle_to_eq_ass(src_path, out_path, cfg, dur):
     show = bool(cfg.get("show_handle", True))
     w = int(cfg.get("width", 1080))
     px = int(round(float(cfg.get("handle_x", w / 2.0))))
-    py = int(round(float(cfg.get("handle_y", 1696))))
+    py = int(round(float(cfg.get("handle_y", 1660))))
     end_str = _fmt_ass_time(max(0.5, float(dur or 90)))
-    font = str(cfg.get("handle_font") or "CordiaUPC").split(",")[0].strip().strip("'\"") or "CordiaUPC"
-    size = max(8, int(round(float(cfg.get("handle_size", 98)))))
+    font = str(cfg.get("handle_font") or "Terminal Greek 737 (437G)").split(",")[0].strip().strip("'\"") or "Terminal Greek 737 (437G)"
+    size = max(8, int(round(float(cfg.get("handle_size", 67)))))
+    bold_flag = -1 if bool(cfg.get("handle_bold", True)) else 0
     spacing = round(float(cfg.get("handle_spacing", 0)), 1)
     primary_col = _hex_to_ass_color(cfg.get("handle_color", "#FFFFFF"), float(cfg.get("handle_opacity", 1.0)))
-    style_line = f"Style: Channel,{font},{size},{primary_col},&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,{spacing},0,1,2,2,2,10,10,10,1"
+    style_line = f"Style: Channel,{font},{size},{primary_col},&H000000FF,&H00000000,&H00000000,{bold_flag},0,0,0,100,100,{spacing},0,1,2,2,2,10,10,10,1"
     ev_kind = "Dialogue" if show else "Comment"
     event_line = f"{ev_kind}: 0,0:00:00.00,{end_str},Channel,,0,0,0,,{{\\pos({px},{py})}}{txt}"
 
@@ -599,12 +600,68 @@ def apply_channel_handle_to_eq_ass(src_path, out_path, cfg, dur):
     return str(out_path)
 
 
+def _extract_ass_playres(text, fallback_w, fallback_h):
+    mx = re.search(r"^PlayResX:\s*(\d+)", text, re.M | re.I)
+    my = re.search(r"^PlayResY:\s*(\d+)", text, re.M | re.I)
+    px = max(1, int(mx.group(1))) if mx else int(fallback_w)
+    py = max(1, int(my.group(1))) if my else int(fallback_h)
+    return px, py
+
+
+def _rescale_ass_pos_tags(event_line, sx, sy):
+    if abs(sx - 1.0) <= 0.001 and abs(sy - 1.0) <= 0.001:
+        return event_line
+    def _repl_pos(m):
+        return f"\\pos({float(m.group(1)) * sx:.1f},{float(m.group(2)) * sy:.1f})"
+    def _repl_move(m):
+        x1, y1, x2, y2 = float(m.group(1)) * sx, float(m.group(2)) * sy, float(m.group(3)) * sx, float(m.group(4)) * sy
+        rest = m.group(5) or ""
+        return f"\\move({x1:.1f},{y1:.1f},{x2:.1f},{y2:.1f}{rest})"
+    s = re.sub(r"\\pos\(\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*\)", _repl_pos, event_line)
+    s = re.sub(r"\\move\(\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)(,[^)]*)?\)", _repl_move, s)
+    return s
+
+
+def _count_ass_events_by_kind(events):
+    eq_n = ch_n = sub_n = 0
+    for ln in events:
+        if not ln.lower().startswith("dialogue:"):
+            continue
+        parts = ln.split(",", 9)
+        if len(parts) < 10:
+            continue
+        st = parts[3].strip().lower()
+        body = parts[9]
+        if st == "channel":
+            ch_n += 1
+        elif r"\p1" in body or "audioeq" in st or st.startswith("eq"):
+            eq_n += 1
+        else:
+            sub_n += 1
+    return eq_n, ch_n, sub_n
+
+
 def merge_ass_files(eq_path, sub_path, out_path, w, h):
-    """Combines EQ .ass + Subtitle .ass into a single resolution-locked .ass file for reliable FFmpeg libass rendering."""
-    eq_styles, eq_events = _extract_ass_sections(Path(eq_path).read_text(encoding="utf-8", errors="ignore")) if eq_path and os.path.exists(eq_path) else ([], [])
-    sub_styles, sub_events = _extract_ass_sections(Path(sub_path).read_text(encoding="utf-8", errors="ignore")) if sub_path and os.path.exists(sub_path) else ([], [])
+    """Combines EQ .ass + Subtitle .ass into a single resolution-locked .ass file for reliable FFmpeg libass rendering.
+    Automatically rescales Style definitions and \\pos/\\move tags when an input file uses a different PlayRes.
+    """
+    tw, th = max(1, int(w)), max(1, int(h))
+    eq_raw = Path(eq_path).read_text(encoding="utf-8", errors="ignore") if eq_path and os.path.exists(eq_path) else ""
+    sub_raw = Path(sub_path).read_text(encoding="utf-8", errors="ignore") if sub_path and os.path.exists(sub_path) else ""
+    eq_px, eq_py = _extract_ass_playres(eq_raw, tw, th) if eq_raw else (tw, th)
+    sub_px, sub_py = _extract_ass_playres(sub_raw, tw, th) if sub_raw else (tw, th)
+    eq_styles, eq_events = _extract_ass_sections(eq_raw) if eq_raw else ([], [])
+    sub_styles, sub_events = _extract_ass_sections(sub_raw) if sub_raw else ([], [])
     if not eq_events and not sub_events:
+        print(f"[MERGE .ASS] Warning: both inputs have 0 events (eq='{eq_path}', sub='{sub_path}').")
         return None
+    eq_sx, eq_sy = tw / float(eq_px), th / float(eq_py)
+    sub_sx, sub_sy = tw / float(sub_px), th / float(sub_py)
+    eq_styles = [_rescale_ass_style_line(ln, eq_sx, eq_sy) for ln in eq_styles]
+    sub_styles = [_rescale_ass_style_line(ln, sub_sx, sub_sy) for ln in sub_styles]
+    eq_events = [_rescale_ass_pos_tags(ln, eq_sx, eq_sy) for ln in eq_events]
+    sub_events = [_rescale_ass_pos_tags(ln, sub_sx, sub_sy) for ln in sub_events]
+
     seen = set()
     styles = []
     for ln in eq_styles + sub_styles:
@@ -616,10 +673,10 @@ def merge_ass_files(eq_path, sub_path, out_path, w, h):
         "[Script Info]",
         "; Merged EQ + Subtitles by ASS EQ Studio",
         "ScriptType: v4.00+",
-        f"PlayResX: {int(w)}",
-        f"PlayResY: {int(h)}",
-        f"LayoutResX: {int(w)}",
-        f"LayoutResY: {int(h)}",
+        f"PlayResX: {tw}",
+        f"PlayResY: {th}",
+        f"LayoutResX: {tw}",
+        f"LayoutResY: {th}",
         "WrapStyle: 0",
         "ScaledBorderAndShadow: yes",
         "",
@@ -632,6 +689,11 @@ def merge_ass_files(eq_path, sub_path, out_path, w, h):
     ]
     Path(out_path).parent.mkdir(parents=True, exist_ok=True)
     Path(out_path).write_text("\n".join(header + eq_events + sub_events) + "\n", encoding="utf-8")
+    n_eq, n_ch, n_sub = _count_ass_events_by_kind(eq_events + sub_events)
+    scale_note = ""
+    if (eq_px, eq_py) != (tw, th) or (sub_px, sub_py) != (tw, th):
+        scale_note = f" [rescaled eq {eq_px}x{eq_py}, sub {sub_px}x{sub_py} -> {tw}x{th}]"
+    print(f"[MERGE .ASS] EQ={n_eq} | Channel={n_ch} | SUB={n_sub} active Dialogue(s){scale_note} -> {out_path}")
     return out_path
 
 
@@ -850,7 +912,13 @@ def generate_eq_ass_from_audio(audio_src, out_ass_path, cfg, dur_hint=0.0):
     cap_dur = float(dur_hint) if dur_hint and float(dur_hint) > 0.2 else total_dur
     t0 = max(0.0, min(total_dur, float(cfg.get("eq_trim_start", 0.0) or 0.0)))
     raw_end = float(cfg.get("eq_trim_end", 0.0) or 0.0)
-    t1 = max(t0 + 0.2, min(total_dur, raw_end if raw_end > 0 else min(total_dur, cap_dur)))
+    full_end = min(total_dur, cap_dur)
+    if raw_end > 0 and (bool(cfg.get("eq_respect_trim_end", False)) or raw_end >= full_end - 0.5):
+        t1 = max(t0 + 0.2, min(total_dur, raw_end))
+    else:
+        if raw_end > 0 and raw_end < full_end - 0.5:
+            print(f"[EQ GEN] Ignoring short eq_trim_end={raw_end:.2f}s (< video dur {full_end:.2f}s) so EQ spans the full video. Set eq_respect_trim_end=True to trim early.")
+        t1 = max(t0 + 0.2, full_end)
 
     eq_fps = max(5.0, float(cfg.get("eq_fps", 20) or 20))
     band_count = max(8, min(64, int(cfg.get("eq_band_count", 52) or 52)))
@@ -1389,20 +1457,23 @@ def _rescale_ass_style_line(style_line, sx, sy):
     return f"{prefix}: {','.join(parts)}"
 
 
-def _warn_missing_ass_fonts(style_lines, fonts_dir):
+_ARABIC_PERSIAN_RE = re.compile(r"[\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF\uFB50-\uFDFF\uFE70-\uFEFF]")
+
+
+def _warn_missing_ass_fonts(style_lines, fonts_dir, event_lines=None):
     req = set()
     for ln in style_lines:
         if ln.lower().startswith("style:"):
             parts = ln.split(":", 1)[1].split(",")
             if len(parts) >= 2 and parts[1].strip():
                 req.add(parts[1].strip())
-    if not req:
-        return
     fd = Path(fonts_dir) if fonts_dir else None
+    avail_files = []
     avail = set()
     if fd and fd.exists():
         for f in fd.iterdir():
             if f.is_file() and f.suffix.lower() in {".ttf", ".otf", ".ttc", ".woff", ".woff2"}:
+                avail_files.append(f.name)
                 avail.add(re.sub(r"[^a-z0-9]", "", f.stem.lower()))
     missing = []
     for nm in sorted(req):
@@ -1419,8 +1490,25 @@ def _warn_missing_ass_fonts(style_lines, fonts_dir):
         missing.append(nm)
     if missing:
         print(f"[FONTS WARNING] Missing font(s) on this machine & in '{fd or 'fonts'}': {', '.join(missing)}.")
-        print("                Linux/Colab will substitute a fallback font (which can change style/case or hide Persian/Arabic glyphs).")
-        print("                Upload matching .ttf/.otf font files into your repo/Drive 'fonts/' folder to render identically to Windows/Studio.")
+        print("                Linux/Colab will substitute a fallback font (which can change style/weight/case or hide Persian/Arabic glyphs).")
+        print("                Upload matching .ttf/.otf font files (including Bold/Black weights) into your repo/Drive 'fonts/' folder to render identically to Studio.")
+
+    if event_lines:
+        has_rtl = any(
+            ln.lower().startswith("dialogue:") and _ARABIC_PERSIAN_RE.search(ln.split(",", 9)[-1])
+            for ln in event_lines
+        )
+        if has_rtl and not avail_files and shutil.which("fc-list"):
+            try:
+                res_fa = subprocess.run(["fc-list", ":lang=fa"], capture_output=True, text=True, timeout=3)
+                res_ar = subprocess.run(["fc-list", ":lang=ar"], capture_output=True, text=True, timeout=3)
+                if not res_fa.stdout.strip() and not res_ar.stdout.strip():
+                    print("[CRITICAL SUBTITLE FONT ERROR] Subtitle .ass contains Persian/Arabic text, NO font files were found in")
+                    print(f"                                '{fd or 'fonts'}', and Linux has NO Persian/Arabic fallback font installed!")
+                    print("                                Subtitles WILL render completely INVISIBLE until you upload your font")
+                    print("                                (e.g. Morabba-Bold.ttf) into 'fonts/' or install fonts-noto-core / fonts-vazirmatn.")
+            except Exception:
+                pass
 
 
 def build_subtitle_ass_from_srt(srt_text, out_ass_path, cfg, custom_style_ass_path=""):
@@ -1648,26 +1736,30 @@ def run_subs_and_eq_pipeline(cfg):
             print(f"[SKIP MERGE] Direct merged_ass_path exists -> {direct_merged}")
             m_norm = normalize_eq_ass_an5_to_an7(direct_merged, str(work / "_merged_norm.ass"))
             cfg["merged_ass_path"] = apply_channel_handle_to_eq_ass(m_norm, str(work / "_merged_handled.ass"), cfg, eff_dur)
+            cfg["_merged_ass_is_ready"] = True
         elif _non_empty(cached_merged):
             print(f"[CACHE HIT MERGED] Reusing existing merged_eq_and_subs.ass in project temp folder -> {cached_merged}")
             m_norm = normalize_eq_ass_an5_to_an7(str(cached_merged), str(work / "_merged_norm.ass"))
             cfg["merged_ass_path"] = apply_channel_handle_to_eq_ass(m_norm, str(work / "_merged_handled.ass"), cfg, eff_dur)
+            cfg["_merged_ass_is_ready"] = True
         elif eq_out and sub_out and _non_empty(eq_out) and _non_empty(sub_out):
             merged_path = merge_ass_files(eq_out, sub_out, str(cached_merged), w, h)
             if merged_path:
                 cfg["merged_ass_path"] = merged_path
+                cfg["_merged_ass_is_ready"] = True
                 print(f"[MERGE .ASS] Combined EQ + Channel handle + Subtitles -> {merged_path}")
     elif eq_out and sub_out and _non_empty(eq_out) and _non_empty(sub_out):
         merged_path = merge_ass_files(eq_out, sub_out, str(cached_merged), w, h)
         if merged_path:
             cfg["merged_ass_path"] = merged_path
+            cfg["_merged_ass_is_ready"] = True
             print(f"[MERGE .ASS] Combined EQ + Channel handle + Subtitles -> {merged_path}")
 
-    # Warn if Channel handle or subtitle fonts are unavailable on Linux/Colab
+    # Warn if Channel handle or subtitle fonts (or Persian/Arabic glyph fonts) are unavailable on Linux/Colab
     check_ass = str(cfg.get("merged_ass_path") or cfg.get("subtitle_ass_path") or cfg.get("eq_ass_path") or "")
     if check_ass and os.path.exists(check_ass):
-        st_lines, _ = _extract_ass_sections(Path(check_ass).read_text(encoding="utf-8", errors="ignore"))
-        _warn_missing_ass_fonts(st_lines, fonts_dir)
+        st_lines, ev_lines = _extract_ass_sections(Path(check_ass).read_text(encoding="utf-8", errors="ignore"))
+        _warn_missing_ass_fonts(st_lines, fonts_dir, ev_lines)
     return cfg
 
 
@@ -1937,66 +2029,249 @@ def build_card_overlay_png(out_path, cfg):
     return out_path
 
 
+def _parse_face_box_norm(raw_box, rw, rh):
+    def _f(v):
+        try:
+            fv = float(v)
+            return fv if math.isfinite(fv) else None
+        except Exception:
+            return None
+
+    if isinstance(raw_box, list) and len(raw_box) >= 4:
+        nums = [_f(v) for v in raw_box[:4]]
+        if any(v is None for v in nums):
+            return None
+        a, b, c, d = nums
+        looks_norm = max(abs(a), abs(b), abs(c), abs(d)) <= 1.2
+        looks_xyxy = c > a and d > b and (not looks_norm or (a > 0 and b > 0))
+        x, y, bw, bh = (a, b, c - a, d - b) if looks_xyxy else (a, b, c, d)
+        if bw <= 0 or bh <= 0:
+            return None
+        if looks_norm:
+            return max(0.0, min(1.0, x + bw / 2.0)), max(0.0, min(1.0, y + bh / 2.0)), min(1.0, bh), bw * bh
+        return max(0.0, min(1.0, (x + bw / 2.0) / rw)), max(0.0, min(1.0, (y + bh / 2.0) / rh)), min(1.0, bh / rh), (bw * bh) / (rw * rh)
+
+    if isinstance(raw_box, dict):
+        cx_r = _f(raw_box.get("cx", raw_box.get("center_x", raw_box.get("centerX", raw_box.get("x_center")))))
+        cy_r = _f(raw_box.get("cy", raw_box.get("center_y", raw_box.get("centerY", raw_box.get("y_center")))))
+        if cx_r is not None and cy_r is not None:
+            is_norm = cx_r <= 1.2 and cy_r <= 1.2
+            fx, fy = (cx_r, cy_r) if is_norm else (cx_r / rw, cy_r / rh)
+            fw_r = _f(raw_box.get("w", raw_box.get("width")))
+            fh_r = _f(raw_box.get("h", raw_box.get("height")))
+            fh_n = (fh_r if is_norm else fh_r / rh) if (fh_r is not None and fh_r > 0) else None
+            fw_n = (fw_r if is_norm else fw_r / rw) if (fw_r is not None and fw_r > 0) else None
+            area = (fw_n or 0.2) * (fh_n or 0.2)
+            return max(0.0, min(1.0, fx)), max(0.0, min(1.0, fy)), (min(1.0, fh_n) if fh_n is not None else None), area
+
+        x1 = _f(raw_box.get("x1", raw_box.get("left", raw_box.get("xmin"))))
+        y1 = _f(raw_box.get("y1", raw_box.get("top", raw_box.get("ymin"))))
+        x2 = _f(raw_box.get("x2", raw_box.get("right", raw_box.get("xmax"))))
+        y2 = _f(raw_box.get("y2", raw_box.get("bottom", raw_box.get("ymax"))))
+        if None not in (x1, y1, x2, y2) and x2 > x1 and y2 > y1:
+            is_norm = x2 <= 1.2 and y2 <= 1.2
+            rx, ry = (1.0, 1.0) if is_norm else (rw, rh)
+            w_n, h_n = (x2 - x1) / rx, (y2 - y1) / ry
+            return max(0.0, min(1.0, (x1 + x2) / (2.0 * rx))), max(0.0, min(1.0, (y1 + y2) / (2.0 * ry))), min(1.0, h_n), w_n * h_n
+
+        x = _f(raw_box.get("x"))
+        y = _f(raw_box.get("y"))
+        bw = _f(raw_box.get("w", raw_box.get("width")))
+        bh = _f(raw_box.get("h", raw_box.get("height")))
+        if None not in (x, y, bw, bh) and bw > 0 and bh > 0:
+            is_norm = max(abs(x), abs(y), abs(bw), abs(bh)) <= 1.2
+            rx, ry = (1.0, 1.0) if is_norm else (rw, rh)
+            w_n, h_n = bw / rx, bh / ry
+            return max(0.0, min(1.0, (x + bw / 2.0) / rx)), max(0.0, min(1.0, (y + bh / 2.0) / ry)), min(1.0, h_n), w_n * h_n
+
+    return None
+
+
 def _parse_face_targets(json_path):
+    """Parses general_data.json / face-tracking JSON mirroring faceFraming.ts parseGeneralDataJson."""
     if not json_path or not os.path.exists(json_path):
         return []
-    with open(json_path, "r", encoding="utf-8") as f:
-        root = json.load(f)
-    items = root if isinstance(root, list) else (
-        root.get("scenes") or root.get("shots") or root.get("segments") or root.get("frames") or root.get("data") or []
-    )
-    rw = float((root.get("width") or root.get("video_width") or 1920) if isinstance(root, dict) else 1920)
-    rh = float((root.get("height") or root.get("video_height") or 1080) if isinstance(root, dict) else 1080)
+    try:
+        with open(json_path, "r", encoding="utf-8") as f:
+            root = json.load(f)
+    except Exception as _err:
+        print(f"[AUTO-FACE JSON] Failed to parse {json_path}: {_err}")
+        return []
+
+    rw, rh, fps = 1920.0, 1080.0, 30.0
+    items = []
+    if isinstance(root, list):
+        items = root
+    elif isinstance(root, dict):
+        rw = float(root.get("width") or root.get("video_width") or root.get("videoWidth") or root.get("frame_width") or 1920)
+        rh = float(root.get("height") or root.get("video_height") or root.get("videoHeight") or root.get("frame_height") or 1080)
+        fps = max(1.0, float(root.get("fps") or root.get("frame_rate") or 30))
+        for k in ("scenes", "shots", "segments", "frames", "tracks", "data", "crops", "results"):
+            if isinstance(root.get(k), list):
+                items = root[k]
+                break
+
     out = []
-    for it in items:
+    for idx, it in enumerate(items):
         if not isinstance(it, dict):
             continue
-        box = it.get("speaker_box") or it.get("best_face") or it.get("bbox") or it.get("box") or it
-        cx, cy, fh = None, None, None
-        if isinstance(box, dict):
-            if "cx" in box and "cy" in box:
-                cx, cy = float(box["cx"]), float(box["cy"])
-                if cx > 1.2 or cy > 1.2:
-                    cx, cy = cx / rw, cy / rh
-                raw_fh = box.get("h") or box.get("height")
-                if raw_fh is not None:
-                    fh_v = float(raw_fh)
-                    fh = fh_v / rh if fh_v > 1.2 else fh_v
-            elif "x1" in box and "x2" in box:
-                x1, y1, x2, y2 = float(box["x1"]), float(box["y1"]), float(box["x2"]), float(box["y2"])
-                cx, cy = (x1 + x2) / 2.0, (y1 + y2) / 2.0
-                bh = abs(y2 - y1)
-                if max(abs(x1), abs(y1), abs(x2), abs(y2)) > 1.2:
-                    cx, cy, fh = cx / rw, cy / rh, bh / rh
-                else:
-                    fh = bh
-            elif "x" in box and ("w" in box or "width" in box):
-                bw = float(box.get("w") or box.get("width"))
-                bh = float(box.get("h") or box.get("height"))
-                cx, cy = float(box["x"]) + bw / 2.0, float(box["y"]) + bh / 2.0
-                if cx > 1.2 or cy > 1.2 or bw > 1.2 or bh > 1.2:
-                    cx, cy, fh = cx / rw, cy / rh, bh / rh
-                else:
-                    fh = bh
-        elif isinstance(box, list) and len(box) >= 4:
-            a, b, c, d = [float(v) for v in box[:4]]
-            looks_norm = max(a, b, c, d) <= 1.2
-            if c > a and d > b and (not looks_norm or (a > 0 and b > 0)):
-                cx, cy, bh = (a + c) / 2.0, (b + d) / 2.0, (d - b)
-            else:
-                cx, cy, bh = a + c / 2.0, b + d / 2.0, d
-            if not looks_norm:
-                cx, cy, fh = cx / rw, cy / rh, bh / rh
-            else:
-                fh = bh
-        if cx is None or cy is None:
+        parsed = None
+        for key in ("speaker_box", "speaker", "best_face", "crop", "target_box", "face", "bbox", "box"):
+            if key in it:
+                parsed = _parse_face_box_norm(it[key], rw, rh)
+                if parsed:
+                    break
+        if not parsed:
+            parsed = _parse_face_box_norm(it, rw, rh)
+        if not parsed:
+            for lkey in ("faces", "detections", "speakers", "tracks", "objects"):
+                lst = it.get(lkey)
+                if not isinstance(lst, list) or not lst:
+                    continue
+                best = None
+                for cand in lst:
+                    if not isinstance(cand, dict):
+                        p = _parse_face_box_norm(cand, rw, rh)
+                        if p and (best is None or p[3] > best[4]):
+                            best = (*p, p[3])
+                        continue
+                    box_c = cand.get("bbox") or cand.get("box") or cand.get("rect") or cand
+                    p = _parse_face_box_norm(box_c, rw, rh)
+                    if not p:
+                        continue
+                    is_spk = cand.get("is_speaker") is True or cand.get("active") is True or cand.get("speaking") is True
+                    conf = float(cand.get("score") or cand.get("confidence") or cand.get("weight") or 1.0)
+                    rank = (10.0 if is_spk else 0.0) + p[3] * max(0.2, conf)
+                    if best is None or rank > best[4]:
+                        best = (*p, rank)
+                if best:
+                    parsed = best[:4]
+                    break
+        if not parsed:
             continue
+        cx, cy, fh, _area = parsed
         if fh is not None:
             fh = max(0.02, min(1.0, float(fh)))
-        st = float(it.get("start") or it.get("start_time") or it.get("startTime") or (out[-1]["end"] if out else 0.0))
-        en = float(it.get("end") or it.get("end_time") or it.get("endTime") or (st + 3.0))
-        out.append({"start": max(0.0, st), "end": max(st + 0.05, en), "cx": max(0.0, min(1.0, cx)), "cy": max(0.0, min(1.0, cy)), "fh": fh})
+        st_raw = it.get("start", it.get("start_time", it.get("startTime", it.get("t_start"))))
+        en_raw = it.get("end", it.get("end_time", it.get("endTime", it.get("t_end"))))
+        if st_raw is None:
+            fr_raw = it.get("frame", it.get("frame_index"))
+            st = float(fr_raw) / fps if fr_raw is not None else (out[-1]["end"] if out else 0.0)
+        else:
+            st = float(st_raw)
+        if en_raw is None:
+            t_raw = it.get("time", it.get("t"))
+            if t_raw is not None and st_raw is None:
+                st = float(t_raw)
+            en = st + (1.0 / fps if it.get("frame") is not None or it.get("frame_index") is not None else 3.0)
+        else:
+            en = float(en_raw)
+        out.append({
+            "start": max(0.0, st),
+            "end": max(st + 0.05, en),
+            "cx": max(0.0, min(1.0, cx)),
+            "cy": max(0.0, min(1.0, cy)),
+            "fh": fh,
+            "note": str(it.get("note") or f"JSON scene {idx + 1}"),
+        })
     return out
+
+
+def _select_face_targets(cfg, json_path, dur, zoom):
+    """Selects face targets for auto-face mode.
+    Never lets a truncated recorded_face_keyframes array (e.g. from a short test duration_sec)
+    override a fuller general_data_json_path!
+    """
+    if cfg.get("video_frame_mode") != "auto-face":
+        return []
+    recorded_kfs = [
+        {
+            "start": float(k["startTime"]),
+            "end": float(k["endTime"]),
+            "cx": float(k["cx"]),
+            "cy": float(k["cy"]),
+            "fh": k.get("fh"),
+            "adaptiveZoom": float(k.get("adaptiveZoom") or zoom),
+            "headroomBias": float(k.get("headroomBias") or cfg.get("face_headroom_bias", 0.38)),
+            "scaleRatio": float(k.get("scaleRatio") or 1.0),
+            "note": str(k.get("note") or ""),
+        }
+        for k in (cfg.get("recorded_face_keyframes") or [])
+        if float(k.get("startTime", 0)) < dur
+    ]
+    json_targets = _parse_face_targets(json_path) if json_path else []
+    if json_targets and recorded_kfs:
+        rec_end = max(float(k["end"]) for k in recorded_kfs)
+        js_end = max(float(t["end"]) for t in json_targets)
+        if len(json_targets) > len(recorded_kfs) or (rec_end < dur * 0.85 and js_end > rec_end + 0.5):
+            print(
+                f"[FACE TRACK] Ignoring truncated recorded_face_keyframes ({len(recorded_kfs)} scene(s), end={rec_end:.2f}s) "
+                f"-> using full JSON track ({len(json_targets)} scene(s), end={js_end:.2f}s) from {json_path}"
+            )
+            return json_targets
+    if recorded_kfs:
+        return recorded_kfs
+    if json_targets:
+        print(f"[AUTO-FACE JSON] Loaded {len(json_targets)} scene(s) from {json_path}")
+    return json_targets
+
+
+def _compute_exact_scene_crop(cx, cy, zoom, headroom, src_w, src_h, dst_w, dst_h):
+    """Exact even-aligned integer crop rectangle inside the FULL (src_w, src_h) source frame.
+    Mirrors faceFraming.ts compute_scene_crop 1:1 — zero pre-center-crop distortion!
+    """
+    z = max(1.0, min(6.0, float(zoom or 1.0)))
+    dst_ratio = dst_w / max(1.0, float(dst_h))
+    src_ratio = src_w / max(1.0, float(src_h))
+    if src_ratio > dst_ratio:
+        base_w, base_h = src_h * dst_ratio, float(src_h)
+    else:
+        base_w, base_h = float(src_w), src_w / dst_ratio
+    sw = max(16.0, base_w / z)
+    sh = max(16.0, base_h / z)
+    sw_i = max(2, int(round(sw / 2.0)) * 2)
+    sh_i = max(2, int(round(sh / 2.0)) * 2)
+    sw_i = min(sw_i, src_w - (src_w % 2))
+    sh_i = min(sh_i, src_h - (src_h % 2))
+    raw_sx = float(cx) * src_w - sw_i / 2.0
+    raw_sy = float(cy) * src_h - sh_i * float(headroom)
+    sx_i = int(round(max(0.0, min(max(0.0, src_w - sw_i), raw_sx))))
+    sy_i = int(round(max(0.0, min(max(0.0, src_h - sh_i), raw_sy))))
+    return sx_i, sy_i, sw_i, sh_i
+
+
+def _build_exact_scene_segments(targets, dur, src_w, src_h, dst_w, dst_h, cfg, baseline_fh):
+    """Builds contiguous full-frame crop segments covering [0, dur] matching Studio preview math."""
+    usable = []
+    for idx, tr in enumerate(targets):
+        st = max(0.0, float(tr["start"]))
+        en = min(dur, float(tr["end"]))
+        if en - st <= 0.03:
+            continue
+        seg_zoom = _compute_adaptive_zoom(tr, baseline_fh, cfg)
+        headroom = float(tr.get("headroomBias") or cfg.get("face_headroom_bias", 0.38))
+        sx, sy, sw, sh = _compute_exact_scene_crop(tr["cx"], tr["cy"], seg_zoom, headroom, src_w, src_h, dst_w, dst_h)
+        usable.append({
+            "sceneIndex": idx + 1,
+            "st": st,
+            "en": en,
+            "zoom": float(seg_zoom),
+            "cx": float(tr["cx"]),
+            "cy": float(tr["cy"]),
+            "headroom": headroom,
+            "fh": tr.get("fh"),
+            "crop": (sx, sy, sw, sh),
+            "note": str(tr.get("note") or ""),
+        })
+    if usable:
+        if usable[0]["st"] > 0.05:
+            usable[0]["st"] = 0.0
+        for i in range(len(usable) - 1):
+            if usable[i + 1]["st"] > usable[i]["en"] + 0.02:
+                usable[i]["en"] = usable[i + 1]["st"]
+        if usable[-1]["en"] < dur - 0.05:
+            usable[-1]["en"] = dur
+    return usable
 
 
 def _compute_adaptive_zoom(target, baseline_fh, cfg):
@@ -2045,6 +2320,83 @@ def render_motion_bg_video(out_mp4, w, h, fps, dur, cfg):
 
 def escape_ass_filter_path(p):
     return str(p).replace("\\", "/").replace(":", "\\:").replace("'", "\\'")
+
+
+def _render_framed_main_video(main_path, usable, vw, vh, fps, transition_mode, work):
+    """Pre-renders multi-scene auto-face framing SEQUENTIALLY to a lightweight temp MP4.
+
+    Avoids parallel [main:v]trim=... branches into concat (which forces FFmpeg to buffer
+    gigabytes of uncompressed 1080p/RGBA frames in RAM and freeze Windows via pagefile
+    thrashing, or OOM Google Colab). Each scene seeks directly with -ss/-t, encodes only
+    (vw x vh) yuv420p, and is joined via the concat demuxer with -c copy.
+    """
+    seg_paths = []
+    concat_txt = Path(work) / "_face_concat.txt"
+    out_framed = Path(work) / "_framed_main.mp4"
+    try:
+        for i, item in enumerate(usable):
+            st, en = float(item["st"]), float(item["en"])
+            seg_dur = max(0.05, en - st)
+            sx, sy, sw, sh = item["crop"]
+            seg_path = Path(work) / f"_face_seg_{i:02d}.mp4"
+            if transition_mode == "smooth" and i > 0:
+                psx, psy, _psw, _psh = usable[i - 1]["crop"]
+                ramp = min(0.35, seg_dur * 0.45)
+                p_expr = f"min(1\\,t/{ramp:.3f})"
+                ease = f"({p_expr})*(2-({p_expr}))"
+                x_expr = f"max(0\\,min(iw-ow\\,{psx}+({sx}-{psx})*{ease}))"
+                y_expr = f"max(0\\,min(ih-oh\\,{psy}+({sy}-{psy})*{ease}))"
+                vf = (
+                    f"setpts=PTS-STARTPTS,"
+                    f"crop=w={sw}:h={sh}:x='{x_expr}':y='{y_expr}',"
+                    f"scale={vw}:{vh}:flags=lanczos,fps={fps},setsar=1,format=yuv420p"
+                )
+            else:
+                vf = (
+                    f"setpts=PTS-STARTPTS,"
+                    f"crop=w={sw}:h={sh}:x={sx}:y={sy},"
+                    f"scale={vw}:{vh}:flags=lanczos,fps={fps},setsar=1,format=yuv420p"
+                )
+            seg_cmd = [
+                "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+                "-ss", f"{st:.3f}", "-i", main_path, "-t", f"{seg_dur:.3f}",
+                "-an", "-vf", vf,
+                "-c:v", "libx264", "-preset", "ultrafast", "-crf", "15", "-pix_fmt", "yuv420p",
+                str(seg_path),
+            ]
+            subprocess.check_call(seg_cmd)
+            seg_paths.append(seg_path)
+        lines = []
+        for sp in seg_paths:
+            safe_p = str(sp.resolve()).replace("\\", "/").replace("'", "'\\''")
+            lines.append(f"file '{safe_p}'")
+        concat_txt.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        subprocess.check_call([
+            "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+            "-f", "concat", "-safe", "0", "-i", str(concat_txt),
+            "-c", "copy", str(out_framed),
+        ])
+        return str(out_framed)
+    except Exception:
+        for _p in (out_framed, concat_txt):
+            try:
+                if _p.exists():
+                    _p.unlink()
+            except Exception:
+                pass
+        raise
+    finally:
+        for sp in seg_paths:
+            try:
+                if sp.exists():
+                    sp.unlink()
+            except Exception:
+                pass
+        try:
+            if concat_txt.exists():
+                concat_txt.unlink()
+        except Exception:
+            pass
 
 
 def run_shorts_render(cfg):
@@ -2125,74 +2477,17 @@ def run_shorts_render(cfg):
         bg_path = cached_style_mp4
         bg_is_video = True
 
-    ff_args = ["ffmpeg", "-y"]
-    # Input 0: universal black base layer. When the background is shorter than the
-    # main video, the background goes blank (black) after it ends instead of looping.
-    ff_args += ["-f", "lavfi", "-t", f"{dur:.2f}", "-i", f"color=c=black:s={w}x{h}:r={fps}"]
-    if bg_is_video:
-        ff_args += ["-i", bg_path]
-        bg_src_dur = _ffprobe_duration(bg_path)
-        if 0.2 < bg_src_dur < dur - 0.1:
-            print(f"[BACKGROUND] Background ({bg_src_dur:.2f}s) is shorter than the render ({dur:.2f}s) -> it goes blank after it ends (no looping).")
-    else:
-        ff_args += ["-loop", "1", "-t", f"{dur:.2f}", "-i", bg_path]
-    bg_idx = 1
-    ov_idx = 2
-    ff_args += ["-loop", "1", "-t", f"{dur:.2f}", "-i", overlay_png]
-
-    main_idx = None
-    if has_main:
-        main_idx = 3
-        if main_is_video:
-            ff_args += ["-i", main_path]
-        else:
-            ff_args += ["-loop", "1", "-t", f"{dur:.2f}", "-i", main_path]
-
-    filters = []
-    bg_fit = cfg.get("bg_fit", "cover")
-    bg_scale = (f"scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:black"
-                if bg_fit == "contain"
-                else f"scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h}")
-    bg_ex = []
-    if float(cfg.get("bg_blur", 0)) > 0 and bg_mode == "custom":
-        bg_ex.append(f"gblur=sigma={max(1, round(float(cfg['bg_blur']) * 0.7))}")
-    if float(cfg.get("bg_dim", 0)) > 0 and bg_mode == "custom":
-        bg_ex.append(f"drawbox=x=0:y=0:w=iw:h=ih:color=black@{float(cfg['bg_dim']):.2f}:t=fill")
-    filters.append("[0:v]format=rgba[blackbase]")
-    filters.append(f"[{bg_idx}:v]{bg_scale},fps={fps},setsar=1" + ("," + ",".join(bg_ex) if bg_ex else "") + ",format=rgba[bgv]")
-    # Background over black base: eof_action=pass drops back to black once the bg ends.
-    filters.append("[blackbase][bgv]overlay=0:0:eof_action=pass[bgraw]")
-
-    cx, cy, cw, ch = cfg["card_rect"]
-    if float(cfg.get("card_blur", 0)) > 0:
-        sigma = max(1, round(float(cfg["card_blur"]) * 0.65))
-        filters += [
-            "[bgraw]split=2[bgbase][bgforblur]",
-            f"[bgforblur]crop={cw}:{ch}:{cx}:{cy},gblur=sigma={sigma}[bgblur]",
-            f"[bgbase][bgblur]overlay={cx}:{cy}:shortest=1[stage0]",
-        ]
-    else:
-        filters.append("[bgraw]copy[stage0]")
-
     vx, vy, vw, vh = cfg["video_rect"]
     ratio = vw / max(1, vh)
     zoom = max(1.0, min(5.0, float(cfg.get("video_zoom", 1.0))))
-    if has_main:
-        recorded_kfs = [
-            {
-                "start": float(k["startTime"]),
-                "end": float(k["endTime"]),
-                "cx": float(k["cx"]),
-                "cy": float(k["cy"]),
-                "fh": k.get("fh"),
-                "adaptiveZoom": float(k.get("adaptiveZoom") or zoom),
-                "headroomBias": float(k.get("headroomBias") or cfg.get("face_headroom_bias", 0.38)),
-                "scaleRatio": float(k.get("scaleRatio") or 1.0),
-                "note": str(k.get("note") or ""),
-            }
-            for k in (cfg.get("recorded_face_keyframes") or [])
-            if float(k.get("startTime", 0)) < dur
-        ]
+    framed_main_path = None
+    single_scene_item = None
+    use_external_audio = False
+
+    # Pre-plan face framing BEFORE constructing FFmpeg inputs so multi-scene framing
+    # renders sequentially to a lightweight temp MP4 instead of opening parallel
+    # [main:v]trim=... branches into concat (which causes RAM/pagefile freezes).
+    if has_main and main_is_video and cfg.get("video_fit") != "contain":
         raw_json = str(cfg.get("general_data_json_path") or "").strip()
         json_path = resolve_media_path(raw_json, app_root, work) if raw_json else ""
         if not raw_json or (json_path and not os.path.exists(json_path)):
@@ -2200,210 +2495,268 @@ def run_shorts_render(cfg):
             found_json = _find_auto_json_path(auto_dirs)
             if found_json:
                 json_path = found_json
-        if cfg.get("video_frame_mode") == "auto-face":
-            targets = recorded_kfs if recorded_kfs else _parse_face_targets(json_path)
-        else:
-            targets = []
+        targets = _select_face_targets(cfg, json_path, dur, zoom)
         targets = [t for t in targets if t["start"] < dur][:64]
         baseline_fh = next((float(t["fh"]) for t in targets if t.get("fh") and float(t["fh"]) > 0.02), None)
         transition_mode = str(cfg.get("face_transition_mode") or "cut")
-        if cfg.get("video_fit") == "contain":
-            filters.append(f"[{main_idx}:v]scale={vw}:{vh}:force_original_aspect_ratio=decrease,pad={vw}:{vh}:(ow-iw)/2:(oh-ih)/2:black,fps={fps},setsar=1,format=rgba[mainclip]")
-        elif targets and main_is_video:
-            # ── Premiere Pro-style keyframed Motion engine ─────────────────────────
-            # Each scene becomes a keyframe (time, zoom, face-center position,
-            # headroom). Framing is interpolated between keyframes with a
-            # smoothstep ease (or stepped instantly in 'cut' mode) inside one
-            # continuous zoompan pipeline, so the rendered scale/pan matches the
-            # app preview exactly (scale 1.00x -> Nx per scene) without concat seams.
-            kf_list = []
-            for t in targets:
-                st, en = max(0.0, t["start"]), min(dur, t["end"])
-                if en - st <= 0.02:
-                    continue
-                seg_zoom = _compute_adaptive_zoom(t, baseline_fh, cfg)
-                headroom = float(t.get("headroomBias") or cfg.get("face_headroom_bias", 0.38))
-                fh_str = f"{float(t['fh'])*100:.1f}%" if t.get("fh") else "n/a"
-                print(f"  Keyframe @ {st:.2f}s | fh={fh_str} | zoom={seg_zoom:.2f}x | pos=({t['cx']:.3f},{t['cy']:.3f}) | {t.get('note', '')}")
-                kf_list.append({"t": st, "zoom": float(seg_zoom), "cx": float(t["cx"]), "cy": float(t["cy"]), "headroom": headroom})
-            if kf_list:
-                # Hold the last keyframe until the very end of the timeline.
-                tail = dict(kf_list[-1])
-                tail["t"] = dur + 2.0
-                kf_list.append(tail)
-                z_t, cx_t, cy_t, hr_t = _build_keyframe_zoompan_exprs(kf_list, transition_mode)
-                z_on = _subst_time_var(z_t, fps)
-                cx_on = _subst_time_var(cx_t, fps)
-                cy_on = _subst_time_var(cy_t, fps)
-                hr_on = _subst_time_var(hr_t, fps)
-                print(f"[KEYFRAME FRAMING] {len(kf_list) - 1} keyframes | ease={transition_mode} | Premiere-style zoom+pan interpolation")
-                ratio = vw / max(1, vh)
-                src_w, src_h = _ffprobe_dims(main_path)
-                if src_w > 0 and src_h > 0:
-                    if src_w / max(1, src_h) > ratio:
-                        work_h = src_h
-                        work_w = int(round(src_h * ratio))
-                    else:
-                        work_w = src_w
-                        work_h = int(round(src_w / ratio))
+        if targets:
+            # ── Exact Full-Frame Face-Track Crop Engine ────────────────────────────
+            # Operates directly on the FULL (src_w, src_h) frame (NO pre-center-crop!)
+            # using the exact same even-aligned crop math as faceFraming.ts so off-center
+            # speakers are never clipped and rendered scale matches Studio preview 1:1.
+            src_w, src_h = _ffprobe_dims(main_path)
+            if src_w <= 0 or src_h <= 0:
+                src_w, src_h = 1920, 1080
+            usable = _build_exact_scene_segments(targets, dur, src_w, src_h, vw, vh, cfg, baseline_fh)
+            if usable:
+                print(f"[FACE TRACK] {len(usable)} scene(s) | src={src_w}x{src_h} -> dst={vw}x{vh} | mode={transition_mode} | baseline_fh={f'{baseline_fh*100:.1f}%' if baseline_fh else 'auto'}")
+                for item in usable:
+                    sx, sy, sw, sh = item["crop"]
+                    fh_str = f"{float(item['fh'])*100:.1f}%" if item.get("fh") else "n/a"
+                    print(f"  Scene {item['sceneIndex']:>2}: {item['st']:>6.2f}s-{item['en']:>6.2f}s | fh={fh_str:>5} | zoom={item['zoom']:.2f}x | pos=({item['cx']:.3f},{item['cy']:.3f}) | crop={sw}x{sh}@{sx},{sy}")
+                if len(usable) > 1:
+                    print(f"[FACE TRACK] Pre-rendering {len(usable)} scenes sequentially (low RAM mode)...")
+                    framed_main_path = _render_framed_main_video(main_path, usable, vw, vh, fps, transition_mode, work)
+                    use_external_audio = True
                 else:
-                    work_w, work_h = vw * 2, vh * 2
-                work_w = max(2, work_w - work_w % 2)
-                work_h = max(2, work_h - work_h % 2)
-                # zoompan window = iw/zoom x ih/zoom (rect aspect locked by the cover stage).
-                z_f = f"'{z_on}'"
-                x_f = f"'clip({cx_on}*iw-iw/(2*({z_on})),0,iw-iw/({z_on}))'"
-                y_f = f"'clip({cy_on}*ih-ih*({hr_on})/({z_on}),0,ih-ih/({z_on}))'"
-                filters.append(
-                    f"[{main_idx}:v]scale={work_w}:{work_h}:force_original_aspect_ratio=increase,crop={work_w}:{work_h},"
-                    f"fps={fps},setsar=1,zoompan=z={z_f}:x={x_f}:y={y_f}:d=1:s={vw}x{vh}:fps={fps},format=rgba[mainclip]"
-                )
-            else:
-                filters.append(f"[{main_idx}:v]scale={vw}:{vh}:force_original_aspect_ratio=increase,crop={vw}:{vh},fps={fps},setsar=1,format=rgba[mainclip]")
-        else:
-            ox = (max(-100, min(100, float(cfg.get("video_offset_x", 0)))) + 100.0) / 200.0
-            oy = (max(-100, min(100, float(cfg.get("video_offset_y", 0)))) + 100.0) / 200.0
-            cw_e = f"if(gt(iw/ih\\,{ratio:.4f})\\,ih*{ratio:.4f}/{zoom:.2f}\\,iw/{zoom:.2f})"
-            ch_e = f"if(gt(iw/ih\\,{ratio:.4f})\\,ih/{zoom:.2f}\\,iw/{ratio:.4f}/{zoom:.2f})"
-            filters.append(f"[{main_idx}:v]crop=w='{cw_e}':h='{ch_e}':x='(iw-ow)*{ox:.3f}':y='(ih-oh)*{oy:.3f}',scale={vw}:{vh},fps={fps},setsar=1,format=rgba[mainclip]")
-        filters.append(f"[stage0][mainclip]overlay={vx}:{vy}:eof_action=repeat[stage1]")
-    else:
-        filters.append("[stage0]copy[stage1]")
+                    single_scene_item = usable[0]
+                    if float(single_scene_item["st"]) > 0.05:
+                        use_external_audio = True
 
-    # Honor explicit EQ & Subtitle burn flags strictly!
-    # Apply the Channel handle toggle (Dialogue vs Comment) BEFORE creating merged_eq_and_subs.ass.
-    want_eq = bool(cfg.get("burn_eq_ass", cfg.get("include_ass", True)))
-    want_sub = bool(cfg.get("burn_subtitles", cfg.get("include_subtitles", False)))
-    raw_eq_ass = str(cfg.get("eq_ass_path") or "").strip() if want_eq else ""
-    raw_sub_ass = str(cfg.get("subtitle_ass_path") or "").strip() if want_sub else ""
-    raw_merged_ass = str(cfg.get("merged_ass_path") or "temp_audio/merged_eq_and_subs.ass").strip()
-
-    eq_ass = resolve_media_path(raw_eq_ass, app_root, work) if raw_eq_ass else ""
-    sub_ass = resolve_media_path(raw_sub_ass, app_root, work) if raw_sub_ass else ""
-    merged_ass = resolve_media_path(raw_merged_ass, app_root, work) if raw_merged_ass else str(work / "merged_eq_and_subs.ass")
-    if merged_ass and not Path(merged_ass).is_absolute():
-        merged_ass = str(app_root / merged_ass)
-
-    use_eq = bool(want_eq and eq_ass and os.path.exists(eq_ass))
-    use_sub = bool(want_sub and sub_ass and os.path.exists(sub_ass))
-    use_premerged = bool((want_eq or want_sub) and merged_ass and os.path.exists(merged_ass))
-
-    burn_ass = ""
-    if use_eq and use_sub:
-        eq_norm = normalize_eq_ass_an5_to_an7(eq_ass, str(work / f"_eq_norm_{Path(eq_ass).name}"))
-        eq_with_handle = apply_channel_handle_to_eq_ass(eq_norm, str(work / f"_eq_handled_{Path(eq_ass).name}"), cfg, dur)
-        merged_out = str(work / "merged_eq_and_subs.ass")
-        burn_ass = merge_ass_files(eq_with_handle, sub_ass, merged_out, w, h) or ""
-        print(f"[ASS BURN: EQ + SUBS] Merged (with Channel handle toggle) -> {burn_ass}")
-    elif use_eq:
-        eq_norm = normalize_eq_ass_an5_to_an7(eq_ass, str(work / f"_eq_norm_{Path(eq_ass).name}"))
-        burn_ass = apply_channel_handle_to_eq_ass(eq_norm, str(work / f"_eq_handled_{Path(eq_ass).name}"), cfg, dur)
-        print(f"[ASS BURN: EQ ONLY] -> {burn_ass}")
-    elif use_sub:
-        burn_ass = sub_ass
-        print(f"[ASS BURN: SUBS ONLY] -> {burn_ass}")
-    elif use_premerged:
-        m_norm = normalize_eq_ass_an5_to_an7(merged_ass, str(work / "_merged_norm.ass"))
-        burn_ass = apply_channel_handle_to_eq_ass(m_norm, str(work / "_merged_handled.ass"), cfg, dur)
-        print(f"[ASS BURN: PRE-MERGED] -> {burn_ass}")
-    else:
-        print(f"[ASS BURN: OFF] (burn_eq_ass={want_eq}, burn_subtitles={want_sub})")
-        if want_eq and raw_eq_ass and not os.path.exists(eq_ass):
-            print(f"[WARNING] EQ .ass requested but not found at '{eq_ass}'.")
-        if want_sub and raw_sub_ass and not os.path.exists(sub_ass):
-            print(f"[WARNING] Subtitle .ass requested but not found at '{sub_ass}'. Click 'Finalize & save subtitle' in the app first.")
-
-    vhs_extras = []
-    if str(cfg.get("video_style_renderer") or "") == "vhs-grunge":
-        for gf in (cfg.get("vhs_grade_filters") or []):
-            vhs_extras.append(str(gf))
-        sc_flt = str(cfg.get("vhs_scanline_filter") or "").strip()
-        if sc_flt:
-            vhs_extras.append(sc_flt)
-        bh = int(cfg.get("film_strip_border_h") or 0)
-        if bh > 0:
-            bcol = str(cfg.get("film_strip_border_color") or "#1a0d0a").replace("#", "0x")
-            vhs_extras.append(f"drawbox=x=0:y=0:w=iw:h={bh}:color={bcol}:t=fill")
-            vhs_extras.append(f"drawbox=x=0:y=ih-{bh}:w=iw:h={bh}:color={bcol}:t=fill")
-    vhs_part = ("," + ",".join(vhs_extras)) if vhs_extras else ""
-
-    fonts_part = f":fontsdir='{escape_ass_filter_path(fonts_dir)}'" if fonts_dir.exists() else ""
-    ass_part = f",ass='{escape_ass_filter_path(burn_ass)}'{fonts_part}" if burn_ass else ""
-    if burn_ass and fonts_part:
-        print(f"[FONTS] Using custom fontsdir -> {fonts_dir}")
-    filters.append(f"[stage1][{ov_idx}:v]overlay=0:0:shortest=1{vhs_part}{ass_part},format=yuv420p[vout]")
-
-    # ── Audio: main audio (+ optional background music bed) ──────────────────
-    audio_input_idx = None
-    if extracted_audio and os.path.exists(extracted_audio) and not (has_main and main_is_video):
-        audio_input_idx = len([x for x in ff_args if x == "-i"])
-        ff_args += ["-i", extracted_audio]
-
-    raw_music = str(cfg.get("bg_music_path") or "").strip()
-    music_path = resolve_media_path(raw_music, app_root, work) if raw_music else ""
-    music_idx = None
-    if music_path and os.path.exists(music_path):
-        music_idx = len([x for x in ff_args if x == "-i"])
-        if bool(cfg.get("bg_music_loop", True)):
-            ff_args += ["-stream_loop", "-1", "-i", music_path]
-        else:
-            ff_args += ["-i", music_path]
-        print(f"[BG MUSIC] Mixing background music -> {music_path}")
-
-    mapped_audio = False
-    main_vol = max(0.0, min(2.0, float(cfg.get("main_audio_volume", 1.0))))
-    music_vol = max(0.0, min(1.0, float(cfg.get("bg_music_volume", 0.35))))
-    main_audio_ref = None
-    if has_main and main_is_video and _has_audio_stream(main_path):
-        main_audio_ref = f"{main_idx}:a"
-    elif audio_input_idx is not None:
-        main_audio_ref = f"{audio_input_idx}:a"
-
-    if music_idx is not None and music_vol > 0.001:
-        fade_in = max(0.0, float(cfg.get("bg_music_fade_in", 0.5)))
-        fade_out = max(0.0, float(cfg.get("bg_music_fade_out", 2.0)))
-        music_chain = f"volume={music_vol * 2.0:.4f}"
-        if fade_in > 0.01:
-            music_chain += f",afade=t=in:st=0:d={fade_in:.2f}"
-        if fade_out > 0.01 and dur - fade_out > 0.05:
-            music_chain += f",afade=t=out:st={max(0.0, dur - fade_out):.2f}:d={fade_out:.2f}"
-        # amix averages its inputs (sum / N), so pre-amplify each side by 2 to keep levels.
-        if main_audio_ref is not None:
-            filters.append(f"[{main_audio_ref}]volume={main_vol * 2.0:.4f}[amain]")
-            filters.append(f"[{music_idx}:a]{music_chain}[amusic]")
-            filters.append("[amain][amusic]amix=inputs=2:duration=first[aout]")
-        else:
-            filters.append(f"[{music_idx}:a]{music_chain}[aout]")
-        mapped_audio = True
-
-    main_preset = str(cfg.get("main_preset", "veryslow"))
-    main_crf = str(int(round(float(cfg.get("main_crf", 30)))))
-    raw_out = str(cfg.get("output_mp4") or "shorts_final_render.mp4").strip()
-    # Universal output directory (default "output" inside the app root).
-    raw_out_dir = str(cfg.get("output_dir") or "output").strip() or "output"
-    out_dir = Path(raw_out_dir) if Path(raw_out_dir).is_absolute() else (app_root / raw_out_dir)
     try:
-        out_dir.mkdir(parents=True, exist_ok=True)
-    except Exception as _e:
-        print(f"[WARNING] Could not create output dir {out_dir}: {_e}")
-    if Path(raw_out).is_absolute():
-        out_mp4 = str(Path(raw_out))
-    else:
-        out_mp4 = str(out_dir / Path(raw_out).name)
-    ff_args += ["-filter_complex", ";".join(filters), "-map", "[vout]"]
-    if mapped_audio:
-        ff_args += ["-map", "[aout]"]
-    elif not (music_idx is not None and music_vol > 0.001) and main_audio_ref is not None:
-        ff_args += ["-map", f"{main_audio_ref}?"]
-    ff_args += [
-        "-c:v", "libx264", "-preset", main_preset, "-crf", main_crf,
-        "-c:a", "aac", "-b:a", "192k",
-        "-t", f"{dur:.2f}", "-movflags", "+faststart", out_mp4,
-    ]
-    print(f"Rendering final MP4 ({main_preset}, CRF {main_crf}, -t {dur:.2f}s) -> {out_mp4}")
-    subprocess.check_call(ff_args)
-    print(f"DONE -> {out_mp4}")
-    return out_mp4
+        ff_args = ["ffmpeg", "-y"]
+        # Input 0: universal black base layer. When the background is shorter than the
+        # main video, the background goes blank (black) after it ends instead of looping.
+        ff_args += ["-f", "lavfi", "-t", f"{dur:.2f}", "-i", f"color=c=black:s={w}x{h}:r={fps}"]
+        if bg_is_video:
+            ff_args += ["-i", bg_path]
+            bg_src_dur = _ffprobe_duration(bg_path)
+            if 0.2 < bg_src_dur < dur - 0.1:
+                print(f"[BACKGROUND] Background ({bg_src_dur:.2f}s) is shorter than the render ({dur:.2f}s) -> it goes blank after it ends (no looping).")
+        else:
+            ff_args += ["-loop", "1", "-t", f"{dur:.2f}", "-i", bg_path]
+        bg_idx = 1
+        ov_idx = 2
+        ff_args += ["-loop", "1", "-t", f"{dur:.2f}", "-i", overlay_png]
+
+        main_idx = None
+        if has_main:
+            main_idx = 3
+            if framed_main_path:
+                ff_args += ["-i", framed_main_path]
+            elif main_is_video:
+                ff_args += ["-i", main_path]
+            else:
+                ff_args += ["-loop", "1", "-t", f"{dur:.2f}", "-i", main_path]
+
+        filters = []
+        bg_fit = cfg.get("bg_fit", "cover")
+        bg_scale = (f"scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:black"
+                    if bg_fit == "contain"
+                    else f"scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h}")
+        bg_ex = []
+        if float(cfg.get("bg_blur", 0)) > 0 and bg_mode == "custom":
+            bg_ex.append(f"gblur=sigma={max(1, round(float(cfg['bg_blur']) * 0.7))}")
+        if float(cfg.get("bg_dim", 0)) > 0 and bg_mode == "custom":
+            bg_ex.append(f"drawbox=x=0:y=0:w=iw:h=ih:color=black@{float(cfg['bg_dim']):.2f}:t=fill")
+        # Keep video compositor streams in yuv420p (only the overlay PNG carries alpha).
+        # This uses ~3x less RAM and bandwidth than format=rgba on both PC and Colab.
+        filters.append("[0:v]format=yuv420p[blackbase]")
+        filters.append(f"[{bg_idx}:v]{bg_scale},fps={fps},setsar=1" + ("," + ",".join(bg_ex) if bg_ex else "") + ",format=yuv420p[bgv]")
+        # Background over black base: eof_action=pass drops back to black once the bg ends.
+        filters.append("[blackbase][bgv]overlay=0:0:eof_action=pass[bgraw]")
+
+        cx, cy, cw, ch = cfg["card_rect"]
+        if float(cfg.get("card_blur", 0)) > 0:
+            sigma = max(1, round(float(cfg["card_blur"]) * 0.65))
+            filters += [
+                "[bgraw]split=2[bgbase][bgforblur]",
+                f"[bgforblur]crop={cw}:{ch}:{cx}:{cy},gblur=sigma={sigma}[bgblur]",
+                f"[bgbase][bgblur]overlay={cx}:{cy}:shortest=1[stage0]",
+            ]
+        else:
+            filters.append("[bgraw]copy[stage0]")
+
+        if has_main:
+            if framed_main_path:
+                filters.append(f"[{main_idx}:v]fps={fps},setsar=1,format=yuv420p[mainclip]")
+            elif cfg.get("video_fit") == "contain":
+                filters.append(f"[{main_idx}:v]scale={vw}:{vh}:force_original_aspect_ratio=decrease,pad={vw}:{vh}:(ow-iw)/2:(oh-ih)/2:black,fps={fps},setsar=1,format=yuv420p[mainclip]")
+            elif single_scene_item is not None:
+                st, en = float(single_scene_item["st"]), float(single_scene_item["en"])
+                sx, sy, sw, sh = single_scene_item["crop"]
+                trim_prefix = f"trim=start={st:.3f}:end={en:.3f},setpts=PTS-STARTPTS," if st > 0.05 else ""
+                filters.append(
+                    f"[{main_idx}:v]{trim_prefix}crop=w={sw}:h={sh}:x={sx}:y={sy},"
+                    f"scale={vw}:{vh}:flags=lanczos,fps={fps},setsar=1,format=yuv420p[mainclip]"
+                )
+            elif main_is_video and cfg.get("video_frame_mode") == "auto-face":
+                filters.append(f"[{main_idx}:v]scale={vw}:{vh}:force_original_aspect_ratio=increase,crop={vw}:{vh},fps={fps},setsar=1,format=yuv420p[mainclip]")
+            else:
+                ox = (max(-100, min(100, float(cfg.get("video_offset_x", 0)))) + 100.0) / 200.0
+                oy = (max(-100, min(100, float(cfg.get("video_offset_y", 0)))) + 100.0) / 200.0
+                cw_e = f"if(gt(iw/ih\\,{ratio:.4f})\\,ih*{ratio:.4f}/{zoom:.2f}\\,iw/{zoom:.2f})"
+                ch_e = f"if(gt(iw/ih\\,{ratio:.4f})\\,ih/{zoom:.2f}\\,iw/{ratio:.4f}/{zoom:.2f})"
+                filters.append(f"[{main_idx}:v]crop=w='{cw_e}':h='{ch_e}':x='(iw-ow)*{ox:.3f}':y='(ih-oh)*{oy:.3f}',scale={vw}:{vh},fps={fps},setsar=1,format=yuv420p[mainclip]")
+            filters.append(f"[stage0][mainclip]overlay={vx}:{vy}:eof_action=repeat[stage1]")
+        else:
+            filters.append("[stage0]copy[stage1]")
+
+        # Honor explicit EQ & Subtitle burn flags strictly!
+        # Apply the Channel handle toggle (Dialogue vs Comment) BEFORE creating merged_eq_and_subs.ass.
+        want_eq = bool(cfg.get("burn_eq_ass", cfg.get("include_ass", True)))
+        want_sub = bool(cfg.get("burn_subtitles", cfg.get("include_subtitles", False)))
+        raw_eq_ass = str(cfg.get("eq_ass_path") or "").strip() if want_eq else ""
+        raw_sub_ass = str(cfg.get("subtitle_ass_path") or "").strip() if want_sub else ""
+        raw_merged_ass = str(cfg.get("merged_ass_path") or "temp_audio/merged_eq_and_subs.ass").strip()
+
+        eq_ass = resolve_media_path(raw_eq_ass, app_root, work) if raw_eq_ass else ""
+        sub_ass = resolve_media_path(raw_sub_ass, app_root, work) if raw_sub_ass else ""
+        merged_ass = resolve_media_path(raw_merged_ass, app_root, work) if raw_merged_ass else str(work / "merged_eq_and_subs.ass")
+        if merged_ass and not Path(merged_ass).is_absolute():
+            merged_ass = str(app_root / merged_ass)
+
+        use_eq = bool(want_eq and eq_ass and os.path.exists(eq_ass))
+        use_sub = bool(want_sub and sub_ass and os.path.exists(sub_ass))
+        use_premerged = bool((want_eq or want_sub) and merged_ass and os.path.exists(merged_ass))
+        merged_ready = bool(cfg.get("_merged_ass_is_ready")) and use_premerged
+
+        burn_ass = ""
+        if merged_ready and want_eq and want_sub:
+            burn_ass = merged_ass
+            print(f"[ASS BURN: PRE-MERGED READY] -> {burn_ass}")
+        elif use_eq and use_sub:
+            eq_norm = normalize_eq_ass_an5_to_an7(eq_ass, str(work / f"_eq_norm_{Path(eq_ass).name}"))
+            eq_with_handle = apply_channel_handle_to_eq_ass(eq_norm, str(work / f"_eq_handled_{Path(eq_ass).name}"), cfg, dur)
+            merged_out = str(work / "merged_eq_and_subs.ass")
+            burn_ass = merge_ass_files(eq_with_handle, sub_ass, merged_out, w, h) or ""
+            print(f"[ASS BURN: EQ + SUBS] Merged (with Channel handle toggle) -> {burn_ass}")
+        elif use_eq:
+            eq_norm = normalize_eq_ass_an5_to_an7(eq_ass, str(work / f"_eq_norm_{Path(eq_ass).name}"))
+            burn_ass = apply_channel_handle_to_eq_ass(eq_norm, str(work / f"_eq_handled_{Path(eq_ass).name}"), cfg, dur)
+            print(f"[ASS BURN: EQ ONLY] -> {burn_ass}")
+        elif use_sub:
+            burn_ass = sub_ass
+            print(f"[ASS BURN: SUBS ONLY] -> {burn_ass}")
+        elif use_premerged:
+            m_norm = normalize_eq_ass_an5_to_an7(merged_ass, str(work / "_merged_norm.ass"))
+            burn_ass = apply_channel_handle_to_eq_ass(m_norm, str(work / "_merged_handled.ass"), cfg, dur)
+            print(f"[ASS BURN: PRE-MERGED] -> {burn_ass}")
+        else:
+            print(f"[ASS BURN: OFF] (burn_eq_ass={want_eq}, burn_subtitles={want_sub})")
+            if want_eq and raw_eq_ass and not os.path.exists(eq_ass):
+                print(f"[WARNING] EQ .ass requested but not found at '{eq_ass}'.")
+            if want_sub and raw_sub_ass and not os.path.exists(sub_ass):
+                print(f"[WARNING] Subtitle .ass requested but not found at '{sub_ass}'. Click 'Finalize & save subtitle' in the app first.")
+
+        if burn_ass and os.path.exists(burn_ass):
+            _b_txt = Path(burn_ass).read_text(encoding="utf-8", errors="ignore")
+            _b_st, _b_ev = _extract_ass_sections(_b_txt)
+            _b_eq, _b_ch, _b_sub = _count_ass_events_by_kind(_b_ev)
+            print(f"[ASS STATS] Burning EQ={_b_eq} | Channel={_b_ch} | SUB={_b_sub} active Dialogue(s) from {burn_ass}")
+            _warn_missing_ass_fonts(_b_st, fonts_dir, _b_ev)
+
+        vhs_extras = []
+        if str(cfg.get("video_style_renderer") or "") == "vhs-grunge":
+            for gf in (cfg.get("vhs_grade_filters") or []):
+                vhs_extras.append(str(gf))
+            sc_flt = str(cfg.get("vhs_scanline_filter") or "").strip()
+            if sc_flt:
+                vhs_extras.append(sc_flt)
+            bh = int(cfg.get("film_strip_border_h") or 0)
+            if bh > 0:
+                bcol = str(cfg.get("film_strip_border_color") or "#1a0d0a").replace("#", "0x")
+                vhs_extras.append(f"drawbox=x=0:y=0:w=iw:h={bh}:color={bcol}:t=fill")
+                vhs_extras.append(f"drawbox=x=0:y=ih-{bh}:w=iw:h={bh}:color={bcol}:t=fill")
+        vhs_part = ("," + ",".join(vhs_extras)) if vhs_extras else ""
+
+        fonts_part = f":fontsdir='{escape_ass_filter_path(fonts_dir)}'" if fonts_dir.exists() else ""
+        ass_part = f",ass='{escape_ass_filter_path(burn_ass)}'{fonts_part}" if burn_ass else ""
+        if burn_ass and fonts_part:
+            print(f"[FONTS] Using custom fontsdir -> {fonts_dir}")
+        filters.append(f"[stage1][{ov_idx}:v]overlay=0:0:shortest=1{vhs_part}{ass_part},format=yuv420p[vout]")
+
+        # ── Audio: main audio (+ optional background music bed) ──────────────────
+        audio_input_idx = None
+        if use_external_audio or not (has_main and main_is_video):
+            if extracted_audio and os.path.exists(extracted_audio):
+                audio_input_idx = len([x for x in ff_args if x == "-i"])
+                ff_args += ["-i", extracted_audio]
+            elif has_main and main_is_video and _has_audio_stream(main_path):
+                audio_input_idx = len([x for x in ff_args if x == "-i"])
+                ff_args += ["-vn", "-i", main_path]
+
+        raw_music = str(cfg.get("bg_music_path") or "").strip()
+        music_path = resolve_media_path(raw_music, app_root, work) if raw_music else ""
+        music_idx = None
+        if music_path and os.path.exists(music_path):
+            music_idx = len([x for x in ff_args if x == "-i"])
+            if bool(cfg.get("bg_music_loop", True)):
+                ff_args += ["-stream_loop", "-1", "-i", music_path]
+            else:
+                ff_args += ["-i", music_path]
+            print(f"[BG MUSIC] Mixing background music -> {music_path}")
+
+        mapped_audio = False
+        main_vol = max(0.0, min(2.0, float(cfg.get("main_audio_volume", 1.0))))
+        music_vol = max(0.0, min(1.0, float(cfg.get("bg_music_volume", 0.35))))
+        main_audio_ref = None
+        if not use_external_audio and has_main and main_is_video and _has_audio_stream(main_path):
+            main_audio_ref = f"{main_idx}:a"
+        elif audio_input_idx is not None:
+            main_audio_ref = f"{audio_input_idx}:a"
+
+        if music_idx is not None and music_vol > 0.001:
+            fade_in = max(0.0, float(cfg.get("bg_music_fade_in", 0.5)))
+            fade_out = max(0.0, float(cfg.get("bg_music_fade_out", 2.0)))
+            music_chain = f"volume={music_vol * 2.0:.4f}"
+            if fade_in > 0.01:
+                music_chain += f",afade=t=in:st=0:d={fade_in:.2f}"
+            if fade_out > 0.01 and dur - fade_out > 0.05:
+                music_chain += f",afade=t=out:st={max(0.0, dur - fade_out):.2f}:d={fade_out:.2f}"
+            # amix averages its inputs (sum / N), so pre-amplify each side by 2 to keep levels.
+            if main_audio_ref is not None:
+                filters.append(f"[{main_audio_ref}]volume={main_vol * 2.0:.4f}[amain]")
+                filters.append(f"[{music_idx}:a]{music_chain}[amusic]")
+                filters.append("[amain][amusic]amix=inputs=2:duration=first[aout]")
+            else:
+                filters.append(f"[{music_idx}:a]{music_chain}[aout]")
+            mapped_audio = True
+
+        main_preset = str(cfg.get("main_preset", "veryslow"))
+        main_crf = str(int(round(float(cfg.get("main_crf", 30)))))
+        raw_out = str(cfg.get("output_mp4") or "shorts_final_render.mp4").strip()
+        # Universal output directory (default "output" inside the app root).
+        raw_out_dir = str(cfg.get("output_dir") or "output").strip() or "output"
+        out_dir = Path(raw_out_dir) if Path(raw_out_dir).is_absolute() else (app_root / raw_out_dir)
+        try:
+            out_dir.mkdir(parents=True, exist_ok=True)
+        except Exception as _e:
+            print(f"[WARNING] Could not create output dir {out_dir}: {_e}")
+        if Path(raw_out).is_absolute():
+            out_mp4 = str(Path(raw_out))
+        else:
+            out_mp4 = str(out_dir / Path(raw_out).name)
+        ff_args += ["-filter_complex", ";".join(filters), "-map", "[vout]"]
+        if mapped_audio:
+            ff_args += ["-map", "[aout]"]
+        elif not (music_idx is not None and music_vol > 0.001) and main_audio_ref is not None:
+            ff_args += ["-map", f"{main_audio_ref}?"]
+        ff_args += [
+            "-c:v", "libx264", "-preset", main_preset, "-crf", main_crf,
+            "-c:a", "aac", "-b:a", "192k",
+            "-t", f"{dur:.2f}", "-movflags", "+faststart", out_mp4,
+        ]
+        print(f"Rendering final MP4 ({main_preset}, CRF {main_crf}, -t {dur:.2f}s) -> {out_mp4}")
+        subprocess.check_call(ff_args)
+        print(f"DONE -> {out_mp4}")
+        return out_mp4
+    finally:
+        if framed_main_path and os.path.exists(framed_main_path):
+            try:
+                os.remove(framed_main_path)
+            except Exception:
+                pass
 
 
 def render_preview_frame(cfg, preview_time_sec=0.0, out_png=None):
@@ -2477,8 +2830,11 @@ def render_preview_frame(cfg, preview_time_sec=0.0, out_png=None):
     use_eq = bool(want_eq and eq_ass and os.path.exists(eq_ass))
     use_sub = bool(want_sub and sub_ass and os.path.exists(sub_ass))
     use_premerged = bool((want_eq or want_sub) and merged_ass and os.path.exists(merged_ass))
+    merged_ready = bool(cfg.get("_merged_ass_is_ready")) and use_premerged
     burn_ass = ""
-    if use_eq and use_sub:
+    if merged_ready and want_eq and want_sub:
+        burn_ass = merged_ass
+    elif use_eq and use_sub:
         eq_norm = normalize_eq_ass_an5_to_an7(eq_ass, str(work / f"_eq_norm_{Path(eq_ass).name}"))
         eq_h = apply_channel_handle_to_eq_ass(eq_norm, str(work / f"_eq_handled_{Path(eq_ass).name}"), cfg, dur)
         burn_ass = merge_ass_files(eq_h, sub_ass, str(work / "merged_eq_and_subs.ass"), w, h) or ""
@@ -2518,7 +2874,7 @@ def render_preview_frame(cfg, preview_time_sec=0.0, out_png=None):
         bg_ex.append(f"gblur=sigma={max(1, round(float(cfg['bg_blur']) * 0.7))}")
     if not bg_blank and float(cfg.get("bg_dim", 0)) > 0 and bg_mode == "custom":
         bg_ex.append(f"drawbox=x=0:y=0:w=iw:h=ih:color=black@{float(cfg['bg_dim']):.2f}:t=fill")
-    filters.append(f"[0:v]{bg_scale},setsar=1" + ("," + ",".join(bg_ex) if bg_ex else "") + ",format=rgba[bgraw]")
+    filters.append(f"[0:v]{bg_scale},setsar=1" + ("," + ",".join(bg_ex) if bg_ex else "") + ",format=yuv420p[bgraw]")
 
     cx, cy, cw, ch = cfg["card_rect"]
     if float(cfg.get("card_blur", 0)) > 0:
@@ -2535,32 +2891,19 @@ def render_preview_frame(cfg, preview_time_sec=0.0, out_png=None):
     ratio = vw / max(1, vh)
     zoom = max(1.0, min(5.0, float(cfg.get("video_zoom", 1.0))))
     if has_main:
-        recorded_kfs = [
-            {
-                "start": float(k["startTime"]),
-                "end": float(k["endTime"]),
-                "cx": float(k["cx"]),
-                "cy": float(k["cy"]),
-                "fh": k.get("fh"),
-                "adaptiveZoom": float(k.get("adaptiveZoom") or zoom),
-                "headroomBias": float(k.get("headroomBias") or cfg.get("face_headroom_bias", 0.38)),
-            }
-            for k in (cfg.get("recorded_face_keyframes") or [])
-            if float(k.get("startTime", 0)) < dur
-        ]
         raw_json = str(cfg.get("general_data_json_path") or "").strip()
         json_path = resolve_media_path(raw_json, app_root, work) if raw_json else ""
         if not raw_json or (json_path and not os.path.exists(json_path)):
             found_json = _find_auto_json_path([work] + ([Path(main_path).parent] if has_main else []))
             if found_json:
                 json_path = found_json
-        targets = (recorded_kfs if recorded_kfs else _parse_face_targets(json_path)) if cfg.get("video_frame_mode") == "auto-face" else []
+        targets = _select_face_targets(cfg, json_path, dur, zoom)
         targets = [t for t in targets if t["start"] < dur][:64]
         baseline_fh = next((float(t["fh"]) for t in targets if t.get("fh") and float(t["fh"]) > 0.02), None)
         transition_mode = str(cfg.get("face_transition_mode") or "cut")
 
         if cfg.get("video_fit") == "contain":
-            filters.append(f"[{main_idx}:v]scale={vw}:{vh}:force_original_aspect_ratio=decrease,pad={vw}:{vh}:(ow-iw)/2:(oh-ih)/2:black,setsar=1,format=rgba[mainclip]")
+            filters.append(f"[{main_idx}:v]scale={vw}:{vh}:force_original_aspect_ratio=decrease,pad={vw}:{vh}:(ow-iw)/2:(oh-ih)/2:black,setsar=1,format=yuv420p[mainclip]")
         elif targets:
             kf_list = []
             for tr in targets:
@@ -2575,33 +2918,22 @@ def render_preview_frame(cfg, preview_time_sec=0.0, out_png=None):
                 tail["t"] = dur + 2.0
                 kf_list.append(tail)
                 pz, pcx, pcy, phr = _evaluate_keyframe_at_time(kf_list, t_sec, transition_mode)
-                print(f"[PREVIEW FRAME] Framing @ t={t_sec:.2f}s | zoom={pz:.2f}x | pos=({pcx:.3f},{pcy:.3f}) | headroom={phr:.2f}")
                 src_w, src_h = _ffprobe_dims(main_path)
-                if src_w > 0 and src_h > 0:
-                    if src_w / max(1, src_h) > ratio:
-                        work_h, work_w = src_h, int(round(src_h * ratio))
-                    else:
-                        work_w, work_h = src_w, int(round(src_w / ratio))
-                else:
-                    work_w, work_h = vw * 2, vh * 2
-                work_w = max(2, work_w - work_w % 2)
-                work_h = max(2, work_h - work_h % 2)
-                cw_p = max(2, int(round(work_w / max(1.0, pz))))
-                ch_p = max(2, int(round(work_h / max(1.0, pz))))
-                cx_p = max(0, min(work_w - cw_p, int(round(pcx * work_w - cw_p / 2.0))))
-                cy_p = max(0, min(work_h - ch_p, int(round(pcy * work_h - ch_p * phr))))
+                if src_w <= 0 or src_h <= 0:
+                    src_w, src_h = 1920, 1080
+                cx_p, cy_p, cw_p, ch_p = _compute_exact_scene_crop(pcx, pcy, pz, phr, src_w, src_h, vw, vh)
+                print(f"[PREVIEW FRAME] Framing @ t={t_sec:.2f}s | zoom={pz:.2f}x | pos=({pcx:.3f},{pcy:.3f}) | crop={cw_p}x{ch_p}@{cx_p},{cy_p} on {src_w}x{src_h}")
                 filters.append(
-                    f"[{main_idx}:v]scale={work_w}:{work_h}:force_original_aspect_ratio=increase,crop={work_w}:{work_h},"
-                    f"crop={cw_p}:{ch_p}:{cx_p}:{cy_p},scale={vw}:{vh},setsar=1,format=rgba[mainclip]"
+                    f"[{main_idx}:v]crop={cw_p}:{ch_p}:{cx_p}:{cy_p},scale={vw}:{vh}:flags=lanczos,setsar=1,format=yuv420p[mainclip]"
                 )
             else:
-                filters.append(f"[{main_idx}:v]scale={vw}:{vh}:force_original_aspect_ratio=increase,crop={vw}:{vh},setsar=1,format=rgba[mainclip]")
+                filters.append(f"[{main_idx}:v]scale={vw}:{vh}:force_original_aspect_ratio=increase,crop={vw}:{vh},setsar=1,format=yuv420p[mainclip]")
         else:
             ox = (max(-100, min(100, float(cfg.get("video_offset_x", 0)))) + 100.0) / 200.0
             oy = (max(-100, min(100, float(cfg.get("video_offset_y", 0)))) + 100.0) / 200.0
             cw_e = f"if(gt(iw/ih\\,{ratio:.4f})\\,ih*{ratio:.4f}/{zoom:.2f}\\,iw/{zoom:.2f})"
             ch_e = f"if(gt(iw/ih\\,{ratio:.4f})\\,ih/{zoom:.2f}\\,iw/{ratio:.4f}/{zoom:.2f})"
-            filters.append(f"[{main_idx}:v]crop=w='{cw_e}':h='{ch_e}':x='(iw-ow)*{ox:.3f}':y='(ih-oh)*{oy:.3f}',scale={vw}:{vh},setsar=1,format=rgba[mainclip]")
+            filters.append(f"[{main_idx}:v]crop=w='{cw_e}':h='{ch_e}':x='(iw-ow)*{ox:.3f}':y='(ih-oh)*{oy:.3f}',scale={vw}:{vh},setsar=1,format=yuv420p[mainclip]")
         filters.append(f"[stage0][mainclip]overlay={vx}:{vy}[stage1]")
     else:
         print("[PREVIEW] Warning: main_video_path not found — showing background + overlay only.")
@@ -2738,12 +3070,13 @@ function buildPythonConfigDict(
     show_handle: Boolean(tpl.showHandle),
     handle_text: tpl.handleText,
     handle_x: Math.round(tpl.width / 2),
-    handle_y: tpl.handleY,
-    handle_font: (tpl.handleFont || 'CordiaUPC').split(',')[0].trim() || 'CordiaUPC',
-    handle_size: tpl.handleSize,
-    handle_spacing: tpl.handleSpacing,
-    handle_color: tpl.handleColor,
-    handle_opacity: Number(tpl.handleOpacity.toFixed(2)),
+    handle_y: Math.round(tpl.handleY),
+    handle_font: 'Terminal Greek 737 (437G)',
+    handle_size: 67,
+    handle_bold: true,
+    handle_spacing: 0,
+    handle_color: '#FFFFFF',
+    handle_opacity: 1.0,
     handle_in_overlay: false,
     eq_style: eq.style,
     eq_fps: Number(eq.fps.toFixed(2)),

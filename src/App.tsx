@@ -125,7 +125,7 @@ export default function App() {
         channels.push(new Float32Array(decoded.getChannelData(i)));
       }
       const mono = mixToMono(channels);
-      const defaultEnd = Math.min(decoded.duration, 20);
+      const defaultEnd = decoded.duration;
       setPcm({
         samples: mono,
         sampleRate: decoded.sampleRate,

@@ -401,8 +401,8 @@ export interface AssDocumentExtras {
   /**
    * Writes the "Channel handle below EQ" watermark as its own dedicated Style + Dialogue line
    * inside the EQ .ass (instead of baking it into the overlay PNG), e.g.:
-   *   Style: Channel,CordiaUPC,98,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,2,10,10,10,1
-   *   Dialogue: 0,0:00:00.00,0:01:30.00,Channel,,0,0,0,,{\pos(540,1696)}Masaf Fars
+   *   Style: Channel,Terminal Greek 737 (437G),67,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,-1,0,0,0,100,100,0,0,1,2,2,2,10,10,10,1
+   *   Dialogue: 0,0:00:00.00,0:01:30.00,Channel,,0,0,0,,{\pos(540,1660)}Masaf Fars
    * The Dialogue end time is matched to the main video duration.
    */
   channelHandle?: {
@@ -411,14 +411,16 @@ export interface AssDocumentExtras {
     enabled?: boolean;
     /** Center X position in canvas pixels (default: canvas center). */
     x: number;
-    /** Baseline Y position in canvas pixels (from template.handleY). */
+    /** Baseline Y position in canvas pixels (default: 1660, from template.handleY). */
     y: number;
     /** Total duration in seconds — used for the Dialogue end timestamp. */
     durationSec: number;
-    /** Optional font override (default CordiaUPC). */
+    /** Optional font override (default Terminal Greek 737 (437G)). */
     font?: string;
-    /** Optional font size override (default 98). */
+    /** Optional font size override (default 67). */
     size?: number;
+    /** Optional bold override (default true -> -1). */
+    bold?: boolean;
   };
 }
 
@@ -517,19 +519,18 @@ export function generateAssDocument(
   const rx = Math.round(config.playResX);
   const ry = Math.round(config.playResY);
   // Dedicated "Channel" style + Dialogue line for the channel-handle watermark
-  // (defaults per spec: CordiaUPC 98, white, positioned via \pos).
+  // (defaults per spec: Terminal Greek 737 (437G) 67 bold, white, positioned via \pos).
   let channelStyleLine =
-    'Style: Channel,CordiaUPC,98,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,2,10,10,10,1';
+    'Style: Channel,Terminal Greek 737 (437G),67,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,-1,0,0,0,100,100,0,0,1,2,2,2,10,10,10,1';
   const handleLines: string[] = [];
   if (extras?.channelHandle && extras.channelHandle.text.trim()) {
     const ch = extras.channelHandle;
-    const chFont = (ch.font || 'CordiaUPC').replace(/,/g, ' ').trim() || 'CordiaUPC';
-    const chSize = Math.max(8, Math.round(ch.size ?? 98));
-    if (ch.font || ch.size !== undefined) {
-      channelStyleLine = channelStyleLine.replace(
-        /^Style: Channel,[^,]+,[^,]+,/,
-        `Style: Channel,${chFont},${chSize},`,
-      );
+    const chFont =
+      (ch.font || 'Terminal Greek 737 (437G)').replace(/,/g, ' ').trim() || 'Terminal Greek 737 (437G)';
+    const chSize = Math.max(8, Math.round(ch.size ?? 67));
+    const chBold = ch.bold === undefined ? -1 : ch.bold ? -1 : 0;
+    if (ch.font || ch.size !== undefined || ch.bold !== undefined) {
+      channelStyleLine = `Style: Channel,${chFont},${chSize},&H00FFFFFF,&H000000FF,&H00000000,&H00000000,${chBold},0,0,0,100,100,0,0,1,2,2,2,10,10,10,1`;
     }
     const chEnd = formatAssTime(Math.max(0, ch.durationSec || 0));
     const eventKind = ch.enabled === false ? 'Comment' : 'Dialogue';
@@ -589,6 +590,7 @@ export interface ChannelHandleAssOptions {
   text: string;
   fontName?: string;
   fontSize?: number;
+  bold?: boolean;
   x?: number;
   y?: number;
   colorHex?: string;
@@ -603,8 +605,8 @@ export interface ChannelHandleAssOptions {
 /**
  * Emits the exact Channel style and Dialogue line to be placed inside EQ.ass.
  * Default matches:
- *   Style: Channel,CordiaUPC,98,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,2,10,10,10,1
- *   Dialogue: 0,0:00:00.00,<DUR>,Channel,,0,0,0,,{\pos(540,1696)}Masaf Fars
+ *   Style: Channel,Terminal Greek 737 (437G),67,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,-1,0,0,0,100,100,0,0,1,2,2,2,10,10,10,1
+ *   Dialogue: 0,0:00:00.00,<DUR>,Channel,,0,0,0,,{\pos(540,1660)}Masaf Fars
  */
 export function buildChannelHandleAssLines(
   opts: ChannelHandleAssOptions & { commentWhenDisabled?: boolean },
@@ -615,19 +617,22 @@ export function buildChannelHandleAssLines(
   const cleanText = (opts.text || '').trim();
   if (!cleanText) return null;
   if (!opts.enabled && !opts.commentWhenDisabled) return null;
-  const font = (opts.fontName || 'CordiaUPC').split(',')[0].trim().replace(/['"]/g, '') || 'CordiaUPC';
-  const size = Math.max(8, Math.round(opts.fontSize ?? 98));
+  const font =
+    (opts.fontName || 'Terminal Greek 737 (437G)').split(',')[0].trim().replace(/['"]/g, '') ||
+    'Terminal Greek 737 (437G)';
+  const size = Math.max(8, Math.round(opts.fontSize ?? 67));
+  const boldFlag = opts.bold === false ? 0 : -1;
   const opacityPct = Math.max(0, Math.min(100, (opts.opacity ?? 1) * 100));
   const primaryCol = hexToAssStyleColor(opts.colorHex || '#FFFFFF', opacityPct);
   const spacing = Number((opts.spacing ?? 0).toFixed(1));
   const outline = Number((opts.outline ?? 2).toFixed(1));
   const shadow = Number((opts.shadow ?? 2).toFixed(1));
-  const styleLine = `Style: Channel,${font},${size},${primaryCol},&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,${spacing},0,1,${outline},${shadow},2,10,10,10,1`;
+  const styleLine = `Style: Channel,${font},${size},${primaryCol},&H000000FF,&H00000000,&H00000000,${boldFlag},0,0,0,100,100,${spacing},0,1,${outline},${shadow},2,10,10,10,1`;
 
   const startStr = formatAssTime(Math.max(0, opts.startSec ?? 0));
   const endStr = formatAssTime(Math.max(0.5, opts.durationSec));
   const px = Math.round(opts.x ?? 540);
-  const py = Math.round(opts.y ?? 1696);
+  const py = Math.round(opts.y ?? 1660);
   const safeText = cleanText.replace(/\r?\n/g, '\\N');
   const eventKind = opts.enabled ? 'Dialogue' : 'Comment';
   const dialogueLine = `${eventKind}: 0,${startStr},${endStr},Channel,,0,0,0,,{\\pos(${px},${py})}${safeText}`;

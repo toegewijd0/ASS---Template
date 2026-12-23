@@ -139,25 +139,16 @@ test('buildChannelHandleAssLines matches exact user default style and dialogue',
   const lines = buildChannelHandleAssLines({
     enabled: true,
     text: 'Masaf Fars',
-    fontName: 'CordiaUPC',
-    fontSize: 98,
-    x: 540,
-    y: 1696,
-    colorHex: '#FFFFFF',
-    opacity: 1,
-    spacing: 0,
-    outline: 2,
-    shadow: 2,
     durationSec: 90,
   });
   assert.ok(lines);
   assert.equal(
     lines.styleLine,
-    'Style: Channel,CordiaUPC,98,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,2,10,10,10,1',
+    'Style: Channel,Terminal Greek 737 (437G),67,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,-1,0,0,0,100,100,0,0,1,2,2,2,10,10,10,1',
   );
   assert.equal(
     lines.dialogueLine,
-    'Dialogue: 0,0:00:00.00,0:01:30.00,Channel,,0,0,0,,{\\pos(540,1696)}Masaf Fars',
+    'Dialogue: 0,0:00:00.00,0:01:30.00,Channel,,0,0,0,,{\\pos(540,1660)}Masaf Fars',
   );
 
   assert.equal(
@@ -183,23 +174,15 @@ Dialogue: 0,0:00:00.00,0:00:00.10,AudioEQ,,0,0,0,eq-main,{\\an7\\pos(0,0)\\p1}m 
   const withChannel = injectChannelHandleIntoAss(baseEq, {
     enabled: true,
     text: 'Masaf Fars',
-    fontName: 'CordiaUPC',
-    fontSize: 98,
-    x: 540,
-    y: 1696,
     durationSec: 60,
   });
-  assert.match(withChannel, /^Style: Channel,CordiaUPC,98,/m);
-  assert.match(withChannel, /Dialogue: 0,0:00:00\.00,0:01:00\.00,Channel,,0,0,0,,\{\\pos\(540,1696\)\}Masaf Fars/);
+  assert.match(withChannel, /^Style: Channel,Terminal Greek 737 \(437G\),67,.*,-1,0,0,0,100,100,0,0,1,2,2,2,10,10,10,1$/m);
+  assert.match(withChannel, /Dialogue: 0,0:00:00\.00,0:01:00\.00,Channel,,0,0,0,,\{\\pos\(540,1660\)\}Masaf Fars/);
 
   // Re-injecting replaces rather than duplicating
   const reinjected = injectChannelHandleIntoAss(withChannel, {
     enabled: true,
     text: 'New Channel',
-    fontName: 'CordiaUPC',
-    fontSize: 98,
-    x: 540,
-    y: 1696,
     durationSec: 30,
   });
   assert.equal((reinjected.match(/^Style: Channel,/gm) || []).length, 1);
@@ -208,14 +191,10 @@ Dialogue: 0,0:00:00.00,0:00:00.10,AudioEQ,,0,0,0,eq-main,{\\an7\\pos(0,0)\\p1}m 
   const commented = injectChannelHandleIntoAss(reinjected, {
     enabled: false,
     text: 'New Channel',
-    fontName: 'CordiaUPC',
-    fontSize: 98,
-    x: 540,
-    y: 1696,
     durationSec: 30,
   });
   assert.equal((commented.match(/^Dialogue:.*Channel,/gm) || []).length, 0);
-  assert.match(commented, /Comment: 0,0:00:00\.00,0:00:30\.00,Channel,,0,0,0,,\{\\pos\(540,1696\)\}New Channel/);
+  assert.match(commented, /Comment: 0,0:00:00\.00,0:00:30\.00,Channel,,0,0,0,,\{\\pos\(540,1660\)\}New Channel/);
   assert.equal((commented.match(/^Style: Channel,/gm) || []).length, 1);
 
   assert.match(reinjected, /New Channel/);

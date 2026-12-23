@@ -207,7 +207,7 @@ export const DEFAULT_SHORTS_TEMPLATE: ShortsTemplateConfig = {
   subtitleGuideY: 1296,
   showHandle: true,
   handleText: 'Masaf Fars',
-  handleY: 1474,
+  handleY: 1660,
   handleSize: 32,
   handleSpacing: 4,
   handleColor: '#EDE3CD',
@@ -306,7 +306,7 @@ export function adaptTemplateForResolution(
     eqY: Math.round(is45 ? h * 0.76 : 1384 * sy),
     eqScale: Number(Math.max(0.35, Math.min(1.35, 0.68 * sx)).toFixed(2)),
     subtitleGuideY: Math.round(is45 ? h * 0.69 : 1296 * sy),
-    handleY: Math.round(is45 ? h * 0.87 : 1474 * sy),
+    handleY: Math.round(is45 ? h * 0.87 : 1660 * sy),
     handleSize: Math.round(32 * sx),
     handleSpacing: Math.round(4 * sx),
   };
