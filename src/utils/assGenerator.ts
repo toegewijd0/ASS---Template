@@ -407,6 +407,8 @@ export interface AssDocumentExtras {
    */
   channelHandle?: {
     text: string;
+    /** When false, writes the line as a Comment: instead of Dialogue: so it stays inside EQ.ass. */
+    enabled?: boolean;
     /** Center X position in canvas pixels (default: canvas center). */
     x: number;
     /** Baseline Y position in canvas pixels (from template.handleY). */
@@ -530,9 +532,11 @@ export function generateAssDocument(
       );
     }
     const chEnd = formatAssTime(Math.max(0, ch.durationSec || 0));
+    const eventKind = ch.enabled === false ? 'Comment' : 'Dialogue';
     // Dedicated one-line channel handle event, positioned exactly on the canvas.
+    // Disabled handle falls under Comment: so it stays inside EQ.ass and merged.ass.
     handleLines.push(
-      `Dialogue: 0,0:00:00.00,${chEnd},Channel,,0,0,0,,{\\pos(${Math.round(ch.x)},${Math.round(ch.y)})}${ch.text.trim()}`,
+      `${eventKind}: 0,0:00:00.00,${chEnd},Channel,,0,0,0,,{\\pos(${Math.round(ch.x)},${Math.round(ch.y)})}${ch.text.trim()}`,
     );
   }
   const headerLines = [
@@ -578,6 +582,205 @@ export function generateAssDocument(
     endAssTime: formatAssTime(lastEnd),
     sampleDialogueLine: events[0] ?? '',
   };
+}
+
+export interface ChannelHandleAssOptions {
+  enabled: boolean;
+  text: string;
+  fontName?: string;
+  fontSize?: number;
+  x?: number;
+  y?: number;
+  colorHex?: string;
+  opacity?: number; // 0..1
+  spacing?: number;
+  outline?: number;
+  shadow?: number;
+  durationSec: number;
+  startSec?: number;
+}
+
+/**
+ * Emits the exact Channel style and Dialogue line to be placed inside EQ.ass.
+ * Default matches:
+ *   Style: Channel,CordiaUPC,98,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,2,10,10,10,1
+ *   Dialogue: 0,0:00:00.00,<DUR>,Channel,,0,0,0,,{\pos(540,1696)}Masaf Fars
+ */
+export function buildChannelHandleAssLines(
+  opts: ChannelHandleAssOptions & { commentWhenDisabled?: boolean },
+): {
+  styleLine: string;
+  dialogueLine: string;
+} | null {
+  const cleanText = (opts.text || '').trim();
+  if (!cleanText) return null;
+  if (!opts.enabled && !opts.commentWhenDisabled) return null;
+  const font = (opts.fontName || 'CordiaUPC').split(',')[0].trim().replace(/['"]/g, '') || 'CordiaUPC';
+  const size = Math.max(8, Math.round(opts.fontSize ?? 98));
+  const opacityPct = Math.max(0, Math.min(100, (opts.opacity ?? 1) * 100));
+  const primaryCol = hexToAssStyleColor(opts.colorHex || '#FFFFFF', opacityPct);
+  const spacing = Number((opts.spacing ?? 0).toFixed(1));
+  const outline = Number((opts.outline ?? 2).toFixed(1));
+  const shadow = Number((opts.shadow ?? 2).toFixed(1));
+  const styleLine = `Style: Channel,${font},${size},${primaryCol},&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,${spacing},0,1,${outline},${shadow},2,10,10,10,1`;
+
+  const startStr = formatAssTime(Math.max(0, opts.startSec ?? 0));
+  const endStr = formatAssTime(Math.max(0.5, opts.durationSec));
+  const px = Math.round(opts.x ?? 540);
+  const py = Math.round(opts.y ?? 1696);
+  const safeText = cleanText.replace(/\r?\n/g, '\\N');
+  const eventKind = opts.enabled ? 'Dialogue' : 'Comment';
+  const dialogueLine = `${eventKind}: 0,${startStr},${endStr},Channel,,0,0,0,,{\\pos(${px},${py})}${safeText}`;
+  return { styleLine, dialogueLine };
+}
+
+/**
+ * Inserts the Channel style & Dialogue (or Comment when disabled) line into an existing ASS document
+ * (replacing any previous Channel Dialogue/Comment line).
+ */
+export function injectChannelHandleIntoAss(assText: string, opts: ChannelHandleAssOptions): string {
+  const built = buildChannelHandleAssLines({ ...opts, commentWhenDisabled: true });
+  if (!built) return assText;
+
+  const lines = assText.replace(/\r\n/g, '\n').split('\n');
+  const out: string[] = [];
+  let section: 'none' | 'styles' | 'events' | 'other' = 'none';
+  let insertedStyle = false;
+  let insertedDialogue = false;
+
+  for (let i = 0; i < lines.length; i++) {
+    const raw = lines[i];
+    const trimmed = raw.trim();
+    const low = trimmed.toLowerCase();
+
+    if (low === '[v4+ styles]' || low === '[v4 styles]') {
+      section = 'styles';
+      out.push(raw);
+      continue;
+    }
+    if (low === '[events]') {
+      if (!insertedStyle) {
+        out.push(built.styleLine);
+        out.push('');
+        insertedStyle = true;
+      }
+      section = 'events';
+      out.push(raw);
+      continue;
+    }
+    if (trimmed.startsWith('[') && trimmed.endsWith(']')) {
+      section = 'other';
+      out.push(raw);
+      continue;
+    }
+
+    if (section === 'styles' && /^style:\s*channel\s*,/i.test(trimmed)) {
+      if (!insertedStyle) {
+        out.push(built.styleLine);
+        insertedStyle = true;
+      }
+      continue;
+    }
+    if (section === 'events' && /^(?:dialogue|comment):\s*\d+,[^,]*,[^,]*,channel\s*,/i.test(trimmed)) {
+      if (!insertedDialogue) {
+        out.push(built.dialogueLine);
+        insertedDialogue = true;
+      }
+      continue;
+    }
+
+    out.push(raw);
+
+    if (section === 'styles' && low.startsWith('format:') && !insertedStyle) {
+      // Wait to see if a Style: Channel already exists; otherwise append at end of styles
+    }
+    if (section === 'events' && low.startsWith('format:') && !insertedDialogue) {
+      out.push(built.dialogueLine);
+      insertedDialogue = true;
+    }
+  }
+
+  if (!insertedStyle) {
+    const eventsIdx = out.findIndex((l) => l.trim().toLowerCase() === '[events]');
+    if (eventsIdx >= 0) {
+      out.splice(eventsIdx, 0, built.styleLine, '');
+    } else {
+      out.push('[V4+ Styles]', built.styleLine);
+    }
+  }
+  if (!insertedDialogue) {
+    out.push(built.dialogueLine);
+  }
+  return out.join('\n').replace(/\n*$/, '\n');
+}
+
+/**
+ * Merges an EQ.ass document (including Channel line) and a subtitle.ass document into a single resolution-locked .ass file.
+ */
+export function mergeAssDocuments(
+  eqAssText: string,
+  subAssText: string,
+  width: number,
+  height: number,
+): string {
+  const extract = (text: string) => {
+    const styles: string[] = [];
+    const events: string[] = [];
+    let sec: '' | 'styles' | 'events' | 'other' = '';
+    for (const raw of (text || '').replace(/^\uFEFF/, '').split(/\r?\n/)) {
+      const line = raw.trim();
+      const low = line.toLowerCase();
+      if (low === '[v4+ styles]' || low === '[v4 styles]') {
+        sec = 'styles';
+        continue;
+      }
+      if (low === '[events]') {
+        sec = 'events';
+        continue;
+      }
+      if (line.startsWith('[') && line.endsWith(']')) {
+        sec = 'other';
+        continue;
+      }
+      if (sec === 'styles' && low.startsWith('style:')) styles.push(line);
+      if (sec === 'events' && (low.startsWith('dialogue:') || low.startsWith('comment:'))) events.push(line);
+    }
+    return { styles, events };
+  };
+
+  const eq = extract(eqAssText);
+  const sub = extract(subAssText);
+  const seen = new Set<string>();
+  const styles: string[] = [];
+  for (const ln of [...eq.styles, ...sub.styles]) {
+    const name = ln.includes(':') ? ln.split(':', 2)[1].split(',', 2)[0].trim().toLowerCase() : ln.toLowerCase();
+    if (!seen.has(name)) {
+      seen.add(name);
+      styles.push(ln);
+    }
+  }
+
+  const rx = Math.round(width);
+  const ry = Math.round(height);
+  const header = [
+    '[Script Info]',
+    '; Merged EQ + Channel + Subtitles by ASS EQ Studio',
+    'ScriptType: v4.00+',
+    `PlayResX: ${rx}`,
+    `PlayResY: ${ry}`,
+    `LayoutResX: ${rx}`,
+    `LayoutResY: ${ry}`,
+    'WrapStyle: 0',
+    'ScaledBorderAndShadow: yes',
+    '',
+    '[V4+ Styles]',
+    'Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding',
+    ...styles,
+    '',
+    '[Events]',
+    'Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text',
+  ];
+  return `${[...header, ...eq.events, ...sub.events].join('\n')}\n`;
 }
 
 export function formatBytes(bytes: number): string {

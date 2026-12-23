@@ -59,6 +59,21 @@ import {
   generateWindowsLauncherBat,
   generateWindowsRenderEngine,
 } from '../utils/shortsEngine';
+import { deriveProjectIdFromMainVideo } from '../utils/projectStore';
+import {
+  addCustomPreset,
+  buildSectionResetPatch,
+  deleteCustomPreset,
+  exportStylePresetsJson,
+  importStylePresetsJson,
+  loadStylePresetsFromStorage,
+  resetDefaultPreset,
+  saveStylePresetsToStorage,
+  type SidebarSectionId,
+  type StylePresetStore,
+  updateCustomPreset,
+  upsertDefaultPreset,
+} from '../utils/stylePresets';
 import {
   buildSubtitleAssFromSrt,
   BUILT_IN_SUBTITLE_STYLES,
@@ -175,15 +190,31 @@ export function ShortsTemplateView({
   const [burnMode, setBurnMode] = useState<AssBurnMode>('merged');
   const includeAssInRender = burnMode === 'merged' || burnMode === 'eq';
   const burnSubtitlesSelected = burnMode === 'merged' || burnMode === 'subs';
+  const [showColabFraming, setShowColabFraming] = useState(false);
+  const [showColabAudio, setShowColabAudio] = useState(false);
   const [renderDuration, setRenderDuration] = useState(12);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [exportToast, setExportToast] = useState<string | null>(null);
   const codeZoneRef = useRef<HTMLDivElement | null>(null);
 
-  // Explicit EQ .ass generation (Subs & EQ tab button)
+  // Explicit EQ .ass, subtitle.ass, and merged.ass generation (Subs & EQ tab buttons)
   const [isGeneratingEqAss, setIsGeneratingEqAss] = useState(false);
   const [eqAssStatus, setEqAssStatus] = useState<string | null>(null);
   const [eqAssSavedPath, setEqAssSavedPath] = useState<string | null>(null);
+  const [isGeneratingSubtitleAss, setIsGeneratingSubtitleAss] = useState(false);
+  const [subtitleAssStatus, setSubtitleAssStatus] = useState<string | null>(null);
+  const [subtitleAssSavedPath, setSubtitleAssSavedPath] = useState<string | null>(null);
+  const [isGeneratingMergedAss, setIsGeneratingMergedAss] = useState(false);
+  const [mergedAssStatus, setMergedAssStatus] = useState<string | null>(null);
+  const [mergedAssSavedPath, setMergedAssSavedPath] = useState<string | null>(null);
+
+  // Per-style presets (editable Default preset + custom saved JSON presets)
+  const [stylePresets, setStylePresets] = useState<StylePresetStore>(() =>
+    loadStylePresetsFromStorage(),
+  );
+  useEffect(() => {
+    saveStylePresetsToStorage(stylePresets);
+  }, [stylePresets]);
 
   // Server app root, fonts dir & media saved inside temp_audio/ for zero-config PC Python runs
   const [appRoot, setAppRoot] = useState<string>('');
@@ -418,15 +449,15 @@ export function ShortsTemplateView({
     });
   }, [activeProjectId, buildSnapshot, writeProjectsStore]);
 
-  /** Creates a temp project folder (random id) on the server and registers it as active. */
+  /** Creates a temp project folder (named after the main video's folder when provided) on the server and registers it as active. */
   const createProject = useCallback(
-    async (opts?: { activate?: boolean; name?: string }): Promise<string | null> => {
+    async (opts?: { activate?: boolean; name?: string; id?: string }): Promise<string | null> => {
       setIsCreatingProject(true);
       try {
         const resp = await fetch('/api/projects', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({}),
+          body: JSON.stringify(opts?.id ? { id: opts.id } : {}),
         });
         const payload = (await resp.json().catch(() => ({}))) as { id?: string; error?: string };
         if (!resp.ok || !payload.id) {
@@ -775,11 +806,14 @@ export function ShortsTemplateView({
       }
     }
     if (!opts?.preSavedPath) {
-      // A new main video starts a NEW temp project folder (random id). Background
-      // media joins whatever project is currently active.
+      // Name the temp project folder after the folder containing the main video file
+      // (falls back to sanitized filename stem when no directory path is available).
+      const relPath = (file as File & { webkitRelativePath?: string }).webkitRelativePath || '';
+      const folderId =
+        slot === 'main' ? deriveProjectIdFromMainVideo(relPath || opts?.preSavedPath, file.name) : undefined;
       const ensureProject =
         slot === 'main' && !activeProjectId
-          ? createProject({ name: file.name.replace(/\.[^.]+$/, '') })
+          ? createProject({ name: folderId || file.name.replace(/\.[^.]+$/, ''), id: folderId })
           : Promise.resolve<string | null>(activeProjectId);
       void ensureProject
         .then((pid) => saveMediaFileToTemp(slot, file, pid ?? undefined))
@@ -934,6 +968,34 @@ export function ShortsTemplateView({
       setJsonError(err instanceof Error ? err.message : 'Invalid JSON file.');
     }
   };
+
+  // Auto-discover any .json inside the active project temp folder when faceTrack is empty
+  useEffect(() => {
+    if (!activeProjectId || faceTrack) return;
+    let cancelled = false;
+    void (async () => {
+      try {
+        const resp = await fetch(`/api/projects/${encodeURIComponent(activeProjectId)}/auto-json`);
+        if (!resp.ok || cancelled) return;
+        const data = (await resp.json()) as { found?: boolean; filename?: string; content?: string; count?: number };
+        if (!data.found || !data.content || !data.filename || cancelled) return;
+        const parsed = parseGeneralDataJson(data.content, data.filename);
+        if (!cancelled) {
+          setFaceTrack(parsed);
+          showToast(
+            data.count && data.count > 1
+              ? `Auto-loaded "${data.filename}" (randomly picked from ${data.count} JSON files in temp_projects/${activeProjectId}).`
+              : `Auto-loaded "${data.filename}" from temp_projects/${activeProjectId}.`,
+          );
+        }
+      } catch {
+        // Non-fatal: missing or non-tracking JSON simply leaves auto-load empty.
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [activeProjectId, faceTrack, showToast]);
 
   const handleOpenPreviewModal = (mode: 'preview' | 'overlay' = 'preview') => {
     const dataUrl = canvasRef.current?.renderPngDataUrl(mode);
@@ -1135,6 +1197,20 @@ export function ShortsTemplateView({
       bgMusicFilename: bgMusic?.name,
       bgMusicSavedPath: bgMusic?.savedPath,
       assBurnMode: burnMode,
+      includeColabFramingParams: showColabFraming,
+      includeColabAudioParams: showColabAudio,
+      activeSubtitleStyle: activeSubtitleStyle
+        ? {
+            id: activeSubtitleStyle.id,
+            name: activeSubtitleStyle.name,
+            styleName: activeSubtitleStyle.styleName,
+            styleLines: activeSubtitleStyle.styleLines,
+            playResX: activeSubtitleStyle.playResX,
+            playResY: activeSubtitleStyle.playResY,
+            hasKaraokeTemplate: activeSubtitleStyle.hasKaraokeTemplate,
+            requiredFonts: activeSubtitleStyle.requiredFonts,
+          }
+        : undefined,
       customMotionStyleId: activeCustomMotionStyle?.id,
       customMotionPySnippet: activeCustomMotionStyle?.pySnippet,
       videoStyle: activeVideoStyle,
@@ -1160,6 +1236,9 @@ export function ShortsTemplateView({
       activeProjectId,
       bgMusic,
       burnMode,
+      showColabFraming,
+      showColabAudio,
+      activeSubtitleStyle,
     ],
   );
 
@@ -1486,13 +1565,13 @@ export function ShortsTemplateView({
         // use cached font lists if offline
       }
 
-      const subSaved = await saveFileToTemp('subtitle.ass', subtitleAssResult.fullAss, 'utf8');
+      const subSaved = await saveFileToTemp('subtitle.ass', subtitleAssResult.fullAss, 'utf8', activeProjectId);
       if (!subSaved) {
-        throw new Error('Could not save subtitle.ass to temp_audio/.');
+        throw new Error('Could not save subtitle.ass to the temp project folder.');
       }
       let mergedSaved: string | undefined;
       if (template.showEqualizer && includeAssInRender) {
-        const res = await saveFileToTemp('merged_eq_and_subs.ass', mergedAssText, 'utf8');
+        const res = await saveFileToTemp('merged_eq_and_subs.ass', mergedAssText, 'utf8', activeProjectId);
         if (res) mergedSaved = res;
       }
 
@@ -1544,6 +1623,107 @@ export function ShortsTemplateView({
     }
   };
 
+  /** Explicit subtitle.ass generation: saves subtitle.ass into the active temp project folder. */
+  const handleGenerateSubtitleAss = async () => {
+    setSrtError(null);
+    setSubtitleAssStatus(null);
+    if (subtitleAssResult.cueCount === 0) {
+      setSrtError('Add valid SRT cues before generating subtitle.ass.');
+      return;
+    }
+    setIsGeneratingSubtitleAss(true);
+    try {
+      const saved = await saveFileToTemp('subtitle.ass', subtitleAssResult.fullAss, 'utf8', activeProjectId);
+      if (!saved) {
+        throw new Error('Could not save subtitle.ass into the temp project folder.');
+      }
+      setIncludeSubtitles(true);
+      setFinalizedAssText(subtitleAssResult.fullAss);
+      setSubtitleAssSavedPath(saved);
+      setSubtitleAssStatus(`subtitle.ass generated (${subtitleAssResult.cueCount} cues · ${activeSubtitleStyle.styleName}) and saved into the temp project folder.`);
+      showToast(`subtitle.ass saved: ${saved}`);
+    } catch (err) {
+      setSubtitleAssStatus(err instanceof Error ? err.message : 'subtitle.ass generation failed.');
+    } finally {
+      setIsGeneratingSubtitleAss(false);
+    }
+  };
+
+  /** Explicit merged.ass generation: merges EQ + subtitles and saves into the active temp project folder. */
+  const handleGenerateMergedAss = async () => {
+    setMergedAssStatus(null);
+    setIsGeneratingMergedAss(true);
+    try {
+      const saved = await saveFileToTemp('merged_eq_and_subs.ass', mergedAssText, 'utf8', activeProjectId);
+      if (!saved) {
+        throw new Error('Could not save merged_eq_and_subs.ass into the temp project folder.');
+      }
+      setMergedAssSavedPath(saved);
+      setMergedAssStatus('merged_eq_and_subs.ass generated (EQ + subtitles combined) and saved into the temp project folder.');
+      showToast(`merged_eq_and_subs.ass saved: ${saved}`);
+    } catch (err) {
+      setMergedAssStatus(err instanceof Error ? err.message : 'merged_eq_and_subs.ass generation failed.');
+    } finally {
+      setIsGeneratingMergedAss(false);
+    }
+  };
+
+  const handleResetSection = (sectionId: SidebarSectionId) => {
+    const patch = buildSectionResetPatch(
+      sectionId,
+      stylePresets,
+      template.videoStyleId,
+      template.width,
+      template.height,
+    );
+    onTemplateChange(patch);
+    showToast('Section reset to Default preset.');
+  };
+
+  const handleSaveStyleDefault = (styleId: string) => {
+    setStylePresets((prev) => upsertDefaultPreset(prev, styleId, template));
+    showToast('Saved current values as this style’s Default preset.');
+  };
+
+  const handleResetStyleDefault = (styleId: string) => {
+    setStylePresets((prev) => resetDefaultPreset(prev, styleId));
+    showToast('Reverted style Default preset to factory values.');
+  };
+
+  const handleApplyStylePreset = (values: ShortsTemplateConfig, label: string) => {
+    onTemplateChange({ ...values });
+    showToast(`Applied preset: ${label}`);
+  };
+
+  const handleAddStylePreset = (styleId: string, name: string) => {
+    setStylePresets((prev) => addCustomPreset(prev, styleId, name, template).store);
+    showToast(`Saved preset "${name}".`);
+  };
+
+  const handleUpdateStylePreset = (styleId: string, presetId: string) => {
+    setStylePresets((prev) => updateCustomPreset(prev, styleId, presetId, template));
+    showToast('Updated preset with current values.');
+  };
+
+  const handleDeleteStylePreset = (styleId: string, presetId: string) => {
+    setStylePresets((prev) => deleteCustomPreset(prev, styleId, presetId));
+    showToast('Deleted preset.');
+  };
+
+  const handleExportStylePresets = () => {
+    downloadTextFile(exportStylePresetsJson(stylePresets), 'style_presets.json');
+    showToast('Exported style_presets.json.');
+  };
+
+  const handleImportStylePresets = (rawJson: string) => {
+    try {
+      setStylePresets((prev) => importStylePresetsJson(rawJson, prev));
+      showToast('Imported style presets from JSON.');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Invalid style presets JSON.');
+    }
+  };
+
   const handleUploadBgMusic = async (file: File) => {
     try {
       const form = new FormData();
@@ -1585,15 +1765,15 @@ export function ShortsTemplateView({
         saved.push(savedMediaPaths.bg);
       }
       if (burnEq) {
-        const eqSaved = await saveFileToTemp(eqAssFilename, getShortsEqAssText(effectiveDuration), 'utf8');
+        const eqSaved = await saveFileToTemp(eqAssFilename, getShortsEqAssText(effectiveDuration), 'utf8', activeProjectId);
         if (eqSaved) saved.push(eqSaved);
       }
       if (burnSub) {
-        const subSaved = await saveFileToTemp('subtitle.ass', subtitleAssResult.fullAss, 'utf8');
+        const subSaved = await saveFileToTemp('subtitle.ass', subtitleAssResult.fullAss, 'utf8', activeProjectId);
         if (subSaved) saved.push(subSaved);
         let mergedSaved: string | undefined;
         if (burnEq) {
-          const ms = await saveFileToTemp('merged_eq_and_subs.ass', mergedAssText, 'utf8');
+          const ms = await saveFileToTemp('merged_eq_and_subs.ass', mergedAssText, 'utf8', activeProjectId);
           if (ms) {
             saved.push(ms);
             mergedSaved = ms;
@@ -1622,7 +1802,7 @@ export function ShortsTemplateView({
       }
       const overlayUrl = canvasRef.current?.renderPngDataUrl('overlay');
       if (overlayUrl) {
-        const ovSaved = await saveFileToTemp('shorts_card_overlay_transparent.png', overlayUrl, 'base64');
+        const ovSaved = await saveFileToTemp('shorts_card_overlay_transparent.png', overlayUrl, 'base64', activeProjectId);
         if (ovSaved) saved.push(ovSaved);
       }
     } catch {
@@ -2351,6 +2531,14 @@ export function ShortsTemplateView({
           isGeneratingEqAss={isGeneratingEqAss}
           eqAssStatus={eqAssStatus}
           eqAssSavedPath={eqAssSavedPath}
+          onGenerateSubtitleAss={() => void handleGenerateSubtitleAss()}
+          isGeneratingSubtitleAss={isGeneratingSubtitleAss}
+          subtitleAssStatus={subtitleAssStatus}
+          subtitleAssSavedPath={subtitleAssSavedPath}
+          onGenerateMergedAss={() => void handleGenerateMergedAss()}
+          isGeneratingMergedAss={isGeneratingMergedAss}
+          mergedAssStatus={mergedAssStatus}
+          mergedAssSavedPath={mergedAssSavedPath}
           bgMusicName={bgMusic?.name ?? null}
           onUploadBgMusic={(file) => void handleUploadBgMusic(file)}
           onClearBgMusic={handleClearBgMusic}
@@ -2383,6 +2571,16 @@ export function ShortsTemplateView({
           videoStyleError={videoStyleError}
           videoStyleStatus={videoStyleStatus}
           isBusyVideoStyle={isBusyVideoStyle}
+          stylePresets={stylePresets}
+          onResetSection={handleResetSection}
+          onSaveStyleDefault={handleSaveStyleDefault}
+          onResetStyleDefault={handleResetStyleDefault}
+          onApplyStylePreset={handleApplyStylePreset}
+          onAddStylePreset={handleAddStylePreset}
+          onUpdateStylePreset={handleUpdateStylePreset}
+          onDeleteStylePreset={handleDeleteStylePreset}
+          onExportStylePresets={handleExportStylePresets}
+          onImportStylePresets={handleImportStylePresets}
           recordedFaceTrack={recordedFaceTrack}
           faceTrackEngineSnippet={faceTrackEngineCode}
           appRoot={appRoot}
@@ -2496,9 +2694,26 @@ export function ShortsTemplateView({
               </select>
             </label>
             <div>
-              <div className="mb-1 flex items-center justify-between text-xs">
+              <div className="mb-1 flex items-center justify-between gap-2 text-xs">
                 <span className="text-[#9AA2AE]">Style CRF (quality)</span>
-                <span className="font-mono text-[11px] text-[#E6E9ED] tabular-nums">CRF {Math.round(template.styleCrf)}</span>
+                <div className="flex items-center gap-1 rounded border border-[#2F353F] bg-[#111315] px-1.5 py-0.5 focus-within:border-[#E86A33]">
+                  <span className="font-mono text-[10px] text-[#7E8794]">CRF</span>
+                  <input
+                    type="number"
+                    aria-label="Style CRF value"
+                    min={0}
+                    max={51}
+                    step={1}
+                    value={Math.round(template.styleCrf)}
+                    onChange={(e) => {
+                      const val = Number(e.target.value);
+                      if (Number.isFinite(val)) {
+                        onTemplateChange({ styleCrf: Math.max(0, Math.min(51, Math.round(val))) });
+                      }
+                    }}
+                    className="w-10 bg-transparent text-right font-mono text-[11px] text-[#E6E9ED] tabular-nums focus:outline-none [appearance:textfield] [&::-webkit-inner-spin-button]:appearance-none [&::-webkit-outer-spin-button]:appearance-none"
+                  />
+                </div>
               </div>
               <input
                 type="range"
@@ -2549,9 +2764,26 @@ export function ShortsTemplateView({
               </select>
             </label>
             <div>
-              <div className="mb-1 flex items-center justify-between text-xs">
+              <div className="mb-1 flex items-center justify-between gap-2 text-xs">
                 <span className="text-[#9AA2AE]">Main CRF (quality)</span>
-                <span className="font-mono text-[11px] text-[#E6E9ED] tabular-nums">CRF {Math.round(template.mainCrf)}</span>
+                <div className="flex items-center gap-1 rounded border border-[#2F353F] bg-[#111315] px-1.5 py-0.5 focus-within:border-[#E86A33]">
+                  <span className="font-mono text-[10px] text-[#7E8794]">CRF</span>
+                  <input
+                    type="number"
+                    aria-label="Main CRF value"
+                    min={0}
+                    max={51}
+                    step={1}
+                    value={Math.round(template.mainCrf)}
+                    onChange={(e) => {
+                      const val = Number(e.target.value);
+                      if (Number.isFinite(val)) {
+                        onTemplateChange({ mainCrf: Math.max(0, Math.min(51, Math.round(val))) });
+                      }
+                    }}
+                    className="w-10 bg-transparent text-right font-mono text-[11px] text-[#E6E9ED] tabular-nums focus:outline-none [appearance:textfield] [&::-webkit-inner-spin-button]:appearance-none [&::-webkit-outer-spin-button]:appearance-none"
+                  />
+                </div>
               </div>
               <input
                 type="range"
@@ -2727,8 +2959,33 @@ export function ShortsTemplateView({
                 `Self-contained Windows engine (${DEFAULT_WINDOWS_PY_FILENAME}): anchors style_cache/ & temp_audio/ to APP_ROOT, resolves your main video automatically, honors Burn EQ / Burn Subtitles toggles strictly, and uses real Windows fonts + full icons.`}
               {scriptTab === 'launcher-bat' &&
                 `One-click Windows launcher (${DEFAULT_WINDOWS_BAT_FILENAME}): finds ${DEFAULT_WINDOWS_PY_FILENAME} next to this .bat, in APP_ROOT, or in Downloads, switches to APP_ROOT, runs Python, and pauses on finish.`}
-              {scriptTab === 'colab-python' &&
-                'Single #@param Colab cell: toggle clone_github_repo to pull assets from https://github.com/toegewijd0/ASS---Template, swap input paths with form fields, preview inline PNG, and render the final MP4.'}
+              {scriptTab === 'colab-python' && (
+                <div className="space-y-2">
+                  <p>
+                    Single #@param Colab cell: repo anchored at <span className="font-mono">/content/drive/MyDrive/ai/EQ_ASS</span>, project temp folder derived from <span className="font-mono">main_video_path</span>, auto-picks any <span className="font-mono">.json</span> when empty (random if &gt;1), Channel handle toggles <span className="font-mono">Dialogue:</span>/<span className="font-mono">Comment:</span> before merge, and <span className="font-mono">preview_without_render</span> renders one exact frame with your main video.
+                  </p>
+                  <div className="flex flex-wrap items-center gap-4 pt-1">
+                    <label className="inline-flex cursor-pointer items-center gap-2 text-[11px] text-[#E6E9ED]">
+                      <input
+                        type="checkbox"
+                        checked={showColabFraming}
+                        onChange={(e) => setShowColabFraming(e.target.checked)}
+                        className="h-3.5 w-3.5 accent-[#E86A33]"
+                      />
+                      <span>Show Main Video Framing in Colab cell</span>
+                    </label>
+                    <label className="inline-flex cursor-pointer items-center gap-2 text-[11px] text-[#E6E9ED]">
+                      <input
+                        type="checkbox"
+                        checked={showColabAudio}
+                        onChange={(e) => setShowColabAudio(e.target.checked)}
+                        className="h-3.5 w-3.5 accent-[#E86A33]"
+                      />
+                      <span>Show Audio settings in Colab cell</span>
+                    </label>
+                  </div>
+                </div>
+              )}
               {scriptTab === 'face-track' &&
                 'Standalone scale-aware FFmpeg + Python face-tracking engine (face_track_engine.py) with every recorded scene keyframe, adaptive zoom factor, and exact crop box auto-embedded.'}
               {scriptTab === 'ffmpeg' &&

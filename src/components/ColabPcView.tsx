@@ -2,7 +2,7 @@ import { Check, Copy, Download, Terminal } from 'lucide-react';
 import { useMemo, useState } from 'react';
 import type { EqualizerConfig } from '../types/equalizer';
 import type { ShortsTemplateConfig } from '../types/template';
-import { generateColabRenderEngine } from '../utils/shortsEngine';
+import { generateColabRenderEngine, generateColabUiMotherCell } from '../utils/shortsEngine';
 import { generateColabNotebook } from '../utils/pythonGenerator';
 
 interface ColabPcViewProps {
@@ -10,7 +10,7 @@ interface ColabPcViewProps {
   template: ShortsTemplateConfig;
 }
 
-type ExportSubTab = 'colab' | 'pc-node';
+type ExportSubTab = 'colab' | 'colab-ui' | 'pc-node';
 
 function triggerDownload(content: string, filename: string, mime = 'text/plain;charset=utf-8') {
   const blob = new Blob([content], { type: mime });
@@ -38,10 +38,21 @@ npm run dev
 export function ColabPcView({ eqConfig, template }: ColabPcViewProps) {
   const [subTab, setSubTab] = useState<ExportSubTab>('colab');
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [showFramingParams, setShowFramingParams] = useState(false);
+  const [showAudioParams, setShowAudioParams] = useState(false);
 
   const colabCell = useMemo(
-    () => generateColabRenderEngine(eqConfig, template),
-    [eqConfig, template],
+    () =>
+      generateColabRenderEngine(eqConfig, template, {
+        includeColabFramingParams: showFramingParams,
+        includeColabAudioParams: showAudioParams,
+      }),
+    [eqConfig, template, showFramingParams, showAudioParams],
+  );
+
+  const colabMotherCell = useMemo(
+    () => generateColabUiMotherCell(),
+    [],
   );
 
   const handleCopy = async (id: string, text: string) => {
@@ -98,6 +109,19 @@ export function ColabPcView({ eqConfig, template }: ColabPcViewProps) {
             }`}
           >
             Google Colab (#@param)
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={subTab === 'colab-ui'}
+            onClick={() => setSubTab('colab-ui')}
+            className={`flex-1 rounded px-3 py-1.5 text-center text-xs font-semibold transition-colors sm:flex-none sm:px-3.5 ${
+              subTab === 'colab-ui'
+                ? 'bg-[#E86A33] text-[#111315]'
+                : 'text-[#9AA2AE] hover:text-[#E6E9ED]'
+            }`}
+          >
+            Colab UI (Mother Cell)
           </button>
           <button
             type="button"
@@ -159,7 +183,7 @@ export function ColabPcView({ eqConfig, template }: ColabPcViewProps) {
                 type="button"
                 onClick={() =>
                   triggerDownload(
-                    generateColabNotebook(eqConfig, template, generateColabRenderEngine(eqConfig, template)),
+                    generateColabNotebook(eqConfig, template, colabCell),
                     'ASS_EQ_Studio_Shorts_Template.ipynb',
                     'application/x-ipynb+json;charset=utf-8',
                   )
@@ -172,19 +196,85 @@ export function ColabPcView({ eqConfig, template }: ColabPcViewProps) {
             </div>
           </div>
 
-          <div className="border-b border-[#262A30] bg-[#14171B] px-5 py-3 text-xs text-[#A3ABB8]">
-            <strong className="text-[#E6E9ED]">Auto Face-in-Frame:</strong> Set{' '}
-            <span className="font-mono text-[#E6E9ED]">video_frame_mode = &quot;auto-face&quot;</span> and pass your{' '}
-            <span className="font-mono text-[#E6E9ED]">general_data_json_path</span>. When rendering MP4, FFmpeg automatically crops
-            each scene segment around the tracked speaker face. Switch to{' '}
-            <span className="font-mono text-[#E6E9ED]">&quot;manual&quot;</span> to dial in{' '}
-            <span className="font-mono text-[#E6E9ED]">video_zoom</span>,{' '}
-            <span className="font-mono text-[#E6E9ED]">video_offset_x_pct</span>, and{' '}
-            <span className="font-mono text-[#E6E9ED]">video_offset_y_pct</span>.
+          <div className="space-y-2 border-b border-[#262A30] bg-[#14171B] px-5 py-3 text-xs text-[#A3ABB8]">
+            <p>
+              <strong className="text-[#E6E9ED]">Auto folder &amp; JSON lookup:</strong> The temp project folder matches the folder containing{' '}
+              <span className="font-mono text-[#E6E9ED]">main_video_path</span>. Leave{' '}
+              <span className="font-mono text-[#E6E9ED]">general_data_json_path</span> empty to auto-pick any{' '}
+              <span className="font-mono text-[#E6E9ED]">.json</span> inside it (random if multiple). Turn on{' '}
+              <span className="font-mono text-[#E6E9ED]">preview_without_render</span> to preview one exact frame with your main video and stop.
+            </p>
+            <div className="flex flex-wrap items-center gap-5 pt-0.5">
+              <label className="inline-flex cursor-pointer items-center gap-2 text-xs text-[#E6E9ED]">
+                <input
+                  type="checkbox"
+                  checked={showFramingParams}
+                  onChange={(e) => setShowFramingParams(e.target.checked)}
+                  className="h-3.5 w-3.5 accent-[#E86A33]"
+                />
+                <span>Show Main Video Framing in Colab cell</span>
+              </label>
+              <label className="inline-flex cursor-pointer items-center gap-2 text-xs text-[#E6E9ED]">
+                <input
+                  type="checkbox"
+                  checked={showAudioParams}
+                  onChange={(e) => setShowAudioParams(e.target.checked)}
+                  className="h-3.5 w-3.5 accent-[#E86A33]"
+                />
+                <span>Show Audio settings in Colab cell</span>
+              </label>
+            </div>
           </div>
 
           <pre className="studio-scroll max-h-[500px] overflow-auto bg-[#111315] p-4 font-mono text-[11px] leading-relaxed text-[#C9D1DC]">
             {colabCell}
+          </pre>
+        </section>
+      ) : subTab === 'colab-ui' ? (
+        <section className="overflow-hidden rounded-lg border border-[#262A30] bg-[#181B1F]">
+          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#262A30] px-5 py-3.5">
+            <div>
+              <h2 className="text-sm font-semibold text-[#E6E9ED]">
+                Colab Mother Cell — Run the Full Node.js Studio UI Inside Colab
+              </h2>
+              <p className="mt-0.5 text-xs text-[#8B939E]">
+                Clones <span className="font-mono">/content/drive/MyDrive/ai/EQ_ASS</span>, installs Node.js 20 + FFmpeg, launches{' '}
+                <span className="font-mono">npm run dev</span> on port 3000, and displays this exact React interface right inside Colab (or via a public tunnel URL).
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => handleCopy('colab-ui', colabMotherCell)}
+                className="inline-flex h-8 items-center gap-1.5 rounded-md border border-[#323842] bg-[#111315] px-3 text-xs font-medium text-[#E6E9ED] transition-colors hover:bg-[#22262C]"
+              >
+                {copiedId === 'colab-ui' ? (
+                  <Check className="h-3.5 w-3.5 text-[#5FD18B]" aria-hidden="true" />
+                ) : (
+                  <Copy className="h-3.5 w-3.5" aria-hidden="true" />
+                )}
+                <span>{copiedId === 'colab-ui' ? 'Copied cell' : 'Copy Mother Cell'}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => triggerDownload(colabMotherCell, 'ass_eq_studio_mother_cell.py')}
+                className="inline-flex h-8 items-center gap-1.5 rounded-md bg-[#E86A33] px-3 text-xs font-semibold text-[#111315] transition-colors hover:bg-[#F07A46]"
+              >
+                <Download className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>Save .py</span>
+              </button>
+            </div>
+          </div>
+
+          <div className="border-b border-[#262A30] bg-[#14171B] px-5 py-3 text-xs text-[#A3ABB8]">
+            <strong className="text-[#E6E9ED]">Why native Node.js instead of Flask/Gradio?</strong> Running the real Express + React server directly keeps your exact canvas preview, face tracker, presets, and FFmpeg routes identical with zero duplication. Choose{' '}
+            <span className="font-mono text-[#E6E9ED]">iframe</span> (inline in Colab),{' '}
+            <span className="font-mono text-[#E6E9ED]">new_tab</span>, or{' '}
+            <span className="font-mono text-[#E6E9ED]">cloudflared_tunnel</span>.
+          </div>
+
+          <pre className="studio-scroll max-h-[500px] overflow-auto bg-[#111315] p-4 font-mono text-[11px] leading-relaxed text-[#C9D1DC]">
+            {colabMotherCell}
           </pre>
         </section>
       ) : (

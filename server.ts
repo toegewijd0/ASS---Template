@@ -43,10 +43,15 @@ fs.mkdirSync(VIDEO_STYLES_DIR, { recursive: true });
 fs.mkdirSync(PROJECTS_DIR, { recursive: true });
 fs.mkdirSync(OUTPUT_DIR, { recursive: true });
 
-/** Resolves a safe directory inside ./temp_projects/ for a given project id. */
+/** Resolves a safe directory inside ./temp_projects/ for a given project id (supports folder names). */
 function resolveProjectDir(rawId: unknown): string | null {
-  const id = String(rawId || '').trim().replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 64);
-  if (!id) return null;
+  const id = String(rawId || '')
+    .trim()
+    .replace(/[^a-zA-Z0-9._-]+/g, '_')
+    .replace(/\.{2,}/g, '_')
+    .replace(/^[._-]+|[._-]+$/g, '')
+    .slice(0, 96);
+  if (!id || id === '.' || id === '..') return null;
   const dir = path.resolve(PROJECTS_DIR, id);
   if (!dir.startsWith(PROJECTS_DIR + path.sep)) return null;
   return dir;
@@ -706,19 +711,58 @@ async function startServer() {
 
   app.post('/api/projects', async (req, res) => {
     try {
-      const rawId = String(req.body?.id || '').trim();
-      const id =
-        rawId.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 64) ||
-        `proj_${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`;
+      const rawId = String(req.body?.id || '')
+        .trim()
+        .replace(/[^a-zA-Z0-9._-]+/g, '_')
+        .replace(/\.{2,}/g, '_')
+        .replace(/^[._-]+|[._-]+$/g, '')
+        .slice(0, 96);
+      const id = rawId || `proj_${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`;
       const dir = resolveProjectDir(id);
       if (!dir) {
         res.status(400).json({ error: 'Invalid project id.' });
         return;
       }
       await fsp.mkdir(dir, { recursive: true });
-      res.json({ ok: true, id, path: `temp_projects/${id}`, absPath: dir });
+      res.json({ ok: true, id: path.basename(dir), path: `temp_projects/${path.basename(dir)}`, absPath: dir });
     } catch (err) {
       res.status(500).json({ error: err instanceof Error ? err.message : 'Could not create project folder.' });
+    }
+  });
+
+  // Auto-discover any .json file inside the active project temp folder (random choice if >1)
+  app.get('/api/projects/:id/auto-json', async (req, res) => {
+    try {
+      const dir = resolveProjectDir(req.params.id);
+      if (!dir || !fs.existsSync(dir)) {
+        res.json({ found: false, count: 0 });
+        return;
+      }
+      const entries = await fsp.readdir(dir, { withFileTypes: true });
+      const jsonNames = entries
+        .filter((e) => e.isFile() && /\.json$/i.test(e.name))
+        .map((e) => e.name)
+        .sort((a, b) => a.localeCompare(b));
+      if (jsonNames.length === 0) {
+        res.json({ found: false, count: 0 });
+        return;
+      }
+      const picked =
+        jsonNames.length === 1
+          ? jsonNames[0]
+          : jsonNames[Math.floor(Math.random() * jsonNames.length)];
+      const fullPath = path.join(dir, picked);
+      const content = await fsp.readFile(fullPath, 'utf8');
+      res.json({
+        found: true,
+        id: path.basename(dir),
+        filename: picked,
+        path: `temp_projects/${path.basename(dir)}/${picked}`,
+        count: jsonNames.length,
+        content,
+      });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Could not scan project folder for JSON.' });
     }
   });
 

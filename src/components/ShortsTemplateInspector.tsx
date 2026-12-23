@@ -1,4 +1,4 @@
-import { AlertTriangle, Check, ChevronDown, ChevronRight, Copy, Download, FileArchive, FileJson, FolderOpen, Link2, Loader2, Plus, Sparkles, Trash2, Upload } from 'lucide-react';
+import { AlertTriangle, Check, ChevronDown, ChevronRight, Copy, Download, FileArchive, FileJson, FolderOpen, Link2, Loader2, Plus, RotateCcw, Sparkles, Trash2, Upload } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   adaptTemplateForResolution,
@@ -25,6 +25,7 @@ import {
   validateAndBuildCustomStyle,
 } from '../utils/motionBackgrounds';
 import { generateBatchBgPrerenderScript } from '../utils/motionBatchPrerender';
+import type { SidebarSectionId, StylePresetStore } from '../utils/stylePresets';
 import type { SubtitleStyleTemplate } from '../utils/subtitles';
 
 export type InspectorSubTab = 'styles' | 'layout' | 'background' | 'audio' | 'subtitles';
@@ -76,11 +77,19 @@ interface ShortsTemplateInspectorProps {
   onUploadSrtFile: (file: File) => void;
   onDownloadSubtitleAss: () => void;
   onDownloadMergedAss: () => void;
-  // Explicit "Generate EQ .ass" button (writes the EQ .ass into the temp project folder)
+  // Explicit "Generate EQ .ass", "Generate subtitle.ass", and "Generate merged.ass" buttons
   onGenerateEqAss?: () => void;
   isGeneratingEqAss?: boolean;
   eqAssStatus?: string | null;
   eqAssSavedPath?: string | null;
+  onGenerateSubtitleAss?: () => void;
+  isGeneratingSubtitleAss?: boolean;
+  subtitleAssStatus?: string | null;
+  subtitleAssSavedPath?: string | null;
+  onGenerateMergedAss?: () => void;
+  isGeneratingMergedAss?: boolean;
+  mergedAssStatus?: string | null;
+  mergedAssSavedPath?: string | null;
   // Background music (Audio sub-tab)
   bgMusicName?: string | null;
   onUploadBgMusic?: (file: File) => void;
@@ -109,6 +118,17 @@ interface ShortsTemplateInspectorProps {
   videoStyleError?: string | null;
   videoStyleStatus?: string | null;
   isBusyVideoStyle?: boolean;
+  // Per-style presets (editable Default + custom JSON presets) & section resets
+  stylePresets?: StylePresetStore;
+  onResetSection?: (sectionId: SidebarSectionId) => void;
+  onSaveStyleDefault?: (styleId: string) => void;
+  onResetStyleDefault?: (styleId: string) => void;
+  onApplyStylePreset?: (values: ShortsTemplateConfig, label: string) => void;
+  onAddStylePreset?: (styleId: string, name: string) => void;
+  onUpdateStylePreset?: (styleId: string, presetId: string) => void;
+  onDeleteStylePreset?: (styleId: string, presetId: string) => void;
+  onExportStylePresets?: () => void;
+  onImportStylePresets?: (rawJson: string) => void;
   // Scale-aware recorded face tracking + batch bg pre-render helpers
   recordedFaceTrack?: RecordedFaceTrackPlan | null;
   faceTrackEngineSnippet?: string;
@@ -156,6 +176,14 @@ export function ShortsTemplateInspector({
   isGeneratingEqAss,
   eqAssStatus,
   eqAssSavedPath,
+  onGenerateSubtitleAss,
+  isGeneratingSubtitleAss,
+  subtitleAssStatus,
+  subtitleAssSavedPath,
+  onGenerateMergedAss,
+  isGeneratingMergedAss,
+  mergedAssStatus,
+  mergedAssSavedPath,
   bgMusicName,
   onUploadBgMusic,
   onClearBgMusic,
@@ -182,6 +210,16 @@ export function ShortsTemplateInspector({
   videoStyleError,
   videoStyleStatus,
   isBusyVideoStyle,
+  stylePresets,
+  onResetSection,
+  onSaveStyleDefault,
+  onResetStyleDefault,
+  onApplyStylePreset,
+  onAddStylePreset,
+  onUpdateStylePreset,
+  onDeleteStylePreset,
+  onExportStylePresets,
+  onImportStylePresets,
   recordedFaceTrack,
   faceTrackEngineSnippet,
   appRoot,
@@ -189,6 +227,9 @@ export function ShortsTemplateInspector({
   onDownloadText,
 }: ShortsTemplateInspectorProps) {
   const [subTab, setSubTab] = useState<InspectorSubTab>('layout');
+  const [addingPresetForStyleId, setAddingPresetForStyleId] = useState<string | null>(null);
+  const [newPresetName, setNewPresetName] = useState('');
+  const presetJsonInputRef = useRef<HTMLInputElement | null>(null);
   // Collapsible batch pre-render background styles sub-tab state
   const [batchBgOpen, setBatchBgOpen] = useState(false);
   const [batchBgSelectedIds, setBatchBgSelectedIds] = useState<string[]>(() => [template.motionBgStyle]);
@@ -408,23 +449,71 @@ export function ShortsTemplateInspector({
       {subTab === 'styles' && (
         <div className="divide-y divide-[#262A30]">
           <div className="p-4 space-y-3">
-            <div className="flex items-center justify-between gap-2">
-              <h2 className="text-xs font-semibold text-[#E6E9ED]">
-                Whole-video styles ({videoStyles.length})
-              </h2>
-              <button
-                type="button"
-                onClick={() => setAddVideoStyleOpen((v) => !v)}
-                className="inline-flex items-center gap-1 rounded border border-[#E86A33]/60 bg-[#E86A33]/12 px-2 py-0.5 text-[10px] font-semibold text-[#F6B86B] hover:bg-[#E86A33]/20"
-              >
-                <Plus className="h-3 w-3" aria-hidden="true" />
-                <span>{addVideoStyleOpen ? 'Hide' : 'Add style'}</span>
-              </button>
+            <div className="space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <h2 className="text-xs font-semibold text-[#E6E9ED]">
+                  Whole-video styles ({videoStyles.length})
+                </h2>
+                <button
+                  type="button"
+                  onClick={() => setAddVideoStyleOpen((v) => !v)}
+                  className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded border border-[#E86A33]/60 bg-[#E86A33]/12 px-2 py-0.5 text-[10px] font-semibold text-[#F6B86B] hover:bg-[#E86A33]/20"
+                >
+                  <Plus className="h-3 w-3" aria-hidden="true" />
+                  <span>{addVideoStyleOpen ? 'Hide' : 'Add style'}</span>
+                </button>
+              </div>
+              {(onExportStylePresets || onImportStylePresets) && (
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[10px] text-[#7E8794]">Style presets JSON</span>
+                  <div className="flex items-center gap-1.5">
+                    {onExportStylePresets && (
+                      <button
+                        type="button"
+                        onClick={onExportStylePresets}
+                        title="Export all style presets as JSON"
+                        className="whitespace-nowrap rounded border border-[#2E343D] bg-[#121417] px-2 py-0.5 text-[9.5px] font-medium text-[#9AA2AE] hover:text-[#E6E9ED]"
+                      >
+                        Export JSON
+                      </button>
+                    )}
+                    {onImportStylePresets && (
+                      <>
+                        <input
+                          ref={presetJsonInputRef}
+                          type="file"
+                          accept=".json,application/json"
+                          className="hidden"
+                          onChange={(e) => {
+                            const f = e.target.files?.[0];
+                            if (f) {
+                              void f.text().then((txt) => onImportStylePresets(txt));
+                            }
+                            e.target.value = '';
+                          }}
+                        />
+                        <button
+                          type="button"
+                          onClick={() => presetJsonInputRef.current?.click()}
+                          title="Import style presets JSON"
+                          className="whitespace-nowrap rounded border border-[#2E343D] bg-[#121417] px-2 py-0.5 text-[9.5px] font-medium text-[#9AA2AE] hover:text-[#E6E9ED]"
+                        >
+                          Import JSON
+                        </button>
+                      </>
+                    )}
+                  </div>
+                </div>
+              )}
             </div>
 
             <div className="space-y-2">
               {videoStyles.map((st) => {
                 const isActive = st.id === template.videoStyleId;
+                const bucket = stylePresets?.[st.id];
+                const hasCustomDefault = Boolean(bucket?.defaultPreset);
+                const savedPresets = bucket?.customPresets ?? [];
+                const isAddingPreset = addingPresetForStyleId === st.id;
                 return (
                   <div
                     key={st.id}
@@ -477,6 +566,155 @@ export function ShortsTemplateInspector({
                         >
                           <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
                         </button>
+                      )}
+                    </div>
+
+                    {/* Per-style Presets (Editable Default + saved custom JSON presets) */}
+                    <div className="mt-2 space-y-1.5 border-t border-[#262A30]/80 pt-2">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[9.5px] font-semibold uppercase tracking-wide text-[#7E8794]">
+                          Presets ({savedPresets.length + 1})
+                        </span>
+                        {onAddStylePreset && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              if (isAddingPreset) {
+                                setAddingPresetForStyleId(null);
+                                setNewPresetName('');
+                              } else {
+                                setAddingPresetForStyleId(st.id);
+                                setNewPresetName('');
+                              }
+                            }}
+                            className="inline-flex items-center gap-0.5 rounded border border-[#E86A33]/45 bg-[#E86A33]/10 px-1.5 py-0.5 text-[9.5px] font-medium text-[#F6B86B] hover:bg-[#E86A33]/20"
+                          >
+                            <Plus className="h-2.5 w-2.5" aria-hidden="true" />
+                            <span>{isAddingPreset ? 'Cancel' : 'Add preset'}</span>
+                          </button>
+                        )}
+                      </div>
+
+                      {/* Editable Default preset row */}
+                      <div className="flex flex-wrap items-center justify-between gap-1.5 rounded border border-[#262A30] bg-[#0F1114] px-2 py-1">
+                        <div className="flex items-center gap-1.5 text-[10.5px]">
+                          <span className="font-semibold text-[#CBD2DC]">Default</span>
+                          {hasCustomDefault && (
+                            <span className="rounded bg-[#1E2E24] px-1 py-0.5 font-mono text-[8.5px] text-[#9CE3B8]">
+                              edited
+                            </span>
+                          )}
+                        </div>
+                        <div className="flex items-center gap-1">
+                          {onApplyStylePreset && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                if (bucket?.defaultPreset) {
+                                  onApplyStylePreset(bucket.defaultPreset, `${st.name} · Default`);
+                                } else {
+                                  onSelectVideoStyle(st.id);
+                                  onReset();
+                                }
+                              }}
+                              className="rounded border border-[#323842] bg-[#181B1F] px-1.5 py-0.5 text-[9.5px] font-medium text-[#E6E9ED] hover:border-[#E86A33]"
+                            >
+                              Apply
+                            </button>
+                          )}
+                          {onSaveStyleDefault && (
+                            <button
+                              type="button"
+                              title="Save all current values as this style's Default preset"
+                              onClick={() => onSaveStyleDefault(st.id)}
+                              className="rounded border border-[#E86A33]/50 bg-[#E86A33]/12 px-1.5 py-0.5 text-[9.5px] font-medium text-[#F6B86B] hover:bg-[#E86A33]/22"
+                            >
+                              Save current
+                            </button>
+                          )}
+                          {hasCustomDefault && onResetStyleDefault && (
+                            <button
+                              type="button"
+                              title="Revert Default preset back to factory values"
+                              onClick={() => onResetStyleDefault(st.id)}
+                              className="rounded p-0.5 text-[#8B939E] hover:text-[#E6E9ED]"
+                              aria-label={`Revert ${st.name} default preset`}
+                            >
+                              <RotateCcw className="h-3 w-3" aria-hidden="true" />
+                            </button>
+                          )}
+                        </div>
+                      </div>
+
+                      {/* Saved custom presets under this style */}
+                      {savedPresets.map((preset) => (
+                        <div
+                          key={preset.id}
+                          className="flex flex-wrap items-center justify-between gap-1.5 rounded border border-[#262A30] bg-[#0F1114] px-2 py-1"
+                        >
+                          <span className="min-w-0 flex-1 truncate text-[10.5px] text-[#CBD2DC]" title={preset.name}>
+                            {preset.name}
+                          </span>
+                          <div className="flex shrink-0 items-center gap-1">
+                            {onApplyStylePreset && (
+                              <button
+                                type="button"
+                                onClick={() => onApplyStylePreset(preset.values, `${st.name} · ${preset.name}`)}
+                                className="rounded border border-[#323842] bg-[#181B1F] px-1.5 py-0.5 text-[9.5px] font-medium text-[#E6E9ED] hover:border-[#E86A33]"
+                              >
+                                Apply
+                              </button>
+                            )}
+                            {onUpdateStylePreset && (
+                              <button
+                                type="button"
+                                title="Overwrite this preset with current values"
+                                onClick={() => onUpdateStylePreset(st.id, preset.id)}
+                                className="rounded border border-[#323842] bg-[#181B1F] px-1.5 py-0.5 text-[9.5px] font-medium text-[#9AA2AE] hover:text-[#F6B86B]"
+                              >
+                                Update
+                              </button>
+                            )}
+                            {onDeleteStylePreset && (
+                              <button
+                                type="button"
+                                aria-label={`Delete preset ${preset.name}`}
+                                onClick={() => onDeleteStylePreset(st.id, preset.id)}
+                                className="rounded p-0.5 text-[#8B939E] hover:text-[#F4A6A3]"
+                              >
+                                <Trash2 className="h-3 w-3" aria-hidden="true" />
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      ))}
+
+                      {/* Inline add-preset form */}
+                      {isAddingPreset && onAddStylePreset && (
+                        <form
+                          onSubmit={(e) => {
+                            e.preventDefault();
+                            onAddStylePreset(st.id, newPresetName.trim() || `Preset ${savedPresets.length + 1}`);
+                            setNewPresetName('');
+                            setAddingPresetForStyleId(null);
+                          }}
+                          className="flex items-center gap-1.5 pt-0.5"
+                        >
+                          <input
+                            type="text"
+                            autoFocus
+                            value={newPresetName}
+                            onChange={(e) => setNewPresetName(e.target.value)}
+                            placeholder="Preset name (saves current values)"
+                            className="h-7 min-w-0 flex-1 rounded border border-[#2F353F] bg-[#111315] px-2 text-[10.5px] text-[#E6E9ED] placeholder-[#5D6572] focus:border-[#E86A33] focus:outline-none"
+                          />
+                          <button
+                            type="submit"
+                            className="h-7 shrink-0 rounded bg-[#E86A33] px-2.5 text-[10px] font-semibold text-[#111315] hover:bg-[#F07A46]"
+                          >
+                            Save
+                          </button>
+                        </form>
                       )}
                     </div>
                   </div>
@@ -614,7 +852,10 @@ export function ShortsTemplateInspector({
 
           {activeVideoStyle && activeVideoStyle.rendererKind === 'vhs-grunge' && (
             <div className="p-4 space-y-2.5">
-              <h3 className="text-xs font-semibold text-[#E6E9ED]">Outro title card (final 2.8s)</h3>
+              <div className="flex items-center justify-between gap-2">
+                <h3 className="text-xs font-semibold text-[#E6E9ED]">Outro title card (final 2.8s)</h3>
+                <SectionDefaultButton onClick={() => onResetSection?.('outro')} />
+              </div>
               <label className="block text-[11px] text-[#9AA2AE]">
                 <span className="mb-1 block">Tier 1 · Speaker / Channel</span>
                 <input
@@ -683,11 +924,14 @@ export function ShortsTemplateInspector({
       {subTab === 'layout' && (
         <div>
           <div className="border-b border-[#262A30] p-4 space-y-2.5">
-            <div className="flex items-center justify-between">
+            <div className="flex items-center justify-between gap-2">
               <h2 className="text-xs font-semibold text-[#E6E9ED]">Canvas format &amp; resolution</h2>
-              <span className="font-mono text-[10px] text-[#9CE3B8]">
-                {template.width}×{template.height}
-              </span>
+              <div className="flex items-center gap-2">
+                <span className="font-mono text-[10px] text-[#9CE3B8]">
+                  {template.width}×{template.height}
+                </span>
+                <SectionDefaultButton onClick={() => onResetSection?.('canvas')} />
+              </div>
             </div>
             <label className="sr-only" htmlFor="tpl-format-preset">Select video resolution preset</label>
             <select
@@ -730,17 +974,20 @@ export function ShortsTemplateInspector({
           </div>
 
           <div className="border-b border-[#262A30] p-4 space-y-3">
-            <div className="flex items-center justify-between">
+            <div className="flex items-center justify-between gap-2">
               <h2 className="text-xs font-semibold text-[#E6E9ED]">Equalizer pack location</h2>
-              <label className="flex cursor-pointer items-center gap-1.5 text-[11px] text-[#9AA2AE]">
-                <input
-                  type="checkbox"
-                  checked={template.showEqualizer}
-                  onChange={(e) => onChange({ showEqualizer: e.target.checked })}
-                  className="h-3.5 w-3.5 accent-[#E86A33]"
-                />
-                <span>Show</span>
-              </label>
+              <div className="flex items-center gap-2">
+                <label className="flex cursor-pointer items-center gap-1.5 text-[11px] text-[#9AA2AE]">
+                  <input
+                    type="checkbox"
+                    checked={template.showEqualizer}
+                    onChange={(e) => onChange({ showEqualizer: e.target.checked })}
+                    className="h-3.5 w-3.5 accent-[#E86A33]"
+                  />
+                  <span>Show</span>
+                </label>
+                <SectionDefaultButton onClick={() => onResetSection?.('eqLayout')} />
+              </div>
             </div>
             <SliderRow
               id="tpl-layout-eq-x"
@@ -798,15 +1045,9 @@ export function ShortsTemplateInspector({
           </div>
 
           <div className="border-b border-[#262A30] p-4">
-            <div className="flex items-center justify-between">
+            <div className="flex items-center justify-between gap-2">
               <h2 className="text-xs font-semibold text-[#E6E9ED]">Frosted glass card</h2>
-              <button
-                type="button"
-                onClick={onReset}
-                className="text-[11px] font-medium text-[#8B939E] transition-colors hover:text-[#E86A33]"
-              >
-                Reset defaults
-              </button>
+              <SectionDefaultButton onClick={() => (onResetSection ? onResetSection('card') : onReset())} />
             </div>
             <div className="mt-3 space-y-3">
               <SliderRow id="tpl-card-y" label="Card Y position" value={template.cardY} min={Math.round(template.height * 0.16)} max={Math.round(template.height * 0.82)} step={4} display={`${template.cardY} px`} onChange={(v) => onChange({ cardY: v })} />
@@ -824,7 +1065,10 @@ export function ShortsTemplateInspector({
           </div>
 
           <div className="border-b border-[#262A30] p-4">
-            <h2 className="text-xs font-semibold text-[#E6E9ED]">Main video rectangle</h2>
+            <div className="flex items-center justify-between gap-2">
+              <h2 className="text-xs font-semibold text-[#E6E9ED]">Main video rectangle</h2>
+              <SectionDefaultButton onClick={() => onResetSection?.('mainVideo')} />
+            </div>
             <div className="mt-3 space-y-3">
               <SliderRow id="tpl-vid-pad" label="Inner padding" value={template.videoPadding} min={16} max={72} step={2} display={`${template.videoPadding} px`} onChange={(v) => onChange({ videoPadding: v })} />
               <SliderRow id="tpl-vid-ratio" label="Width share" value={template.videoWidthRatio} min={0.34} max={0.58} step={0.01} display={`${Math.round(template.videoWidthRatio * 100)}%`} onChange={(v) => onChange({ videoWidthRatio: v })} />
@@ -1075,10 +1319,13 @@ export function ShortsTemplateInspector({
           </div>
 
           <div className="border-b border-[#262A30] p-4">
-            <label className="flex cursor-pointer items-center justify-between text-xs font-semibold text-[#E6E9ED]">
-              <span>Now-playing player UI</span>
-              <input type="checkbox" checked={template.showPlayerControls} onChange={(e) => onChange({ showPlayerControls: e.target.checked })} className="h-4 w-4 accent-[#E86A33]" />
-            </label>
+            <div className="flex items-center justify-between gap-2">
+              <label className="flex flex-1 cursor-pointer items-center justify-between text-xs font-semibold text-[#E6E9ED]">
+                <span>Now-playing player UI</span>
+                <input type="checkbox" checked={template.showPlayerControls} onChange={(e) => onChange({ showPlayerControls: e.target.checked })} className="h-4 w-4 accent-[#E86A33]" />
+              </label>
+              <SectionDefaultButton onClick={() => onResetSection?.('playerUi')} />
+            </div>
             {template.showPlayerControls && (
               <div className="mt-3 space-y-3">
                 <label className="block text-xs text-[#9AA2AE]">
@@ -1101,33 +1348,6 @@ export function ShortsTemplateInspector({
             )}
           </div>
 
-          <div className="p-4">
-            <label className="flex cursor-pointer items-center justify-between text-xs font-semibold text-[#E6E9ED]">
-              <span>Channel handle below EQ</span>
-              <input type="checkbox" checked={template.showHandle} onChange={(e) => onChange({ showHandle: e.target.checked })} className="h-4 w-4 accent-[#E86A33]" />
-            </label>
-            {template.showHandle && (
-              <div className="mt-3 space-y-3">
-                <div className="rounded border border-[#2E4D3B] bg-[#14231A] px-2.5 py-1.5 text-[10px] leading-relaxed text-[#9CE3B8]">
-                  The handle is written as its own dedicated line in the EQ .ass file
-                  (<span className="font-mono">Style: Channel</span> + one <span className="font-mono">Dialogue</span> event
-                  with <span className="font-mono">{'{\\pos(x,y)}'}</span> at {Math.round(template.width / 2)},{template.handleY}),
-                  spanning the full video duration — it is not baked into the overlay PNG anymore.
-                </div>
-                <label className="block text-xs text-[#9AA2AE]">
-                  <span className="mb-1 block">Channel / handle text</span>
-                  <input type="text" value={template.handleText} onChange={(e) => onChange({ handleText: e.target.value })} placeholder="YOURCHANNEL" className="h-8 w-full rounded-md border border-[#2F353F] bg-[#111315] px-2.5 text-xs text-[#E6E9ED] focus:border-[#E86A33] focus:outline-none" />
-                </label>
-                <SliderRow id="tpl-handle-y" label="Handle Y" value={template.handleY} min={Math.round(template.height * 0.5)} max={Math.round(template.height * 0.96)} step={4} display={`${template.handleY} px`} onChange={(v) => onChange({ handleY: v })} />
-                <SliderRow id="tpl-handle-size" label="Handle size" value={template.handleSize} min={18} max={64} step={2} display={`${template.handleSize} px`} onChange={(v) => onChange({ handleSize: v })} />
-                <SliderRow id="tpl-handle-space" label="Letter spacing" value={template.handleSpacing} min={0} max={16} step={1} display={`${template.handleSpacing} px`} onChange={(v) => onChange({ handleSpacing: v })} />
-                <div className="flex items-center justify-between gap-2">
-                  <label htmlFor="tpl-handle-color" className="text-xs text-[#9AA2AE]">Handle color</label>
-                  <input id="tpl-handle-color" type="color" value={template.handleColor} onChange={(e) => onChange({ handleColor: e.target.value })} className="h-7 w-9 cursor-pointer rounded border border-[#2F353F] bg-[#111315] p-0.5" />
-                </div>
-              </div>
-            )}
-          </div>
         </div>
       )}
 
@@ -1135,7 +1355,10 @@ export function ShortsTemplateInspector({
       {subTab === 'background' && (
         <div className="p-4 space-y-3">
           <div className="flex items-center justify-between gap-2 text-xs text-[#9AA2AE]">
-            <span className="font-semibold text-[#E6E9ED]">Background mode</span>
+            <div className="flex items-center gap-2">
+              <span className="font-semibold text-[#E6E9ED]">Background mode</span>
+              <SectionDefaultButton onClick={() => onResetSection?.('background')} />
+            </div>
             <div className="inline-flex rounded border border-[#2E343D] bg-[#121417] p-0.5">
               {([
                 { id: 'motion', label: 'Motion' },
@@ -1566,9 +1789,12 @@ export function ShortsTemplateInspector({
       {subTab === 'subtitles' && (
         <div className="divide-y divide-[#262A30]">
           <div className="p-4 space-y-3">
-            <h2 className="text-xs font-semibold text-[#E6E9ED]">
-              Equalizer placement ({template.width}×{template.height} locked)
-            </h2>
+            <div className="flex items-center justify-between gap-2">
+              <h2 className="text-xs font-semibold text-[#E6E9ED]">
+                Equalizer placement ({template.width}×{template.height} locked)
+              </h2>
+              <SectionDefaultButton onClick={() => onResetSection?.('eqPlacement')} />
+            </div>
             <label className="flex cursor-pointer items-center justify-between text-xs text-[#9AA2AE]">
               <span>Show live equalizer</span>
               <input type="checkbox" checked={template.showEqualizer} onChange={(e) => onChange({ showEqualizer: e.target.checked })} className="h-4 w-4 accent-[#E86A33]" />
@@ -1610,6 +1836,37 @@ export function ShortsTemplateInspector({
             {eqAssSavedPath && (
               <div className="break-all rounded border border-[#2E343D] bg-[#111315] px-2.5 py-1.5 font-mono text-[10px] text-[#9CE3B8]">
                 {eqAssSavedPath}
+              </div>
+            )}
+          </div>
+
+          <div className="p-4">
+            <div className="flex items-center justify-between gap-2">
+              <label className="flex flex-1 cursor-pointer items-center justify-between text-xs font-semibold text-[#E6E9ED]">
+                <span>Channel handle below EQ</span>
+                <input type="checkbox" checked={template.showHandle} onChange={(e) => onChange({ showHandle: e.target.checked })} className="h-4 w-4 accent-[#E86A33]" />
+              </label>
+              <SectionDefaultButton onClick={() => onResetSection?.('handle')} />
+            </div>
+            {template.showHandle && (
+              <div className="mt-3 space-y-3">
+                <div className="rounded border border-[#2E4D3B] bg-[#14231A] px-2.5 py-1.5 text-[10px] leading-relaxed text-[#9CE3B8]">
+                  The handle is written as its own dedicated line in the EQ .ass file
+                  (<span className="font-mono">Style: Channel</span> + one <span className="font-mono">Dialogue</span> event
+                  with <span className="font-mono">{'{\\pos(x,y)}'}</span> at {Math.round(template.width / 2)},{template.handleY}),
+                  spanning the full video duration — it is not baked into the overlay PNG anymore.
+                </div>
+                <label className="block text-xs text-[#9AA2AE]">
+                  <span className="mb-1 block">Channel / handle text</span>
+                  <input type="text" value={template.handleText} onChange={(e) => onChange({ handleText: e.target.value })} placeholder="Masaf Fars" className="h-8 w-full rounded-md border border-[#2F353F] bg-[#111315] px-2.5 text-xs text-[#E6E9ED] focus:border-[#E86A33] focus:outline-none" />
+                </label>
+                <SliderRow id="tpl-handle-y" label="Handle Y" value={template.handleY} min={Math.round(template.height * 0.5)} max={Math.round(template.height * 0.96)} step={4} display={`${template.handleY} px`} onChange={(v) => onChange({ handleY: v })} />
+                <SliderRow id="tpl-handle-size" label="Handle size" value={template.handleSize} min={18} max={64} step={2} display={`${template.handleSize} px`} onChange={(v) => onChange({ handleSize: v })} />
+                <SliderRow id="tpl-handle-space" label="Letter spacing" value={template.handleSpacing} min={0} max={16} step={1} display={`${template.handleSpacing} px`} onChange={(v) => onChange({ handleSpacing: v })} />
+                <div className="flex items-center justify-between gap-2">
+                  <label htmlFor="tpl-handle-color" className="text-xs text-[#9AA2AE]">Handle color</label>
+                  <input id="tpl-handle-color" type="color" value={template.handleColor} onChange={(e) => onChange({ handleColor: e.target.value })} className="h-7 w-9 cursor-pointer rounded border border-[#2F353F] bg-[#111315] p-0.5" />
+                </div>
               </div>
             )}
           </div>
@@ -1882,6 +2139,52 @@ export function ShortsTemplateInspector({
                       </div>
                     </div>
                   </div>
+                )}
+              </div>
+            )}
+            <div className="grid grid-cols-2 gap-1.5">
+              <button
+                type="button"
+                data-testid="generate-subtitle-ass-btn"
+                onClick={() => onGenerateSubtitleAss?.()}
+                disabled={srtCueCount === 0 || isGeneratingSubtitleAss}
+                className="inline-flex h-8 items-center justify-center gap-1 rounded-md border border-[#E86A33]/65 bg-[#E86A33]/18 px-2 text-[10.5px] font-semibold text-[#F6B86B] hover:bg-[#E86A33]/28 disabled:opacity-40"
+              >
+                {isGeneratingSubtitleAss ? (
+                  <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
+                ) : (
+                  <Sparkles className="h-3 w-3" aria-hidden="true" />
+                )}
+                <span>{isGeneratingSubtitleAss ? 'Saving…' : 'Generate subtitle.ass'}</span>
+              </button>
+              <button
+                type="button"
+                data-testid="generate-merged-ass-btn"
+                onClick={() => onGenerateMergedAss?.()}
+                disabled={isGeneratingMergedAss}
+                className="inline-flex h-8 items-center justify-center gap-1 rounded-md border border-[#4E9A6F] bg-[#162C20] px-2 text-[10.5px] font-semibold text-[#9CE3B8] hover:bg-[#1E3B2B] disabled:opacity-40"
+              >
+                {isGeneratingMergedAss ? (
+                  <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
+                ) : (
+                  <Sparkles className="h-3 w-3" aria-hidden="true" />
+                )}
+                <span>{isGeneratingMergedAss ? 'Merging…' : 'Generate merged.ass'}</span>
+              </button>
+            </div>
+            {subtitleAssStatus && (
+              <div className="rounded border border-[#2E4D3B] bg-[#14231A] px-2.5 py-1.5 text-[10px] leading-relaxed text-[#9CE3B8]">
+                {subtitleAssStatus}
+                {subtitleAssSavedPath && (
+                  <div className="mt-0.5 break-all font-mono text-[9.5px]">{subtitleAssSavedPath}</div>
+                )}
+              </div>
+            )}
+            {mergedAssStatus && (
+              <div className="rounded border border-[#2E4D3B] bg-[#14231A] px-2.5 py-1.5 text-[10px] leading-relaxed text-[#9CE3B8]">
+                {mergedAssStatus}
+                {mergedAssSavedPath && (
+                  <div className="mt-0.5 break-all font-mono text-[9.5px]">{mergedAssSavedPath}</div>
                 )}
               </div>
             )}
@@ -2170,7 +2473,10 @@ export function ShortsTemplateInspector({
         <div className="divide-y divide-[#262A30]">
           <div className="p-4 space-y-3">
             <div>
-              <h2 className="text-xs font-semibold text-[#E6E9ED]">Background music</h2>
+              <div className="flex items-center justify-between gap-2">
+                <h2 className="text-xs font-semibold text-[#E6E9ED]">Background music</h2>
+                <SectionDefaultButton onClick={() => onResetSection?.('audio')} />
+              </div>
               <p className="mt-0.5 text-[10px] leading-relaxed text-[#8B939E]">
                 Mixed under the main video audio (or alone if the main clip is silent). Saved into the current temp project folder.
               </p>
@@ -2381,6 +2687,34 @@ function MotionPresetTile({
   );
 }
 
+function SectionDefaultButton({ onClick }: { onClick: () => void }) {
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      title="Reset this section to the active style's Default preset"
+      className="inline-flex shrink-0 items-center gap-1 rounded border border-[#2E343D] bg-[#121417] px-1.5 py-0.5 text-[10px] font-medium text-[#8B939E] transition-colors hover:border-[#E86A33]/60 hover:text-[#F6B86B]"
+    >
+      <RotateCcw className="h-2.5 w-2.5" aria-hidden="true" />
+      <span>Default</span>
+    </button>
+  );
+}
+
+function parseSliderUnit(display: string, max: number): { unit: string; scale: number } {
+  const trimmed = display.trim();
+  if (trimmed.endsWith('%')) {
+    return { unit: '%', scale: max <= 2 ? 100 : 1 };
+  }
+  if (trimmed.endsWith('px')) {
+    return { unit: 'px', scale: 1 };
+  }
+  if (trimmed.endsWith('×') || trimmed.endsWith('x')) {
+    return { unit: '×', scale: 1 };
+  }
+  return { unit: '', scale: 1 };
+}
+
 function SliderRow({
   id,
   label,
@@ -2400,13 +2734,78 @@ function SliderRow({
   display: string;
   onChange: (value: number) => void;
 }) {
+  const { unit, scale } = parseSliderUnit(display, max);
+  const displayMin = Number((min * scale).toFixed(4));
+  const displayMax = Number((max * scale).toFixed(4));
+  const displayStep = Number((step * scale).toFixed(4));
+  const decimals = scale === 100 ? 0 : step < 0.1 ? 2 : step < 1 ? 1 : 0;
+  const formattedNumeric = (value * scale).toFixed(decimals);
+
+  const [isFocused, setIsFocused] = useState(false);
+  const [draft, setDraft] = useState(formattedNumeric);
+
+  useEffect(() => {
+    if (!isFocused) {
+      setDraft(formattedNumeric);
+    }
+  }, [formattedNumeric, isFocused]);
+
+  const commitValue = (raw: string) => {
+    const parsed = Number(raw);
+    if (!Number.isFinite(parsed)) {
+      setDraft(formattedNumeric);
+      return;
+    }
+    const clampedDisplay = Math.max(displayMin, Math.min(displayMax, parsed));
+    const actual = clampedDisplay / scale;
+    const rounded = Number(actual.toFixed(6));
+    onChange(rounded);
+    setDraft((rounded * scale).toFixed(decimals));
+  };
+
   return (
     <div>
-      <div className="mb-1.5 flex items-center justify-between text-xs">
-        <label htmlFor={id} className="text-[#9AA2AE]">
+      <div className="mb-1.5 flex items-center justify-between gap-2 text-xs">
+        <label htmlFor={id} className="truncate text-[#9AA2AE]">
           {label}
         </label>
-        <span className="font-mono text-[11px] text-[#E6E9ED] tabular-nums">{display}</span>
+        <div className="flex shrink-0 items-center gap-1 rounded border border-[#2F353F] bg-[#111315] px-1.5 py-0.5 focus-within:border-[#E86A33]">
+          <input
+            type="number"
+            aria-label={`${label} value`}
+            min={displayMin}
+            max={displayMax}
+            step={displayStep}
+            value={draft}
+            onFocus={() => setIsFocused(true)}
+            onBlur={() => {
+              setIsFocused(false);
+              commitValue(draft);
+            }}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') {
+                (e.currentTarget as HTMLInputElement).blur();
+              } else if (e.key === 'Escape') {
+                setDraft(formattedNumeric);
+                setIsFocused(false);
+                (e.currentTarget as HTMLInputElement).blur();
+              }
+            }}
+            onChange={(e) => {
+              const next = e.target.value;
+              setDraft(next);
+              const parsed = Number(next);
+              if (next.trim() !== '' && Number.isFinite(parsed)) {
+                const clampedDisplay = Math.max(displayMin, Math.min(displayMax, parsed));
+                onChange(Number((clampedDisplay / scale).toFixed(6)));
+              }
+            }}
+            className="w-12 bg-transparent text-right font-mono text-[11px] text-[#E6E9ED] tabular-nums focus:outline-none [appearance:textfield] [&::-webkit-inner-spin-button]:appearance-none [&::-webkit-outer-spin-button]:appearance-none"
+          />
+          {unit && (
+            <span className="select-none font-mono text-[10px] text-[#7E8794]">{unit}</span>
+          )}
+        </div>
       </div>
       <input
         id={id}

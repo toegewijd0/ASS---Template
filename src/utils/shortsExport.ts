@@ -45,6 +45,21 @@ export interface ShortsExportMeta {
   bgMusicSavedPath?: string;
   /** Which .ass file gets burned in: merged (EQ+subs), EQ only, subtitles only, or none. */
   assBurnMode?: AssBurnMode;
+  /** When true, emit section "Main Video Framing" #@param controls in the generated Colab cell (default false = hidden). */
+  includeColabFramingParams?: boolean;
+  /** When true, emit section "Audio" #@param controls in the generated Colab cell (default false = hidden). */
+  includeColabAudioParams?: boolean;
+  /** Active subtitle style template synced from the Subs & EQ tab into the Colab cell. */
+  activeSubtitleStyle?: {
+    id: string;
+    name: string;
+    styleName: string;
+    styleLines: string[];
+    playResX?: number;
+    playResY?: number;
+    hasKaraokeTemplate?: boolean;
+    requiredFonts?: string[];
+  };
 }
 
 export interface ShortsSpecDocument {

@@ -539,6 +539,96 @@ export function computeVideoCropRect(params: {
 }
 
 /**
+ * Computes an FFmpeg-safe, aspect-ratio-preserving, even-aligned integer crop rectangle
+ * matching `computeVideoCropRect` 1:1 (eliminates vertical squish/distortion bugs).
+ */
+export function computeExactEvenCropRect(params: {
+  srcW: number;
+  srcH: number;
+  dstW: number;
+  dstH: number;
+  zoom: number;
+  cx: number;
+  cy: number;
+  headroomBias?: number;
+}): { sx: number; sy: number; sw: number; sh: number } {
+  const srcW = Math.max(2, Math.round(params.srcW));
+  const srcH = Math.max(2, Math.round(params.srcH));
+  const dstW = Math.max(2, Math.round(params.dstW));
+  const dstH = Math.max(2, Math.round(params.dstH));
+  const zoom = clamp(params.zoom || 1, 1, 6);
+  const dstRatio = dstW / dstH;
+  const srcRatio = srcW / srcH;
+
+  const baseW = srcRatio > dstRatio ? srcH * dstRatio : srcW;
+  const baseH = srcRatio > dstRatio ? srcH : srcW / dstRatio;
+
+  let sw = Math.max(2, Math.round(baseW / zoom / 2) * 2);
+  let sh = Math.max(2, Math.round(baseH / zoom / 2) * 2);
+  sw = Math.min(sw, srcW - (srcW % 2));
+  sh = Math.min(sh, srcH - (srcH % 2));
+
+  const maxSx = Math.max(0, srcW - sw);
+  const maxSy = Math.max(0, srcH - sh);
+  const headroom = clamp(params.headroomBias ?? 0.38, 0.15, 0.6);
+
+  let sx = Math.round(clamp(params.cx, 0, 1) * srcW - sw / 2);
+  let sy = Math.round(clamp(params.cy, 0, 1) * srcH - sh * headroom);
+  sx = clamp(sx, 0, maxSx);
+  sy = clamp(sy, 0, maxSy);
+  // Even-align offsets for yuv420p chroma stability
+  sx -= sx % 2;
+  sy -= sy % 2;
+  return { sx: Math.max(0, sx), sy: Math.max(0, sy), sw, sh };
+}
+
+export interface EvaluableVideoKeyframe {
+  timeSec: number;
+  cx: number;
+  cy: number;
+  zoom: number;
+  headroom: number;
+  interpolation: 'hold' | 'linear' | 'ease';
+}
+
+/**
+ * Evaluates Premiere Pro-style transform keyframes at `timeSec` with hold / linear / smooth ease-in-out interpolation.
+ */
+export function evaluateManualKeyframesAtTime(
+  keyframes: EvaluableVideoKeyframe[],
+  timeSec: number,
+): { cx: number; cy: number; zoom: number; headroom: number } | null {
+  if (!keyframes || keyframes.length === 0) return null;
+  const sorted = [...keyframes].sort((a, b) => a.timeSec - b.timeSec);
+  if (timeSec <= sorted[0].timeSec) {
+    const k = sorted[0];
+    return { cx: k.cx, cy: k.cy, zoom: k.zoom, headroom: k.headroom };
+  }
+  const last = sorted[sorted.length - 1];
+  if (timeSec >= last.timeSec) {
+    return { cx: last.cx, cy: last.cy, zoom: last.zoom, headroom: last.headroom };
+  }
+  for (let i = 0; i < sorted.length - 1; i++) {
+    const a = sorted[i];
+    const b = sorted[i + 1];
+    if (timeSec >= a.timeSec && timeSec <= b.timeSec) {
+      if (a.interpolation === 'hold' || b.timeSec <= a.timeSec) {
+        return { cx: a.cx, cy: a.cy, zoom: a.zoom, headroom: a.headroom };
+      }
+      const rawT = clamp((timeSec - a.timeSec) / (b.timeSec - a.timeSec), 0, 1);
+      const t = a.interpolation === 'ease' ? rawT * rawT * (3 - 2 * rawT) : rawT;
+      return {
+        cx: a.cx + (b.cx - a.cx) * t,
+        cy: a.cy + (b.cy - a.cy) * t,
+        zoom: a.zoom + (b.zoom - a.zoom) * t,
+        headroom: a.headroom + (b.headroom - a.headroom) * t,
+      };
+    }
+  }
+  return { cx: last.cx, cy: last.cy, zoom: last.zoom, headroom: last.headroom };
+}
+
+/**
  * Records the complete scale-aware face-tracking timeline across all scenes so it can
  * be inspected, exported as JSON, or embedded directly into FFmpeg / Python render engines.
  */

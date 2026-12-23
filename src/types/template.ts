@@ -206,7 +206,7 @@ export const DEFAULT_SHORTS_TEMPLATE: ShortsTemplateConfig = {
   showSubtitleGuide: false,
   subtitleGuideY: 1296,
   showHandle: true,
-  handleText: 'YOURCHANNEL',
+  handleText: 'Masaf Fars',
   handleY: 1474,
   handleSize: 32,
   handleSpacing: 4,

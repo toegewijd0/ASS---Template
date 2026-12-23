@@ -521,15 +521,15 @@ export default function App() {
       // Channel handle below EQ: dedicated Style + one Dialogue line in the EQ .ass,
       // positioned at (canvas center, handleY) and spanning the whole video duration.
       const handleText = targetTemplate.handleText?.trim();
-      const channelHandle =
-        targetTemplate.showHandle && handleText
-          ? {
-              text: handleText,
-              x: Math.round(targetTemplate.width / 2),
-              y: Math.round(targetTemplate.handleY),
-              durationSec: Math.max(0, durationSec ?? pcm.duration),
-            }
-          : undefined;
+      const channelHandle = handleText
+        ? {
+            text: handleText,
+            enabled: Boolean(targetTemplate.showHandle),
+            x: Math.round(targetTemplate.width / 2),
+            y: Math.round(targetTemplate.handleY),
+            durationSec: Math.max(0, durationSec ?? pcm.duration),
+          }
+        : undefined;
       return generateAssDocument(frames, shortsEqConfig, pcm.summary.name, { channelHandle });
     },
     [frames, config, activeTemplate, pcm.summary.name, pcm.duration],
