@@ -1,0 +1,433 @@
+#@title ASS EQ Studio - Standalone Motion Graphics Background Generator { display-mode: "form" }
+# Segregated from the main Shorts render engine (Update #4).
+# Use this cell only when you want to generate a procedural motion-graphics background MP4 from scratch
+# and cache it into <app_root>/style_cache/ for reuse in the main cell (bg_mode = "custom").
+
+#@markdown ### 1. Drive & Output Settings
+mount_google_drive = False #@param {type:"boolean"}
+app_root_dir = "/content/drive/MyDrive/ai/EQ_ASS" #@param {type:"string"}
+style_cache_dir = "style_cache" #@param {type:"string"}
+
+#@markdown ### 2. Motion Graphics Style
+motion_bg_style = "aurora-silk" #@param ["ambient-pillar","aurora-silk","silver-mist","floating-bokeh","liquid-mesh","starfield-drift","rain-glass","geometric-rings","ember-rise","synth-horizon"]
+motion_bg_base_color = "#0F161D" #@param {type:"string"}
+motion_bg_accent_color = "#E8C290" #@param {type:"string"}
+motion_bg_speed = 1.00 #@param {type:"slider", min:0.2, max:2.5, step:0.05}
+motion_bg_intensity = 1.00 #@param {type:"slider", min:0.2, max:1.5, step:0.05}
+bg_dim = 0.14 #@param {type:"slider", min:0, max:0.85, step:0.02}
+
+#@markdown ### 3. Canvas & Encoding
+width = 1080 #@param {type:"integer"}
+height = 1920 #@param {type:"integer"}
+fps = 30 #@param {type:"integer"}
+style_duration_t = 30 #@param {type:"number"}
+style_preset = "veryslow" #@param ["ultrafast","superfast","veryfast","faster","fast","medium","slow","slower","veryslow"]
+style_crf = 25 #@param {type:"slider", min:0, max:51, step:1}
+custom_motion_py_snippet = "" #@param {type:"string"}
+preview_only = False #@param {type:"boolean"}
+preview_time_sec = 5.0 #@param {type:"number"}
+auto_download_mp4 = False #@param {type:"boolean"}
+
+import ctypes, hashlib, math, os, re, shutil, subprocess, sys, time
+from pathlib import Path
+
+RAM_USAGE_PCT = 0.65
+
+if mount_google_drive:
+    try:
+        from google.colab import drive as _gdrive
+        _gdrive.mount("/content/drive")
+    except Exception as _drive_err:
+        print("Drive mount skipped:", _drive_err)
+
+if not shutil.which("ffmpeg"):
+    subprocess.run(["apt-get", "-y", "-qq", "install", "ffmpeg"], capture_output=True)
+
+try:
+    import numpy as np
+    from PIL import Image, ImageDraw
+except ImportError:
+    subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", "pillow", "numpy"])
+    import numpy as np
+    from PIL import Image, ImageDraw
+
+
+def _hex_rgb(h):
+    s = (h or "#FFFFFF").strip().lstrip("#")
+    if len(s) == 3:
+        s = "".join(c * 2 for c in s)
+    s = s.ljust(6, "0")[:6]
+    return (int(s[0:2], 16), int(s[2:4], 16), int(s[4:6], 16))
+
+
+def _mix_rgb(a, b, k):
+    k = max(0.0, min(1.0, k))
+    return tuple(int(round(a[i] + (b[i] - a[i]) * k)) for i in range(3))
+
+
+def _hash01(seed):
+    x = math.sin(seed * 127.1 + 311.7) * 43758.5453123
+    return x - math.floor(x)
+
+
+def _fnv1a_hex8(text):
+    h = 0x811C9DC5
+    for ch in text:
+        h ^= ord(ch)
+        h = (h * 0x01000193) & 0xFFFFFFFF
+    return f"{h:08x}"
+
+
+def _fmt_eta(sec):
+    s = max(0, int(round(sec)))
+    h, rem = divmod(s, 3600)
+    m, sc = divmod(rem, 60)
+    return f"{h}:{m:02d}:{sc:02d}" if h > 0 else f"{m:02d}:{sc:02d}"
+
+
+def resolve_app_root(cfg):
+    configured = str(cfg.get("app_root") or "").strip()
+    if configured:
+        p = Path(configured).expanduser()
+        p.mkdir(parents=True, exist_ok=True)
+        return p.resolve()
+    return Path.cwd().resolve()
+
+
+def _detect_memory_plan(ram_usage_pct=None, src_w=1920, src_h=1080):
+    pct = float(RAM_USAGE_PCT if ram_usage_pct is None else ram_usage_pct)
+    pct = max(0.10, min(0.85, pct))
+    total_bytes = avail_bytes = 0
+    source = "fallback"
+    try:
+        import psutil
+        vm = psutil.virtual_memory()
+        total_bytes = int(vm.total)
+        avail_bytes = int(vm.available)
+        source = "psutil"
+    except Exception:
+        pass
+    if total_bytes <= 0 or avail_bytes <= 0:
+        if os.name == "nt":
+            try:
+                class _MEMORYSTATUSEX(ctypes.Structure):
+                    _fields_ = [
+                        ("dwLength", ctypes.c_ulong),
+                        ("dwMemoryLoad", ctypes.c_ulong),
+                        ("ullTotalPhys", ctypes.c_ulonglong),
+                        ("ullAvailPhys", ctypes.c_ulonglong),
+                        ("ullTotalPageFile", ctypes.c_ulonglong),
+                        ("ullAvailPageFile", ctypes.c_ulonglong),
+                        ("ullTotalVirtual", ctypes.c_ulonglong),
+                        ("ullAvailVirtual", ctypes.c_ulonglong),
+                        ("sullAvailExtendedVirtual", ctypes.c_ulonglong),
+                    ]
+                stat = _MEMORYSTATUSEX()
+                stat.dwLength = ctypes.sizeof(_MEMORYSTATUSEX)
+                if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(stat)):
+                    total_bytes = int(stat.ullTotalPhys)
+                    avail_bytes = int(stat.ullAvailPhys)
+                    source = "win32"
+            except Exception:
+                pass
+        elif os.path.exists("/proc/meminfo"):
+            try:
+                info = {}
+                for ln in Path("/proc/meminfo").read_text(encoding="utf-8", errors="ignore").splitlines():
+                    m = re.match(r"^(\w+):\s+(\d+)\s*kB", ln)
+                    if m:
+                        info[m.group(1)] = int(m.group(2)) * 1024
+                total_bytes = info.get("MemTotal", 0)
+                avail_bytes = info.get("MemAvailable", info.get("MemFree", 0))
+                source = "procfs"
+                # Respect container / Colab cgroup memory limits if lower than host RAM
+                for lim_p, cur_p in (
+                    ("/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory.current"),
+                    ("/sys/fs/cgroup/memory/memory.limit_in_bytes", "/sys/fs/cgroup/memory/memory.usage_in_bytes"),
+                ):
+                    if os.path.exists(lim_p) and os.path.exists(cur_p):
+                        lim_raw = Path(lim_p).read_text(encoding="utf-8").strip()
+                        if lim_raw.isdigit():
+                            lim_b = int(lim_raw)
+                            cur_b = int(Path(cur_p).read_text(encoding="utf-8").strip() or "0")
+                            if 64 * 1024 * 1024 < lim_b < total_bytes:
+                                total_bytes = lim_b
+                                avail_bytes = min(avail_bytes, max(0, lim_b - cur_b))
+                                source = "cgroup"
+                                break
+            except Exception:
+                pass
+    if total_bytes <= 0 or avail_bytes <= 0:
+        total_bytes = 4 * 1024 ** 3
+        avail_bytes = 2 * 1024 ** 3
+
+    total_mb = total_bytes / (1024.0 * 1024.0)
+    avail_mb = avail_bytes / (1024.0 * 1024.0)
+    budget_mb = max(512.0, avail_mb * pct)
+    cpu_count = max(1, os.cpu_count() or 2)
+
+    px_ratio = max(0.5, (max(1, int(src_w or 1920)) * max(1, int(src_h or 1080))) / (1920.0 * 1080.0))
+    est_worker_mb = max(480.0, 680.0 * px_ratio)
+    if budget_mb < 1600:
+        scene_workers = 1
+    else:
+        scene_workers = max(1, min(4, cpu_count, int(budget_mb // est_worker_mb)))
+    ffmpeg_threads = max(1, min(cpu_count, int(budget_mb // 420.0)))
+    worker_threads = max(1, ffmpeg_threads // scene_workers)
+    queue_size = max(64, min(1024, int(budget_mb // 8.0)))
+    return {
+        "source": source,
+        "total_gb": round(total_mb / 1024.0, 2),
+        "avail_gb": round(avail_mb / 1024.0, 2),
+        "pct": round(pct * 100.0, 1),
+        "budget_mb": int(round(budget_mb)),
+        "scene_workers": scene_workers,
+        "ffmpeg_threads": ffmpeg_threads,
+        "worker_threads": worker_threads,
+        "queue_size": queue_size,
+    }
+
+
+def get_style_cache_path(cfg, effective_dur, app_root=None):
+    root = Path(app_root) if app_root is not None else resolve_app_root(cfg)
+    raw_cache = str(cfg.get("style_cache_dir") or "style_cache").strip()
+    cache_dir = Path(raw_cache) if Path(raw_cache).is_absolute() else (root / raw_cache)
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    style_id = "ambient-pillar" if cfg.get("bg_mode") == "default" else cfg.get("motion_bg_style", "ambient-pillar")
+    w, h, fps = int(cfg["width"]), int(cfg["height"]), int(cfg["fps"])
+    base_hex = (cfg.get("motion_bg_base_color") or "#0F161D").replace("#", "").upper()
+    acc_hex = (cfg.get("motion_bg_accent_color") or "#E8C290").replace("#", "").upper()
+    sp = int(round(float(cfg.get("motion_bg_speed", 1.0)) * 100))
+    inten = int(round(float(cfg.get("motion_bg_intensity", 1.0)) * 100))
+    dim = int(round(float(cfg.get("bg_dim", 0.0)) * 100))
+    raw_t = float(cfg.get("style_duration_t", 0.0) or 0.0)
+    dur = round(max(0.5, raw_t if raw_t > 0 else effective_dur), 2)
+    preset = str(cfg.get("style_preset", "veryslow"))
+    crf = int(round(float(cfg.get("style_crf", 30))))
+    sig = "|".join([style_id, f"{w}x{h}", f"{fps}fps", base_hex, acc_hex, f"sp{sp}", f"in{inten}", f"d{dim}", f"t{dur}", preset, f"crf{crf}"])
+    tag = _fnv1a_hex8(sig)
+    dur_tok = str(dur).replace(".", "p")
+    fname = f"{style_id}_{w}x{h}_{fps}fps_{base_hex}_{acc_hex}_sp{sp}_in{inten}_d{dim}_t{dur_tok}s_{preset}_crf{crf}_{tag}.mp4"
+    return str(cache_dir / fname), dur
+
+
+def render_motion_bg_frame(w, h, time_sec, cfg):
+    style = cfg.get("motion_bg_style", "ambient-pillar")
+    t = time_sec * max(0.15, min(3.0, float(cfg.get("motion_bg_speed", 1.0))))
+    inten = max(0.2, min(1.6, float(cfg.get("motion_bg_intensity", 1.0))))
+    base = np.array(_hex_rgb(cfg.get("motion_bg_base_color", "#0F161D")), dtype=np.float32)
+    accent = np.array(_hex_rgb(cfg.get("motion_bg_accent_color", "#E8C290")), dtype=np.float32)
+    deep = base * 0.65
+    bright = accent * 0.65 + np.array([255.0, 255.0, 255.0], dtype=np.float32) * 0.35
+
+    rw = max(180, w // 2)
+    rh = max(320, h // 2)
+    yy, xx = np.mgrid[0:rh, 0:rw].astype(np.float32)
+    xn = xx / max(1, rw - 1)
+    yn = yy / max(1, rh - 1)
+
+    grad_t = np.clip(0.35 * xn + 0.65 * yn, 0.0, 1.0)[..., None]
+    rgb = deep * (1.0 - grad_t) + (base * 0.86 + accent * 0.14) * grad_t
+
+    if style == "ambient-pillar":
+        sway = math.sin(t * 0.45) * 0.08
+        beam = np.exp(-((xn - (0.60 + sway)) / 0.22) ** 2) * (0.38 * inten)
+        floor = np.exp(-(((xn - 0.52) / 0.46) ** 2 + ((yn - 0.86) / 0.28) ** 2)) * (0.34 * inten)
+        rgb = rgb + beam[..., None] * bright + floor[..., None] * accent
+    elif style == "aurora-silk":
+        sec = np.array(_mix_rgb(tuple(accent.astype(int)), (96, 130, 255), 0.52), dtype=np.float32)
+        for band in range(4):
+            y0 = 0.16 + band * 0.21
+            wave_v = y0 + np.sin(xn * 6.9 + t * (0.55 + band * 0.12) + band * 1.9) * (0.045 + band * 0.012)
+            mask = np.clip(1.0 - np.abs(yn - wave_v) / 0.16, 0.0, 1.0) ** 2
+            col = accent if band % 2 == 0 else sec
+            rgb = rgb + mask[..., None] * col * (0.28 * inten)
+    elif style == "silver-mist":
+        cool = np.array(_mix_rgb(tuple(accent.astype(int)), (240, 248, 255), 0.45), dtype=np.float32)
+        sheen_pos = ((t * 0.18) % 1.8) - 0.4
+        sheen = np.exp(-(((xn * 0.7 + yn * 0.3) - sheen_pos) / 0.26) ** 2) * (0.18 * inten)
+        rgb = rgb + sheen[..., None] * cool
+        for i in range(5):
+            y0 = 0.25 + i * 0.15 + np.sin(xn * 6.28 + t * (0.4 + i * 0.1) + i * 1.4) * 0.032
+            mask = np.where(yn > y0, np.exp(-((yn - y0) / 0.22) ** 2), 0.0)
+            rgb = rgb + mask[..., None] * (accent if i % 2 == 0 else cool) * (0.13 * inten)
+    elif style == "liquid-mesh":
+        p2 = np.array(_mix_rgb(tuple(accent.astype(int)), (236, 72, 153), 0.48), dtype=np.float32)
+        p3 = np.array(_mix_rgb(tuple(accent.astype(int)), (56, 189, 248), 0.50), dtype=np.float32)
+        blobs = [
+            (0.28 + math.sin(t * 0.52) * 0.18, 0.24 + math.cos(t * 0.41) * 0.12, accent),
+            (0.75 + math.cos(t * 0.44) * 0.17, 0.42 + math.sin(t * 0.37) * 0.16, p2),
+            (0.46 + math.sin(t * 0.33 + 1.5) * 0.22, 0.76 + math.cos(t * 0.47) * 0.14, p3),
+        ]
+        for bx, by, col in blobs:
+            g = np.exp(-(((xn - bx) / 0.36) ** 2 + ((yn - by) / 0.26) ** 2))
+            rgb = rgb + g[..., None] * col * (0.42 * inten)
+    elif style == "floating-bokeh":
+        for i in range(18):
+            s = i + 1
+            spd = 0.22 + _hash01(s * 9.1) * 0.42
+            bx = _hash01(s * 4.7) + math.sin(t * 0.45 * spd + s) * 0.07
+            by = ((_hash01(s * 8.3) - t * 0.045 * spd) % 1.2) - 0.1
+            rad = 0.04 + _hash01(s * 13.7) * 0.12
+            g = np.exp(-(((xn - bx) / (rad * 1.15)) ** 2 + ((yn - by) / (rad * 0.65)) ** 2))
+            rgb = rgb + g[..., None] * (bright if i % 3 == 0 else accent) * (0.20 * inten)
+    elif style == "ember-rise":
+        glow = np.exp(-((yn - 1.0) / 0.35) ** 2) * (0.26 * inten)
+        rgb = rgb + glow[..., None] * accent
+    elif style == "synth-horizon":
+        hy = 0.58
+        sg = np.exp(-((yn - hy) / 0.09) ** 2) * (0.30 * inten)
+        rgb = rgb + sg[..., None] * accent
+    elif style == "geometric-rings":
+        rg = np.exp(-(((xn - 0.5) / 0.42) ** 2 + ((yn - 0.43) / 0.26) ** 2)) * (0.18 * inten)
+        rgb = rgb + rg[..., None] * accent
+    elif str(cfg.get("custom_motion_py_snippet") or "").strip():
+        try:
+            ns = {"np": np, "math": math, "rgb": rgb, "xn": xn, "yn": yn, "t": t, "inten": inten, "base": base, "accent": accent, "bright": bright, "deep": deep}
+            exec(str(cfg["custom_motion_py_snippet"]), ns)
+            rgb = ns.get("rgb", rgb)
+        except Exception as _custom_err:
+            print(f"[WARNING] Custom motion Python snippet failed ({_custom_err}); using base glow.")
+
+    rgb_u8 = np.clip(rgb, 0, 255).astype(np.uint8)
+    img = Image.fromarray(rgb_u8, mode="RGB").resize((w, h), resample=Image.BILINEAR)
+    draw = ImageDraw.Draw(img, "RGBA")
+    ac_t = tuple(int(v) for v in np.clip(accent, 0, 255))
+    br_t = tuple(int(v) for v in np.clip(bright, 0, 255))
+
+    if style == "starfield-drift":
+        for i in range(95):
+            px = (_hash01(i * 3.1) * w + t * 8.0 * _hash01(i * 5.3)) % w
+            py = (_hash01(i * 7.3) * h - t * (10.0 + _hash01(i * 2.1) * 18.0)) % h
+            tw = 0.35 + 0.65 * (0.5 + 0.5 * math.sin(t * 2.2 + i * 1.7))
+            a = int(tw * 230 * min(1.0, inten))
+            r = max(1, int(round((1.0 + _hash01(i * 11.7) * 2.4) * (w / 1080.0))))
+            draw.ellipse([px - r, py - r, px + r, py + r], fill=(*(br_t if i % 4 == 0 else (255, 255, 255)), a))
+    elif style == "rain-glass":
+        for i in range(52):
+            sx = _hash01(i * 6.7) * w
+            spd = 0.65 + _hash01(i * 11.9) * 0.95
+            ln = (0.045 + _hash01(i * 14.3) * 0.095) * h
+            sy = ((_hash01(i * 2.9) * (h + ln) + t * 190.0 * spd * (h / 1920.0)) % (h + ln)) - ln
+            a = int((0.12 + _hash01(i * 19.1) * 0.28) * 255 * min(1.0, inten))
+            draw.line([(sx, sy), (sx, sy + ln)], fill=(*br_t, a), width=max(1, int(2 * w / 1080)))
+    elif style == "geometric-rings":
+        cx, cy = w * 0.5, h * 0.43
+        max_r = math.hypot(w, h) * 0.62
+        for i in range(9):
+            ph = ((i / 9.0) + t * 0.14) % 1.0
+            rad = max(6, ph * max_r)
+            a = int(math.sin(ph * math.pi) * 78 * min(1.0, inten))
+            col = ac_t if i % 2 == 0 else br_t
+            draw.ellipse([cx - rad, cy - rad, cx + rad, cy + rad], outline=(*col, a), width=max(1, int(2.4 * w / 1080)))
+    elif style == "ember-rise":
+        for i in range(44):
+            s = i + 3
+            spd = 0.55 + _hash01(s * 7.7) * 0.9
+            yy_e = h - ((_hash01(s * 12.3) * h + t * 110.0 * spd * (h / 1920.0)) % (h * 1.1))
+            pr = max(0.0, min(1.0, 1.0 - yy_e / h))
+            xx_e = _hash01(s * 5.9) * w + math.sin(t * 1.5 + s) * w * 0.06
+            rr = max(1, int(round((1.5 + _hash01(s * 9.8) * 3.8) * (1.0 - pr * 0.45) * (w / 1080.0))))
+            a = int(math.sin(pr * math.pi) * 225 * min(1.0, inten))
+            draw.ellipse([xx_e - rr, yy_e - rr, xx_e + rr, yy_e + rr], fill=(*(br_t if i % 2 == 0 else ac_t), a))
+    elif style == "synth-horizon":
+        hy = h * 0.58
+        a_line = int(65 * min(1.0, inten))
+        for i in range(-7, 8):
+            draw.line([(w * 0.5 + i * w * 0.032, hy), (w * 0.5 + i * w * 0.24, h)], fill=(*ac_t, a_line), width=max(1, int(1.5 * w / 1080)))
+        for r in range(11):
+            p = ((r / 11.0) + t * 0.25) % 1.0
+            ly = hy + (p ** 2.2) * (h - hy)
+            draw.line([(0, ly), (w, ly)], fill=(*ac_t, int((0.08 + p * 0.26) * 255 * min(1.0, inten))), width=max(1, int(1.5 * w / 1080)))
+
+    dim = float(cfg.get("bg_dim", 0.0))
+    if dim > 0:
+        overlay = Image.new("RGBA", (w, h), (0, 0, 0, int(min(0.85, dim) * 255)))
+        img = Image.alpha_composite(img.convert("RGBA"), overlay).convert("RGB")
+    return img
+
+
+def render_motion_bg_video_with_progress(out_mp4, w, h, fps, dur, cfg):
+    total = max(1, int(round(dur * fps)))
+    preset = str(cfg.get("style_preset", "veryslow"))
+    crf = str(int(round(float(cfg.get("style_crf", 25)))))
+    _mplan = _detect_memory_plan(cfg.get("ram_usage_pct", RAM_USAGE_PCT), w, h)
+    cmd = [
+        "ffmpeg", "-y", "-hide_banner", "-loglevel", "warning",
+        "-thread_queue_size", str(_mplan["queue_size"]),
+        "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{w}x{h}", "-r", str(fps), "-i", "-",
+        "-threads", str(_mplan["ffmpeg_threads"]),
+        "-c:v", "libx264", "-preset", preset, "-crf", crf,
+        "-t", f"{dur:.2f}", "-pix_fmt", "yuv420p", "-movflags", "+faststart", out_mp4,
+    ]
+    print(f"Rendering style video ({preset}, CRF {crf}, -t {dur:.2f}s, {total} frames) -> {out_mp4}")
+    t0 = time.monotonic()
+    last_milestone = -1
+    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE)
+    assert proc.stdin is not None
+    try:
+        for i in range(total):
+            frame = render_motion_bg_frame(w, h, i / float(fps), cfg)
+            proc.stdin.write(frame.tobytes())
+            done = i + 1
+            pct = (done / total) * 100.0
+            elapsed = time.monotonic() - t0
+            eta = (elapsed * (total - done) / done) if done > 0 else 0.0
+            filled = int(round((pct / 100.0) * 24))
+            bar = "#" * filled + "-" * (24 - filled)
+            line = f"\r[BG GEN] [{bar}] {pct:5.1f}% | {done}/{total}f | elapsed={_fmt_eta(elapsed)} | ETA={_fmt_eta(eta)}"
+            sys.stdout.write(line)
+            sys.stdout.flush()
+            milestone = int(pct // 10) * 10
+            if milestone >= 10 and milestone > last_milestone:
+                last_milestone = milestone
+                print()
+    finally:
+        proc.stdin.close()
+        proc.wait()
+    print()
+    if proc.returncode != 0:
+        raise RuntimeError("Style motion graphics FFmpeg encode failed.")
+    return out_mp4
+
+
+_BG_CFG = {
+    "app_root": app_root_dir,
+    "style_cache_dir": style_cache_dir,
+    "bg_mode": "motion",
+    "motion_bg_style": motion_bg_style,
+    "motion_bg_base_color": motion_bg_base_color,
+    "motion_bg_accent_color": motion_bg_accent_color,
+    "motion_bg_speed": float(motion_bg_speed),
+    "motion_bg_intensity": float(motion_bg_intensity),
+    "bg_dim": float(bg_dim),
+    "width": int(width),
+    "height": int(height),
+    "fps": int(fps),
+    "style_duration_t": float(style_duration_t),
+    "style_preset": style_preset,
+    "style_crf": int(style_crf),
+    "custom_motion_py_snippet": custom_motion_py_snippet,
+    "ram_usage_pct": float(RAM_USAGE_PCT),
+}
+
+_app_root = resolve_app_root(_BG_CFG)
+_cache_mp4, _dur = get_style_cache_path(_BG_CFG, max(0.5, float(style_duration_t or 30)), app_root=_app_root)
+if preview_only:
+    from IPython.display import Image as IPyImage, display
+    _tmp_png = str(Path(_cache_mp4).parent / "_motion_bg_preview.png")
+    render_motion_bg_frame(int(width), int(height), float(preview_time_sec), _BG_CFG).save(_tmp_png, "PNG")
+    display(IPyImage(filename=_tmp_png, width=320))
+    print(f"[PREVIEW] t={float(preview_time_sec):.2f}s -> {_tmp_png}")
+else:
+    if os.path.exists(_cache_mp4) and os.path.getsize(_cache_mp4) > 1024:
+        print(f"[CACHE HIT] Already exists -> {_cache_mp4}")
+    else:
+        render_motion_bg_video_with_progress(_cache_mp4, int(width), int(height), int(fps), _dur, _BG_CFG)
+        print(f"[DONE] Copy this path into custom_bg_path in Update #4:\n{_cache_mp4}")
+    if auto_download_mp4:
+        try:
+            from google.colab import files
+            files.download(_cache_mp4)
+        except Exception as _e:
+            print("Auto-download skipped:", _e)

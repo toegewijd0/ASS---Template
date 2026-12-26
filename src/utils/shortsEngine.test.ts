@@ -11,6 +11,7 @@ import { MOTION_BG_PRESETS } from './motionBackgrounds';
 import {
   buildStyleCacheFilename,
   GITHUB_REPO_URL,
+  generateColabOneGoEngine,
   generateColabRenderEngine,
   generateWindowsRenderEngine,
 } from './shortsEngine';
@@ -145,14 +146,22 @@ test('generateColabRenderEngine hides removed @params, gates Framing/Audio, reor
   assert.match(cell, /_derive_project_id_from_main_video/);
   assert.match(cell, /_find_auto_json_path/);
   assert.match(cell, /\[CACHE HIT EQ\]/);
-  assert.match(cell, /\[CACHE HIT SRT\]/);
+  assert.match(cell, /\[CACHE HIT JSON\]/);
   assert.match(cell, /\[CACHE HIT SUB\.ASS\]/);
   assert.match(cell, /\[SKIP EQ GEN\]/);
   assert.match(cell, /\[SKIP SRT GEN\]/);
   assert.match(cell, /\[FONTS WARNING\]/);
-  assert.match(cell, /PROTECTED_CACHE_DIRS = \("style_cache", "fonts"\)/);
+  assert.match(cell, /PROTECTED_CACHE_DIRS = \("style_cache", "fonts", "styles", "video_styles"\)/);
   assert.match(cell, /def _merge_dir_add_only\(/);
   assert.match(cell, /def _sync_repo_non_destructive\(/);
+  assert.match(cell, /def _derive_output_mp4_name\(/);
+  assert.match(cell, /def _detect_memory_plan\(/);
+  assert.match(cell, /RAM_USAGE_PCT = 0\.65/);
+  assert.match(cell, /transcribed-/);
+  assert.match(cell, /rtl_correction_all_lines = False #@param \{type:"boolean"\}/);
+  assert.match(cell, /def rtl_correct_text_if_allowed\(/);
+  assert.match(cell, /def run_exact_studio_subtitle_engine\(/);
+  assert.match(cell, /"saved_repo_style"/);
   const eqFnStart = cell.indexOf('def generate_eq_ass_from_audio(');
   const eqFnEnd = cell.indexOf('def _cues_to_srt_text(');
   assert.ok(eqFnStart > 0 && eqFnEnd > eqFnStart);
@@ -436,3 +445,135 @@ print("ALL PYTHON ENGINE CHECKS PASSED")
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('generateColabOneGoEngine emits zero #@param, pure ASCII valid Python 3, baked bundle, Drive path, direct stock URL, and no hardcoded API keys', () => {
+  const sampleFaceJson = JSON.stringify({
+    engine: 'gemini-vision-ref-matched',
+    source_video: 'talk.mp4',
+    scenes: [{ start: 0, end: 10, cx: 0.5, cy: 0.35, face_height: 0.28 }],
+  });
+  const samplePngDataUrl =
+    'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
+  const script = generateColabOneGoEngine(
+    DEFAULT_CONFIG,
+    { ...DEFAULT_SHORTS_TEMPLATE, bgMode: 'custom', videoFrameMode: 'auto-face', mainCrf: 28 },
+    {
+      projectId: 'talk_demo',
+      mainFilename: 'talk.mp4',
+      mainDriveColabPath: '/content/drive/MyDrive/Videos/talk.mp4',
+      mainDriveFileId: 'drive-id-123',
+      aiBgDirectUrl: 'https://cdn.coverr.co/videos/sample-clip/1080p.mp4',
+      aiBgSelectedProvider: 'coverr',
+      aiBgSelectedKind: 'video',
+      aiBgSelectedTitle: 'Moody Rain',
+      embeddedEqAssText: '[Script Info]\nPlayResX: 1080\nPlayResY: 1920\n',
+      embeddedSubtitleAssText: '[Script Info]\nPlayResX: 1080\nPlayResY: 1920\n[Events]\nDialogue: 0,0:00:00.00,0:00:02.00,Default,,0,0,0,,Salam\n',
+      embeddedMergedAssText: '[Script Info]\nPlayResX: 1080\nPlayResY: 1920\n',
+      embeddedFaceJsonText: sampleFaceJson,
+      embeddedOverlayPngDataUrl: samplePngDataUrl,
+      includeSubtitlesInRender: true,
+      assBurnMode: 'merged',
+      sampleFraming: { offsetX: 10, offsetY: -5, zoom: 1.4, headroomBias: 0.36 },
+    },
+  );
+
+  // Zero Colab form #@param markers
+  assert.doesNotMatch(script, /#@\s*param/i);
+  // 100% pure ASCII
+  assert.equal(/[^\x00-\x7F]/.test(script), false, 'ONE-GO script must be strictly pure ASCII');
+  // Drive path, file ID, direct AI stock URL, and baked bundle present
+  assert.ok(script.includes('/content/drive/MyDrive/Videos/talk.mp4'));
+  assert.ok(script.includes('drive-id-123'));
+  assert.ok(script.includes('https://cdn.coverr.co/videos/sample-clip/1080p.mp4'));
+  assert.ok(script.includes('ONE_GO_BUNDLE_B64'));
+  assert.ok(script.includes('project_manifest.json'));
+  assert.ok(script.includes('shorts_card_overlay_transparent.png'));
+  assert.ok(script.includes('talk.json'));
+  // Never embeds API key secrets
+  assert.doesNotMatch(script, /AIza[0-9A-Za-z_-]{20,}/);
+  assert.doesNotMatch(script, /COVERR_API_KEY\s*=\s*["'][^"']+["']/);
+  assert.doesNotMatch(script, /PIXABAY_API_KEY\s*=\s*["'][^"']+["']/);
+  assert.doesNotMatch(script, /GEMINI_API_KEY\s*=\s*["'][^"']+["']/);
+
+  // Must compile cleanly with Python 3
+  const tmpFile = path.join(os.tmpdir(), `shorts_one_go_${Date.now()}.py`);
+  fs.writeFileSync(tmpFile, script, 'utf8');
+  try {
+    execFileSync('python3', ['-m', 'py_compile', tmpFile], { stdio: 'pipe' });
+  } finally {
+    fs.unlinkSync(tmpFile);
+  }
+});
+
+test('generateColabOneGoEngine embeds zero .ass files and sets generate_eq_ass=True when audio is not ready', () => {
+  const script = generateColabOneGoEngine(
+    DEFAULT_CONFIG,
+    { ...DEFAULT_SHORTS_TEMPLATE, showEqualizer: true },
+    {
+      projectId: 'pending_audio_demo',
+      mainFilename: '06_china_bus_bluetooth_noheh.mp4',
+      assBurnMode: 'merged',
+      embeddedEqAssText: undefined,
+      embeddedSubtitleAssText: undefined,
+      embeddedMergedAssText: undefined,
+    },
+  );
+
+  const bundleMatch = script.match(/ONE_GO_BUNDLE_B64\s*=\s*\{([\s\S]*?)\n\}/);
+  assert.ok(bundleMatch, 'ONE_GO_BUNDLE_B64 dictionary should exist');
+  assert.doesNotMatch(bundleMatch[1], /\.ass"/i, 'No .ass files should be embedded when audio is not ready');
+  assert.match(script, /ONE_GO_HAS_EMBEDDED_EQ\s*=\s*False/);
+  assert.match(script, /ONE_GO_HAS_EMBEDDED_SUB\s*=\s*False/);
+  assert.match(script, /ONE_GO_HAS_EMBEDDED_MERGED\s*=\s*False/);
+  assert.match(script, /"generate_eq_ass":\s*True/);
+});
+
+test('generateColabOneGoEngine drops oversized multi-MB EQ/merged .ass blobs so pasted snippet stays lightweight', () => {
+  const hugeEq = 'Dialogue: 0,0:00:00.00,0:00:00.03,Default,,0,0,0,,m 0 0 l 10 10\n'.repeat(12000); // ~750 KB
+  const customDrivePath = '/content/drive/MyDrive/ai_video_pipeline/Heyat/demo/demo.mp4';
+  const script = generateColabOneGoEngine(
+    DEFAULT_CONFIG,
+    { ...DEFAULT_SHORTS_TEMPLATE, showEqualizer: true },
+    {
+      projectId: 'huge_eq_demo',
+      mainFilename: 'demo.mp4',
+      mainDriveColabPath: customDrivePath,
+      assBurnMode: 'merged',
+      embeddedEqAssText: hugeEq,
+      embeddedMergedAssText: hugeEq,
+    },
+  );
+
+  assert.ok(script.length < 400 * 1024, `ONE-GO snippet should stay compact, got ${script.length} bytes`);
+  assert.match(script, /ONE_GO_HAS_EMBEDDED_EQ\s*=\s*False/);
+  assert.match(script, /ONE_GO_HAS_EMBEDDED_MERGED\s*=\s*False/);
+  assert.match(script, /"generate_eq_ass":\s*True/);
+  assert.ok(script.includes(customDrivePath), 'ONE-GO snippet must bake the UI Drive path');
+});
+
+test('generateColabOneGoEngine omits background download/generation code when bgMode is none', () => {
+  const script = generateColabOneGoEngine(
+    DEFAULT_CONFIG,
+    { ...DEFAULT_SHORTS_TEMPLATE, bgMode: 'none' },
+    {
+      projectId: 'no_bg_demo',
+      mainFilename: 'demo.mp4',
+      mainDriveColabPath: '/content/drive/MyDrive/demo/demo.mp4',
+      bgFilename: 'should_not_appear.mp4',
+      bgDriveColabPath: '/content/drive/MyDrive/bg.mp4',
+      bgDriveFileId: '1AbCdEfGhIjKlMnOp',
+      aiBgDirectUrl: 'https://example.com/stock_bg.mp4',
+    },
+  );
+
+  assert.match(script, /"bg_mode":\s*"none"/);
+  assert.match(script, /"disable_background":\s*True/);
+  assert.match(script, /resolved_bg_mode\s*=\s*"none"/);
+  assert.doesNotMatch(script, /ONE_GO_AI_BG_URL/);
+  assert.doesNotMatch(script, /ONE_GO_BG_DRIVE_PATH/);
+  assert.doesNotMatch(script, /ai_selected_bg/);
+  assert.doesNotMatch(script, /should_not_appear\.mp4/);
+  assert.doesNotMatch(script, /https:\/\/example\.com\/stock_bg\.mp4/);
+});
+
+

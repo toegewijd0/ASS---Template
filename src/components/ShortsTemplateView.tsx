@@ -38,6 +38,7 @@ import {
   getCachedDriveToken,
   listDriveFontFiles,
   listDriveVisualMediaFiles,
+  resolveDriveFileColabPath,
   signInToGoogleDrive,
 } from '../utils/googleDrive';
 import {
@@ -55,6 +56,7 @@ import {
   buildStyleCacheFilename,
   DEFAULT_WINDOWS_BAT_FILENAME,
   DEFAULT_WINDOWS_PY_FILENAME,
+  generateColabOneGoEngine,
   generateColabRenderEngine,
   generateWindowsLauncherBat,
   generateWindowsRenderEngine,
@@ -109,13 +111,20 @@ interface ShortsTemplateViewProps {
   onSeek: (timeSec: number) => void;
   onTemplateChange: (patch: Partial<ShortsTemplateConfig>) => void;
   onResetTemplate: () => void;
-  onExtractAudioFromVideo: (file: File) => void;
+  onExtractAudioFromVideo: (file: File, preSavedPath?: string) => void;
   onDownloadShortsEqAss: () => void;
   getShortsEqAssText: (durationSec?: number) => string;
   onOpenColabTab: () => void;
 }
 
-type ExportScriptTab = 'windows-python' | 'launcher-bat' | 'colab-python' | 'face-track' | 'ffmpeg' | 'prompt';
+type ExportScriptTab =
+  | 'windows-python'
+  | 'launcher-bat'
+  | 'colab-python'
+  | 'colab-one-go'
+  | 'face-track'
+  | 'ffmpeg'
+  | 'prompt';
 
 function formatShortDur(sec: number): string {
   const safe = Math.max(0, sec);
@@ -173,6 +182,115 @@ export function ShortsTemplateView({
   const [faceTrack, setFaceTrack] = useState<ParsedFaceTrack | null>(null);
   const [jsonError, setJsonError] = useState<string | null>(null);
   const [syncVideoAudio, setSyncVideoAudio] = useState(true);
+
+  // VK.com-style lightweight timeline thumbnail strip (server-cached small JPEGs)
+  const [timelineThumbs, setTimelineThumbs] = useState<Array<{ timeSec: number; url: string }>>([]);
+  const [thumbsLoading, setThumbsLoading] = useState(false);
+  const [thumbsError, setThumbsError] = useState<string | null>(null);
+
+  const loadVideoThumbnails = useCallback(async (savedPath: string) => {
+    setThumbsLoading(true);
+    setThumbsError(null);
+    setTimelineThumbs([]);
+    try {
+      const resp = await fetch(`/api/video-thumbnails?path=${encodeURIComponent(savedPath)}&count=12`);
+      const data = (await resp.json().catch(() => null)) as {
+        thumbs?: Array<{ timeSec: number; url: string }>;
+        duration?: number;
+        width?: number;
+        height?: number;
+        error?: string;
+      } | null;
+      if (!resp.ok || !data) {
+        setThumbsError(data?.error || 'Thumbnails unavailable.');
+        return;
+      }
+      if (Array.isArray(data.thumbs)) {
+        setTimelineThumbs(data.thumbs);
+      }
+      if (data.width && data.height) {
+        setMainMeta((prev) => ({
+          width: prev?.width || data.width!,
+          height: prev?.height || data.height!,
+          duration: prev?.duration || data.duration || undefined,
+        }));
+      }
+    } catch {
+      setThumbsError('Could not load timeline thumbnails.');
+    } finally {
+      setThumbsLoading(false);
+    }
+  }, []);
+
+  const applyServerStreamedMedia = useCallback(
+    (
+      slot: 'bg' | 'main',
+      info: {
+        savedPath: string;
+        filename: string;
+        mime: string;
+        width?: number;
+        height?: number;
+        duration?: number;
+        sizeBytes?: number;
+      },
+      sourceLabel: string,
+    ) => {
+      const isVideo =
+        info.mime.startsWith('video/') ||
+        /\.(mp4|mov|webm|mkv|m4v|avi|flv|wmv|ts|mts|m2ts|mpg|mpeg|3gp|ogv)$/i.test(info.filename);
+      const streamUrl = `/api/media-stream?path=${encodeURIComponent(info.savedPath)}`;
+      const handle: MediaSourceHandle = {
+        type: isVideo ? 'video' : 'image',
+        url: streamUrl,
+        name: info.filename,
+        streamPath: info.savedPath,
+      };
+      const sizeMb = info.sizeBytes ? ` · ${(info.sizeBytes / (1024 * 1024)).toFixed(1)} MB on server` : '';
+      setSavedMediaPaths((prev) => ({ ...prev, [slot]: info.savedPath }));
+      setSlotNotice((prev) => ({
+        ...prev,
+        [slot]: `Streaming from ${sourceLabel} in small chunks${sizeMb} (not downloaded to browser).`,
+      }));
+      const dims: MediaDimensions | null =
+        info.width && info.height
+          ? { width: info.width, height: info.height, duration: info.duration || undefined }
+          : null;
+      if (slot === 'bg') {
+        setSelectedAiBgInfo(null);
+        setBgMeta(dims);
+        setBgMedia(handle);
+        onTemplateChange({ bgMode: 'custom' });
+      } else {
+        setMainMeta(dims);
+        setMainMedia(handle);
+        setMainUploadPct(null);
+        setMainUploadText(null);
+        if (dims?.duration && Number.isFinite(dims.duration) && dims.duration > 0) {
+          setRenderDuration((prev) => (prev === 12 ? Math.min(60, Math.max(1, Math.round(dims.duration!))) : prev));
+        }
+        if (facePollTimerRef.current !== null) {
+          window.clearTimeout(facePollTimerRef.current);
+          facePollTimerRef.current = null;
+        }
+        setFaceJobPercent(null);
+        setFaceJobLogs([]);
+        setFaceJsonError(null);
+        setFaceJsonStatus(null);
+        if (isVideo) {
+          void loadVideoThumbnails(info.savedPath);
+          if (syncVideoAudio) {
+            // Trigger server-side ffmpeg -vn -c:a copy with zero browser video upload/download
+            onExtractAudioFromVideo(new File([], info.filename, { type: info.mime || 'video/mp4' }), info.savedPath);
+          }
+        } else {
+          setTimelineThumbs([]);
+          setThumbsError(null);
+        }
+      }
+    },
+    [loadVideoThumbnails, onExtractAudioFromVideo, onTemplateChange, syncVideoAudio],
+  );
 
   // Preview PNG Modal state
   const [previewModal, setPreviewModal] = useState<{
@@ -262,6 +380,13 @@ export function ShortsTemplateView({
     BUILT_IN_SUBTITLE_STYLES[0].id,
   );
   const [includeSubtitles, setIncludeSubtitles] = useState(false);
+  const [rtlCorrectionAllLines, setRtlCorrectionAllLines] = useState<boolean>(() => {
+    try {
+      return window.localStorage.getItem('ass_eq_rtl_correction_v1') === '1';
+    } catch {
+      return false;
+    }
+  });
   const [srtText, setSrtText] = useState('');
   const [srtError, setSrtError] = useState<string | null>(null);
   const [finalizedSubInfo, setFinalizedSubInfo] = useState<FinalizedSubtitleInfo | null>(null);
@@ -270,6 +395,42 @@ export function ShortsTemplateView({
   const [isGeneratingGeminiSrt, setIsGeneratingGeminiSrt] = useState(false);
   const [geminiSrtStatus, setGeminiSrtStatus] = useState<string | null>(null);
   const [geminiSrtError, setGeminiSrtError] = useState<string | null>(null);
+  // Update #5: Snapped speaker reference thumbnail preview
+  const [speakerRefThumbUrl, setSpeakerRefThumbUrl] = useState<string | null>(null);
+  // Update #6: Drive Colab paths, selected AI background URL, Face-Track JSON builder, XY/Zoom sample & ONE-GO overlay snapshot
+  const [drivePaths, setDrivePaths] = useState<{ main?: string; mainId?: string; bg?: string; bgId?: string }>({});
+  const [selectedAiBgInfo, setSelectedAiBgInfo] = useState<{
+    url: string;
+    provider: string;
+    kind: 'video' | 'image';
+    title: string;
+  } | null>(null);
+  const [rawFaceJsonText, setRawFaceJsonText] = useState<string | null>(null);
+  const [isCreatingFaceJson, setIsCreatingFaceJson] = useState(false);
+  const [faceJsonStatus, setFaceJsonStatus] = useState<string | null>(null);
+  const [faceJsonError, setFaceJsonError] = useState<string | null>(null);
+  const [faceJsonSavedPath, setFaceJsonSavedPath] = useState<string | null>(null);
+  const [faceJobPercent, setFaceJobPercent] = useState<number | null>(null);
+  const [faceJobLogs, setFaceJobLogs] = useState<string[]>([]);
+  const facePollTimerRef = useRef<number | null>(null);
+  const [mainUploadPct, setMainUploadPct] = useState<number | null>(null);
+  const [mainUploadText, setMainUploadText] = useState<string | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (facePollTimerRef.current !== null) {
+        window.clearTimeout(facePollTimerRef.current);
+        facePollTimerRef.current = null;
+      }
+    };
+  }, []);
+  const [sampleFraming, setSampleFraming] = useState<{
+    offsetX: number;
+    offsetY: number;
+    zoom: number;
+    headroomBias: number;
+  } | null>(null);
+  const [oneGoOverlayDataUrl, setOneGoOverlayDataUrl] = useState<string | null>(null);
 
   // Whole-video style blueprints (built-in + localStorage + ./video_styles/)
   const [customVideoStyles, setCustomVideoStyles] = useState<VideoStyleBlueprint[]>(() => {
@@ -345,6 +506,8 @@ export function ShortsTemplateView({
     faceTrack: ParsedFaceTrack | null;
     bgMusicName?: string;
     bgMusicSavedPath?: string;
+    mainDriveColabPath?: string;
+    bgDriveColabPath?: string;
   }
   interface StudioProject {
     id: string;
@@ -398,8 +561,10 @@ export function ShortsTemplateView({
       faceTrack,
       bgMusicName: bgMusic?.name,
       bgMusicSavedPath: bgMusic?.savedPath,
+      mainDriveColabPath: drivePaths.main,
+      bgDriveColabPath: drivePaths.bg,
     }),
-    [template, savedMediaPaths, bgMedia, mainMedia, srtText, activeSubtitleStyleId, finalizedSubInfo, includeSubtitles, burnMode, faceTrack, bgMusic],
+    [template, savedMediaPaths, bgMedia, mainMedia, srtText, activeSubtitleStyleId, finalizedSubInfo, includeSubtitles, burnMode, faceTrack, bgMusic, drivePaths.main, drivePaths.bg],
   );
 
   const applySnapshot = useCallback(
@@ -419,6 +584,13 @@ export function ShortsTemplateView({
           ? { name: snap.bgMusicName, savedPath: snap.bgMusicSavedPath, file: undefined }
           : null,
       );
+      if (snap.mainDriveColabPath || snap.bgDriveColabPath) {
+        setDrivePaths((prev) => ({
+          ...prev,
+          main: snap.mainDriveColabPath ?? prev.main,
+          bg: snap.bgDriveColabPath ?? prev.bg,
+        }));
+      }
     },
     [onTemplateChange],
   );
@@ -593,19 +765,63 @@ export function ShortsTemplateView({
     };
   }, [applyFontsPayload]);
 
-  // Sync saved uploaded .ass styles from disk (./styles/saved_styles.json) merged with localStorage
+  // Sync saved uploaded .ass styles with permanent root style bank (./styles/)
   useEffect(() => {
     let active = true;
     fetch('/api/subtitle-styles')
       .then((r) => (r.ok ? r.json() : null))
-      .then((data: { styles?: SubtitleStyleTemplate[] } | null) => {
-        if (!active || !Array.isArray(data?.styles) || data.styles.length === 0) return;
-        setCustomSubtitleStyles((prev) => {
-          const map = new Map<string, SubtitleStyleTemplate>();
-          for (const s of prev) map.set(s.id, s);
-          for (const s of data.styles!) map.set(s.id, s);
-          return Array.from(map.values());
-        });
+      .then(async (data: { styles?: SubtitleStyleTemplate[] } | null) => {
+        if (!active) return;
+        const serverStyles = Array.isArray(data?.styles) ? data.styles : [];
+        // Read any legacy localStorage-only styles and migrate them permanently into ./styles/
+        let localStyles: SubtitleStyleTemplate[] = [];
+        try {
+          const raw = window.localStorage.getItem('ass_eq_subtitle_styles_v1');
+          localStyles = raw ? (JSON.parse(raw) as SubtitleStyleTemplate[]) : [];
+        } catch {
+          localStyles = [];
+        }
+        const serverIds = new Set(serverStyles.map((s) => s.id));
+        const serverKeys = new Set(
+          serverStyles.map((s) => `${s.name.trim().toLowerCase()}::${s.styleName.trim().toLowerCase()}`),
+        );
+        const missingLocal = localStyles.filter(
+          (s) =>
+            s &&
+            typeof s.id === 'string' &&
+            typeof s.styleName === 'string' &&
+            !serverIds.has(s.id) &&
+            !serverKeys.has(`${String(s.name || '').trim().toLowerCase()}::${s.styleName.trim().toLowerCase()}`),
+        );
+        let merged = serverStyles;
+        if (missingLocal.length > 0) {
+          for (const legacy of missingLocal) {
+            try {
+              const resp = await fetch('/api/subtitle-styles', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ style: legacy }),
+              });
+              if (resp.ok) {
+                const payload = (await resp.json()) as { styles?: SubtitleStyleTemplate[] };
+                if (Array.isArray(payload.styles)) merged = payload.styles;
+              }
+            } catch {
+              // keep in local state if server temporarily unreachable
+            }
+          }
+        }
+        if (!active) return;
+        const byId = new Map<string, SubtitleStyleTemplate>();
+        for (const s of merged) byId.set(s.id, { ...s, isBuiltIn: false });
+        for (const s of missingLocal) {
+          const key = `${String(s.name || '').trim().toLowerCase()}::${s.styleName.trim().toLowerCase()}`;
+          const exists = Array.from(byId.values()).some(
+            (x) => x.id === s.id || `${x.name.trim().toLowerCase()}::${x.styleName.trim().toLowerCase()}` === key,
+          );
+          if (!exists) byId.set(s.id, { ...s, isBuiltIn: false });
+        }
+        setCustomSubtitleStyles(Array.from(byId.values()));
       })
       .catch(() => undefined);
     return () => {
@@ -620,6 +836,14 @@ export function ShortsTemplateView({
       // ignore storage quota failures
     }
   }, [customSubtitleStyles]);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem('ass_eq_rtl_correction_v1', rtlCorrectionAllLines ? '1' : '0');
+    } catch {
+      // ignore storage quota failures
+    }
+  }, [rtlCorrectionAllLines]);
 
   // Sync saved whole-video style blueprints from disk (./video_styles/)
   useEffect(() => {
@@ -752,22 +976,50 @@ export function ShortsTemplateView({
   }, []);
 
   const saveMediaFileToTemp = useCallback(
-    async (slot: 'bg' | 'main', file: File, projectId?: string | null): Promise<string | null> => {
-      try {
-        const form = new FormData();
-        form.append('media', file, file.name);
-        if (projectId) form.append('projectId', projectId);
-        const resp = await fetch('/api/save-temp-media', { method: 'POST', body: form });
-        if (!resp.ok) return null;
-        const data = (await resp.json()) as { savedPath?: string };
-        if (data.savedPath) {
-          setSavedMediaPaths((prev) => ({ ...prev, [slot]: data.savedPath }));
-          return data.savedPath;
+    async (
+      slot: 'bg' | 'main',
+      file: File,
+      projectId?: string | null,
+      onProgress?: (pct: number, loadedBytes: number, totalBytes: number) => void,
+    ): Promise<string | null> => {
+      return await new Promise<string | null>((resolve) => {
+        try {
+          const form = new FormData();
+          form.append('media', file, file.name);
+          if (projectId) form.append('projectId', projectId);
+          const xhr = new XMLHttpRequest();
+          xhr.open('POST', '/api/save-temp-media', true);
+          xhr.timeout = 240000;
+          xhr.upload.onprogress = (evt) => {
+            if (!onProgress) return;
+            const total = evt.lengthComputable && evt.total > 0 ? evt.total : file.size || 1;
+            const pct = Math.min(100, Math.round((evt.loaded / total) * 100));
+            onProgress(pct, evt.loaded, total);
+          };
+          xhr.onload = () => {
+            if (xhr.status < 200 || xhr.status >= 300) {
+              resolve(null);
+              return;
+            }
+            try {
+              const data = JSON.parse(xhr.responseText || '{}') as { savedPath?: string };
+              if (data.savedPath) {
+                setSavedMediaPaths((prev) => ({ ...prev, [slot]: data.savedPath }));
+                resolve(data.savedPath);
+              } else {
+                resolve(null);
+              }
+            } catch {
+              resolve(null);
+            }
+          };
+          xhr.onerror = () => resolve(null);
+          xhr.ontimeout = () => resolve(null);
+          xhr.send(form);
+        } catch {
+          resolve(null);
         }
-        return null;
-      } catch {
-        return null;
-      }
+      });
     },
     [],
   );
@@ -801,31 +1053,86 @@ export function ShortsTemplateView({
     } else {
       setMainMeta(null);
       setMainMedia(handle);
-      if (isVideo && syncVideoAudio) {
-        onExtractAudioFromVideo(file);
+      setMainUploadPct(null);
+      setMainUploadText(null);
+      // Reset stale face-track job output when switching videos
+      if (facePollTimerRef.current !== null) {
+        window.clearTimeout(facePollTimerRef.current);
+        facePollTimerRef.current = null;
       }
+      setFaceJobPercent(null);
+      setFaceJobLogs([]);
+      setFaceJsonError(null);
+      setFaceJsonStatus(null);
     }
-    if (!opts?.preSavedPath) {
-      // Name the temp project folder after the folder containing the main video file
-      // (falls back to sanitized filename stem when no directory path is available).
-      const relPath = (file as File & { webkitRelativePath?: string }).webkitRelativePath || '';
-      const folderId =
-        slot === 'main' ? deriveProjectIdFromMainVideo(relPath || opts?.preSavedPath, file.name) : undefined;
-      const ensureProject =
-        slot === 'main' && !activeProjectId
-          ? createProject({ name: folderId || file.name.replace(/\.[^.]+$/, ''), id: folderId })
-          : Promise.resolve<string | null>(activeProjectId);
-      void ensureProject
-        .then((pid) => saveMediaFileToTemp(slot, file, pid ?? undefined))
-        .then((savedPath) => {
-          if (savedPath) {
-            setSlotNotice((prev) => ({
-              ...prev,
-              [slot]: `Saved for Python render: ${savedPath}`,
-            }));
+
+    if (opts?.preSavedPath) {
+      if (slot === 'main' && isVideo && syncVideoAudio) {
+        onExtractAudioFromVideo(file, opts.preSavedPath);
+      }
+      return;
+    }
+
+    // Upload ONCE to temp project folder (avoid parallel double-upload stalling the proxy),
+    // then trigger fast server-side ffmpeg -vn -c:a copy on the saved path.
+    const relPath = (file as File & { webkitRelativePath?: string }).webkitRelativePath || '';
+    const folderId =
+      slot === 'main' ? deriveProjectIdFromMainVideo(relPath || opts?.preSavedPath, file.name) : undefined;
+    const ensureProject =
+      slot === 'main' && !activeProjectId
+        ? createProject({ name: folderId || file.name.replace(/\.[^.]+$/, ''), id: folderId })
+        : Promise.resolve<string | null>(activeProjectId);
+
+    const sizeMb = (file.size / (1024 * 1024)).toFixed(1);
+    if (slot === 'main') {
+      setMainUploadPct(0);
+      setMainUploadText(`Uploading "${file.name}" once (${sizeMb} MB)…`);
+      setSlotNotice((prev) => ({ ...prev, main: `Uploading once (${sizeMb} MB) for audio & render…` }));
+    }
+
+    void ensureProject
+      .then((pid) =>
+        saveMediaFileToTemp(
+          slot,
+          file,
+          pid ?? undefined,
+          slot === 'main'
+            ? (pct, loadedBytes, totalBytes) => {
+                const lMb = (loadedBytes / (1024 * 1024)).toFixed(1);
+                const tMb = (totalBytes / (1024 * 1024)).toFixed(1);
+                setMainUploadPct(pct);
+                setMainUploadText(
+                  pct < 100
+                    ? `Uploading "${file.name}": ${pct}% (${lMb} / ${tMb} MB)`
+                    : `Saving "${file.name}" on server…`,
+                );
+              }
+            : undefined,
+        ),
+      )
+      .then((savedPath) => {
+        if (slot === 'main') {
+          setMainUploadPct(null);
+          setMainUploadText(null);
+        }
+        if (savedPath) {
+          setSlotNotice((prev) => ({
+            ...prev,
+            [slot]: `Saved for Python render: ${savedPath}`,
+          }));
+          if (slot === 'main' && isVideo) {
+            void loadVideoThumbnails(savedPath);
           }
-        });
-    }
+        } else if (slot === 'main') {
+          setSlotNotice((prev) => ({
+            ...prev,
+            main: 'Server upload did not complete — retrying audio extraction directly.',
+          }));
+        }
+        if (slot === 'main' && isVideo && syncVideoAudio) {
+          onExtractAudioFromVideo(file, savedPath ?? undefined);
+        }
+      });
   };
 
   const handleFetchMediaFromUrl = async () => {
@@ -838,23 +1145,46 @@ export function ShortsTemplateView({
     }
     setMediaUrlModal((prev) => (prev ? { ...prev, loading: true, error: null } : null));
     try {
-      const resp = await fetch('/api/fetch-media-url', {
+      const resp = await fetch('/api/fetch-media-url?metaOnly=1', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ url: targetUrl, slot }),
+        body: JSON.stringify({
+          url: targetUrl,
+          slot,
+          projectId: activeProjectId ?? undefined,
+        }),
       });
-      if (!resp.ok) {
-        const errPayload = await resp.json().catch(() => ({ error: 'Could not download media from URL.' }));
-        throw new Error(errPayload.error || `Request failed (HTTP ${resp.status}).`);
+      const payload = (await resp.json().catch(() => null)) as {
+        ok?: boolean;
+        savedPath?: string;
+        filename?: string;
+        mime?: string;
+        width?: number;
+        height?: number;
+        duration?: number;
+        sizeBytes?: number;
+        error?: string;
+      } | null;
+      if (!resp.ok || !payload?.savedPath) {
+        throw new Error(payload?.error || `Request failed (HTTP ${resp.status}).`);
       }
-      const savedPath = resp.headers.get('X-Saved-Media-Path') || undefined;
-      const filename = resp.headers.get('X-Media-Filename') || `${slot}_remote_media.mp4`;
-      const mime = resp.headers.get('X-Media-Mime') || resp.headers.get('Content-Type') || 'video/mp4';
-      const blob = await resp.blob();
-      const file = new File([blob], filename, { type: mime });
       setMediaUrlModal(null);
-      handleSelectMedia(slot, file, { preSavedPath: savedPath });
-      showToast(`Loaded "${filename}" into ${slot === 'bg' ? 'background' : 'main frame'} slot.`);
+      applyServerStreamedMedia(
+        slot,
+        {
+          savedPath: payload.savedPath,
+          filename: payload.filename || `${slot}_remote_media.mp4`,
+          mime: payload.mime || 'video/mp4',
+          width: payload.width,
+          height: payload.height,
+          duration: payload.duration,
+          sizeBytes: payload.sizeBytes,
+        },
+        'server URL cache',
+      );
+      showToast(
+        `Saved "${payload.filename || 'media'}" on server only — streaming preview in small chunks.`,
+      );
     } catch (err) {
       setMediaUrlModal((prev) =>
         prev
@@ -915,19 +1245,67 @@ export function ShortsTemplateView({
   const handleImportDriveMedia = async (item: DriveMediaFile) => {
     if (!driveMediaModal) return;
     const slot = driveMediaModal.slot;
+    const token = driveMediaModal.token;
     setDriveMediaModal((prev) => (prev ? { ...prev, downloadingId: item.id, error: null } : null));
     try {
-      const file = await downloadDriveFileAsBlobFile(driveMediaModal.token, item);
+      const [importResp, colabPath] = await Promise.all([
+        fetch('/api/import-drive-media', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({
+            fileId: item.id,
+            name: item.name,
+            mimeType: item.mimeType,
+            slot,
+            projectId: activeProjectId ?? undefined,
+          }),
+        }),
+        resolveDriveFileColabPath(token, item.id, item.name).catch(() => `/content/drive/MyDrive/${item.name}`),
+      ]);
+      const payload = (await importResp.json().catch(() => null)) as {
+        ok?: boolean;
+        savedPath?: string;
+        filename?: string;
+        mime?: string;
+        width?: number;
+        height?: number;
+        duration?: number;
+        sizeBytes?: number;
+        error?: string;
+      } | null;
+      if (!importResp.ok || !payload?.savedPath) {
+        throw new Error(payload?.error || `Drive import failed (HTTP ${importResp.status}).`);
+      }
       setDriveMediaModal(null);
-      handleSelectMedia(slot, file);
-      showToast(`Imported "${item.name}" from Google Drive into ${slot === 'bg' ? 'background' : 'main frame'}.`);
+      setDrivePaths((prev) =>
+        slot === 'main'
+          ? { ...prev, main: colabPath, mainId: item.id }
+          : { ...prev, bg: colabPath, bgId: item.id },
+      );
+      applyServerStreamedMedia(
+        slot,
+        {
+          savedPath: payload.savedPath,
+          filename: payload.filename || item.name,
+          mime: payload.mime || item.mimeType || 'video/mp4',
+          width: payload.width,
+          height: payload.height,
+          duration: payload.duration,
+          sizeBytes: payload.sizeBytes,
+        },
+        'Google Drive (server cache)',
+      );
+      showToast(`Imported "${item.name}" to server (${colabPath}) — streaming preview in chunks.`);
     } catch (err) {
       setDriveMediaModal((prev) =>
         prev
           ? {
               ...prev,
               downloadingId: null,
-              error: err instanceof Error ? err.message : 'Failed to download file from Drive.',
+              error: err instanceof Error ? err.message : 'Failed to import file from Google Drive.',
             }
           : null,
       );
@@ -959,13 +1337,19 @@ export function ShortsTemplateView({
   const handleUploadFaceJson = async (file: File | undefined) => {
     if (!file) return;
     setJsonError(null);
+    setFaceJsonError(null);
     try {
       const text = await file.text();
       const parsed = parseGeneralDataJson(text, file.name);
       setFaceTrack(parsed);
+      setRawFaceJsonText(text);
+      setFaceJsonSavedPath(null);
+      setFaceJsonStatus(`Loaded "${file.name}" (${parsed.targets.length} scene(s)).`);
       onTemplateChange({ videoFrameMode: 'auto-face' });
     } catch (err) {
-      setJsonError(err instanceof Error ? err.message : 'Invalid JSON file.');
+      const msg = err instanceof Error ? err.message : 'Invalid JSON file.';
+      setJsonError(msg);
+      setFaceJsonError(msg);
     }
   };
 
@@ -982,6 +1366,8 @@ export function ShortsTemplateView({
         const parsed = parseGeneralDataJson(data.content, data.filename);
         if (!cancelled) {
           setFaceTrack(parsed);
+          setRawFaceJsonText(data.content);
+          setFaceJsonSavedPath(`temp_projects/${activeProjectId}/${data.filename}`);
           showToast(
             data.count && data.count > 1
               ? `Auto-loaded "${data.filename}" (randomly picked from ${data.count} JSON files in temp_projects/${activeProjectId}).`
@@ -1049,7 +1435,7 @@ export function ShortsTemplateView({
       const hasEq = template.showEqualizer && includeAssInRender;
       const hasSub = includeSubtitles && subtitleAssResult.cueCount > 0;
       if (hasEq && hasSub) {
-        form.append('assText', mergedAssText);
+        form.append('assText', computeMergedAssText());
       } else if (hasEq) {
         form.append('assText', getShortsEqAssText(effectiveDuration));
       } else if (hasSub) {
@@ -1113,11 +1499,13 @@ export function ShortsTemplateView({
         playResX: template.width,
         playResY: template.height,
         layer: Math.max(10, eqConfig.layer + 10),
+        rtlCorrectionAllLines,
       }),
-    [srtText, activeSubtitleStyle, template.width, template.height, eqConfig.layer],
+    [srtText, activeSubtitleStyle, template.width, template.height, eqConfig.layer, rtlCorrectionAllLines],
   );
 
-  const mergedAssText = useMemo(() => {
+  // Lazy on-demand EQ+Subtitle merge — never rebuilds multi-MB EQ .ass on UI slider/playback ticks.
+  const computeMergedAssText = useCallback(() => {
     const eqAss = getShortsEqAssText(effectiveDuration);
     if (subtitleAssResult.cueCount === 0) return eqAss;
     return mergeAssDocuments({
@@ -1126,7 +1514,6 @@ export function ShortsTemplateView({
       playResX: template.width,
       playResY: template.height,
     });
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [getShortsEqAssText, subtitleAssResult, template.width, template.height, effectiveDuration]);
 
   const progressRatio = effectiveDuration > 0 ? Math.max(0, Math.min(1, currentTime / effectiveDuration)) : 0;
@@ -1175,13 +1562,21 @@ export function ShortsTemplateView({
     template,
   ]);
 
+  // Real audio must finish extracting/decoding before baking .ass files into ONE-GO Colab.
+  // When undone, ONE-GO embeds ZERO .ass files and lets Colab generate EQ.ass automatically.
+  const hasRealAudio =
+    !isDecoding &&
+    mainUploadPct === null &&
+    audioSummary.sourceMethod !== 'demo' &&
+    audioSummary.duration > 0;
+
   const exportMeta = useMemo<ShortsExportMeta>(
     () => ({
       appRoot,
       fontsDir: fontsDir || undefined,
-      bgFilename: bgMedia?.name,
-      bgIsVideo: bgMedia?.type === 'video',
-      savedBgPath: savedMediaPaths.bg,
+      bgFilename: template.bgMode === 'none' ? undefined : bgMedia?.name,
+      bgIsVideo: template.bgMode === 'none' ? false : bgMedia?.type === 'video',
+      savedBgPath: template.bgMode === 'none' ? undefined : savedMediaPaths.bg,
       mainFilename: mainMedia?.name,
       mainIsVideo: mainMedia?.type === 'video',
       savedMainPath: savedMediaPaths.main,
@@ -1207,6 +1602,39 @@ export function ShortsTemplateView({
       assBurnMode: burnMode,
       includeColabFramingParams: showColabFraming,
       includeColabAudioParams: showColabAudio,
+      rtlCorrectionAllLines,
+      useExistingSrt: template.useExistingSrt,
+      spellCheckSrtWithGemini: template.spellCheckSrtWithGemini,
+      aiBgProvider: template.bgMode === 'none' ? undefined : template.aiBgProvider,
+      autoFaceEngine: template.autoFaceEngine,
+      speakerRefFrameTimeSec: template.speakerRefFrameTimeSec,
+      mainDriveColabPath: drivePaths.main,
+      mainDriveFileId: drivePaths.mainId,
+      bgDriveColabPath: template.bgMode === 'none' ? undefined : drivePaths.bg,
+      bgDriveFileId: template.bgMode === 'none' ? undefined : drivePaths.bgId,
+      aiBgDirectUrl: template.bgMode === 'none' ? undefined : selectedAiBgInfo?.url,
+      aiBgSelectedProvider: template.bgMode === 'none' ? undefined : selectedAiBgInfo?.provider,
+      aiBgSelectedKind: template.bgMode === 'none' ? undefined : selectedAiBgInfo?.kind,
+      aiBgSelectedTitle: template.bgMode === 'none' ? undefined : selectedAiBgInfo?.title,
+      // Never bake multi-MB EQ .ass or merged .ass into the pasted ONE-GO Colab snippet.
+      // Colab generates EQ.ass natively from ONE_GO_MAIN_DRIVE_PATH in seconds, keeping the snippet ~150-350 KB.
+      embeddedEqAssText: undefined,
+      embeddedSubtitleAssText:
+        hasRealAudio &&
+        includeSubtitles &&
+        subtitleAssResult.cueCount > 0 &&
+        subtitleAssResult.fullAss.length <= 512 * 1024
+          ? subtitleAssResult.fullAss
+          : undefined,
+      embeddedMergedAssText: undefined,
+      embeddedFaceJsonText: rawFaceJsonText ?? undefined,
+      embeddedOverlayPngDataUrl: oneGoOverlayDataUrl ?? undefined,
+      sampleFraming: sampleFraming ?? {
+        offsetX: template.videoOffsetX,
+        offsetY: template.videoOffsetY,
+        zoom: template.videoZoom,
+        headroomBias: template.faceHeadroomBias,
+      },
       activeSubtitleStyle: activeSubtitleStyle
         ? {
             id: activeSubtitleStyle.id,
@@ -1234,11 +1662,21 @@ export function ShortsTemplateView({
       audioSummary.name,
       renderDuration,
       template.mainDurationSec,
+      template.bgMode,
+      template.useExistingSrt,
+      template.spellCheckSrtWithGemini,
+      template.aiBgProvider,
+      template.autoFaceEngine,
+      template.speakerRefFrameTimeSec,
+      template.videoOffsetX,
+      template.videoOffsetY,
+      template.videoZoom,
+      template.faceHeadroomBias,
       faceTrack,
       recordedFaceTrack,
       includeAssInRender,
       includeSubtitles,
-      subtitleAssResult.cueCount,
+      subtitleAssResult,
       eqAssFilename,
       activeCustomMotionStyle,
       formatSlug,
@@ -1246,58 +1684,67 @@ export function ShortsTemplateView({
       activeProjectId,
       bgMusic,
       burnMode,
+      burnSubtitlesSelected,
       showColabFraming,
       showColabAudio,
+      rtlCorrectionAllLines,
       activeSubtitleStyle,
+      drivePaths,
+      selectedAiBgInfo,
+      rawFaceJsonText,
+      oneGoOverlayDataUrl,
+      sampleFraming,
+      hasRealAudio,
     ],
   );
 
-  const windowsEngineCode = useMemo(
-    () => generateWindowsRenderEngine(eqConfig, template, exportMeta),
-    [eqConfig, template, exportMeta],
-  );
-  const launcherBatCode = useMemo(
-    () => generateWindowsLauncherBat(DEFAULT_WINDOWS_PY_FILENAME, appRoot),
-    [appRoot],
-  );
-  const colabEngineCode = useMemo(
-    () => generateColabRenderEngine(eqConfig, template, exportMeta),
-    [eqConfig, template, exportMeta],
-  );
-  const ffmpegCmd = useMemo(
-    () => generateShortsFfmpegCommand(eqConfig, template, exportMeta, shellMode),
-    [eqConfig, template, exportMeta, shellMode],
-  );
-  const aiPromptText = useMemo(
-    () => generateShortsAiPrompt(eqConfig, template, exportMeta),
-    [eqConfig, template, exportMeta],
-  );
-
-  const faceTrackEngineCode = useMemo(() => {
-    if (!recordedFaceTrack) {
-      return `# ASS EQ Studio — Face-Track Engine (face_track_engine.py)\n# Load a general_data.json file inside Layout -> Auto Face (or the Face Track button)\n# to record per-scene face coordinates, adaptive scale-matched zoom, and exact crop rectangles.\n`;
+  // Lazy script generation: only build the currently visible tab when Render Code Zone is open.
+  const activeScriptText = useMemo(() => {
+    if (!zoneOpen) return '';
+    switch (scriptTab) {
+      case 'windows-python':
+        return generateWindowsRenderEngine(eqConfig, template, exportMeta);
+      case 'launcher-bat':
+        return generateWindowsLauncherBat(DEFAULT_WINDOWS_PY_FILENAME, appRoot);
+      case 'colab-python':
+        return generateColabRenderEngine(eqConfig, template, exportMeta);
+      case 'colab-one-go':
+        return generateColabOneGoEngine(eqConfig, template, exportMeta);
+      case 'face-track':
+        if (!recordedFaceTrack) {
+          return `# ASS EQ Studio — Face-Track Engine (face_track_engine.py)\n# Load a general_data.json file inside Face tab (or click Create Face Track JSON)\n# to record per-scene face coordinates, adaptive scale-matched zoom, and exact crop rectangles.\n`;
+        }
+        return generateFaceTrackEngineSnippet(recordedFaceTrack, {
+          inputVideo: mainMedia?.name || 'main_video.mp4',
+          outputVideo: `${formatSlug}_face_tracked.mp4`,
+          fps: template.fps,
+          preset: template.mainPreset,
+          crf: template.mainCrf,
+        });
+      case 'ffmpeg':
+        return generateShortsFfmpegCommand(eqConfig, template, exportMeta, shellMode);
+      default:
+        return generateShortsAiPrompt(eqConfig, template, exportMeta);
     }
-    return generateFaceTrackEngineSnippet(recordedFaceTrack, {
-      inputVideo: mainMedia?.name || 'main_video.mp4',
-      outputVideo: `${formatSlug}_face_tracked.mp4`,
-      fps: template.fps,
-      preset: template.mainPreset,
-      crf: template.mainCrf,
-    });
-  }, [recordedFaceTrack, mainMedia?.name, formatSlug, template.fps, template.mainPreset, template.mainCrf]);
+  }, [
+    zoneOpen,
+    scriptTab,
+    eqConfig,
+    template,
+    exportMeta,
+    appRoot,
+    recordedFaceTrack,
+    mainMedia?.name,
+    formatSlug,
+    shellMode,
+  ]);
 
-  const activeScriptText =
-    scriptTab === 'windows-python'
-      ? windowsEngineCode
-      : scriptTab === 'launcher-bat'
-        ? launcherBatCode
-        : scriptTab === 'colab-python'
-          ? colabEngineCode
-          : scriptTab === 'face-track'
-            ? faceTrackEngineCode
-            : scriptTab === 'ffmpeg'
-              ? ffmpegCmd
-              : aiPromptText;
+  const activeScriptSizeLabel = useMemo(() => {
+    if (!activeScriptText) return '';
+    const bytes = activeScriptText.length;
+    if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+    return `${Math.max(1, Math.round(bytes / 1024))} KB`;
+  }, [activeScriptText]);
 
   const saveFileToTemp = useCallback(
     async (
@@ -1323,21 +1770,46 @@ export function ShortsTemplateView({
     try {
       const text = await file.text();
       const parsed = parseAssStyleTemplate(text, file.name);
-      setCustomSubtitleStyles((prev) => [...prev, parsed]);
-      setActiveSubtitleStyleId(parsed.id);
-      setIncludeSubtitles(true);
-      setFinalizedSubInfo(null);
-      setFinalizedAssText(null);
-      // Persist full .ass template (including code/template comments) to ./styles/
-      fetch('/api/subtitle-styles', {
+      // Persist permanently into the app's root style bank (./styles/<id>.ass + saved_styles.json)
+      const resp = await fetch('/api/subtitle-styles', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ style: parsed }),
-      }).catch(() => undefined);
+      });
+      const payload = (await resp.json().catch(() => ({}))) as {
+        error?: string;
+        style?: SubtitleStyleTemplate;
+        styles?: SubtitleStyleTemplate[];
+        savedAssPath?: string | null;
+      };
+      if (!resp.ok) {
+        throw new Error(payload.error || 'Could not save subtitle style permanently to styles/.');
+      }
+      const savedStyle = payload.style ?? parsed;
+      if (Array.isArray(payload.styles)) {
+        setCustomSubtitleStyles(payload.styles);
+      } else {
+        setCustomSubtitleStyles((prev) => {
+          const lowerName = savedStyle.name.trim().toLowerCase();
+          const lowerStyleName = savedStyle.styleName.trim().toLowerCase();
+          return [
+            ...prev.filter(
+              (s) =>
+                s.id !== savedStyle.id &&
+                !(s.name.trim().toLowerCase() === lowerName && s.styleName.trim().toLowerCase() === lowerStyleName),
+            ),
+            savedStyle,
+          ];
+        });
+      }
+      setActiveSubtitleStyleId(savedStyle.id);
+      setIncludeSubtitles(true);
+      setFinalizedSubInfo(null);
+      setFinalizedAssText(null);
       showToast(
-        parsed.hasKaraokeTemplate
-          ? `Added karaoke template "${parsed.name}" (${parsed.templateSummary})`
-          : `Added subtitle style "${parsed.name}"`,
+        savedStyle.hasKaraokeTemplate
+          ? `Saved karaoke template "${savedStyle.name}" permanently in styles/ (${savedStyle.templateSummary})`
+          : `Saved subtitle style "${savedStyle.name}" permanently in styles/`,
       );
     } catch (err) {
       setSrtError(err instanceof Error ? err.message : 'Could not read .ass style file.');
@@ -1552,6 +2024,316 @@ export function ShortsTemplateView({
     }
   };
 
+  const handleSnapSpeakerFrame = () => {
+    const snappedTime = Number(Math.max(0, currentTime).toFixed(2));
+    const thumb = canvasRef.current?.captureMainFrameDataUrl() ?? null;
+    setSpeakerRefThumbUrl(thumb);
+    onTemplateChange({
+      speakerRefFrameTimeSec: snappedTime,
+      videoFrameMode: 'auto-face',
+    });
+    showToast(
+      thumb
+        ? `Snapped speaker reference frame at ${snappedTime.toFixed(2)}s.`
+        : `Saved speaker reference timestamp at ${snappedTime.toFixed(2)}s (load main video to preview thumbnail).`,
+    );
+  };
+
+  const handleClearSpeakerFrame = () => {
+    setSpeakerRefThumbUrl(null);
+    onTemplateChange({ speakerRefFrameTimeSec: null });
+    showToast('Cleared speaker reference frame.');
+  };
+
+  const handleApplyAiBackground = async (candidate: {
+    downloadUrl: string;
+    title: string;
+    ext: string;
+    kind: 'video' | 'image';
+    provider: string;
+    recommendedBlur?: number;
+    recommendedDim?: number;
+  }) => {
+    const resp = await fetch('/api/ai/download-background', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        url: candidate.downloadUrl,
+        title: candidate.title,
+        ext: candidate.ext,
+      }),
+    });
+    const data = (await resp.json().catch(() => ({}))) as {
+      error?: string;
+      filename?: string;
+      savedPath?: string;
+      mime?: string;
+      kind?: 'video' | 'image';
+      streamUrl?: string;
+    };
+    if (!resp.ok || !data.streamUrl || !data.filename) {
+      throw new Error(data.error || `Could not download ${candidate.provider} background.`);
+    }
+    const handle: MediaSourceHandle = {
+      type: data.kind === 'video' ? 'video' : 'image',
+      url: data.streamUrl,
+      name: data.filename,
+    };
+    setBgMeta(null);
+    setBgMedia(handle);
+    setSavedMediaPaths((prev) => ({ ...prev, bg: data.savedPath }));
+    setSelectedAiBgInfo({
+      url: candidate.downloadUrl,
+      provider: candidate.provider,
+      kind: data.kind === 'video' ? 'video' : 'image',
+      title: candidate.title,
+    });
+    const patch: Partial<ShortsTemplateConfig> = { bgMode: 'custom' };
+    if (typeof candidate.recommendedBlur === 'number') patch.bgBlur = candidate.recommendedBlur;
+    if (typeof candidate.recommendedDim === 'number') patch.bgDim = candidate.recommendedDim;
+    onTemplateChange(patch);
+    setSlotNotice((prev) => ({ ...prev, bg: `AI ${candidate.provider}: ${data.savedPath || data.filename}` }));
+    showToast(`Applied ${candidate.provider} ${data.kind} background (${data.filename}).`);
+  };
+
+  const handleUseCurrentFramingAsSample = () => {
+    const anchor = {
+      offsetX: template.videoOffsetX,
+      offsetY: template.videoOffsetY,
+      zoom: template.videoZoom,
+      headroomBias: template.faceHeadroomBias,
+    };
+    setSampleFraming(anchor);
+    setFaceJsonStatus(
+      `Saved sample framing anchor (X=${anchor.offsetX}%, Y=${anchor.offsetY}%, ${anchor.zoom.toFixed(2)}x, head=${anchor.headroomBias.toFixed(2)}).`,
+    );
+    showToast('Saved current XY/Zoom framing as face-track sample.');
+  };
+
+  const handleClearFaceTrack = () => {
+    setFaceTrack(null);
+    setRawFaceJsonText(null);
+    setFaceJsonSavedPath(null);
+    setFaceJsonStatus(null);
+    setFaceJsonError(null);
+    showToast('Cleared loaded face-track JSON.');
+  };
+
+  const handleCreateFaceTrackJson = async () => {
+    if (!mainMedia?.file && !savedMediaPaths.main) {
+      setFaceJsonError('Load a main video first before creating face-track JSON.');
+      return;
+    }
+    if (template.autoFaceEngine === 'json_only') {
+      setFaceJsonError('Engine is set to "Existing JSON only". Switch engine to Gemini Vision or Python OpenCV, or click Load Existing JSON.');
+      setFaceJsonStatus(null);
+      return;
+    }
+    if (facePollTimerRef.current !== null) {
+      window.clearTimeout(facePollTimerRef.current);
+      facePollTimerRef.current = null;
+    }
+    setIsCreatingFaceJson(true);
+    setFaceJsonError(null);
+    setFaceJobPercent(3);
+    setFaceJobLogs([`[${new Date().toISOString().slice(11, 19)}] Starting face-track job (${template.autoFaceEngine})…`]);
+    setFaceJsonStatus('Starting face-track scan…');
+
+    try {
+      const anchor = sampleFraming ?? {
+        offsetX: template.videoOffsetX,
+        offsetY: template.videoOffsetY,
+        zoom: template.videoZoom,
+        headroomBias: template.faceHeadroomBias,
+      };
+      const baseFields = {
+        engine: template.autoFaceEngine,
+        savedPath: savedMediaPaths.main || '',
+        filename: mainMedia?.name || '',
+        projectId: activeProjectId || '',
+        sceneThreshold: template.autoFaceSceneThreshold ?? 0.3,
+        targetFaceHeight: template.autoFaceTargetHeight ?? 0.32,
+        minZoom: template.faceMinZoom ?? 1.0,
+        maxZoom: template.faceMaxZoom ?? 5.0,
+        sampleOffsetX: anchor.offsetX,
+        sampleOffsetY: anchor.offsetY,
+        sampleZoom: anchor.zoom,
+        sampleHeadroomBias: anchor.headroomBias,
+        speakerRefTimeSec:
+          template.speakerRefFrameTimeSec !== null && template.speakerRefFrameTimeSec !== undefined
+            ? template.speakerRefFrameTimeSec
+            : undefined,
+        speakerRefDataUrl:
+          speakerRefThumbUrl && speakerRefThumbUrl.startsWith('data:image/')
+            ? speakerRefThumbUrl
+            : undefined,
+      };
+
+      // Try tiny JSON request first using server copy (savedPath or filename lookup)
+      let startResp = await fetch('/api/face-track/create-json?async=1', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(baseFields),
+      });
+
+      // Only upload the raw video file if the server copy does not exist yet
+      if (startResp.status === 400 && mainMedia?.file) {
+        const probeData = (await startResp.json().catch(() => ({}))) as { error?: string };
+        const missingOnServer = /not found on the server/i.test(probeData.error || '');
+        if (!missingOnServer) {
+          throw new Error(probeData.error || 'Could not start face-track JSON job.');
+        }
+        setFaceJobLogs((prev) => [
+          ...prev,
+          `[${new Date().toISOString().slice(11, 19)}] Server copy not found; uploading "${mainMedia.file!.name}"…`,
+        ]);
+        setFaceJsonStatus('Uploading video for face tracking…');
+        const form = new FormData();
+        form.append('media', mainMedia.file, mainMedia.file.name);
+        form.append('engine', baseFields.engine);
+        if (baseFields.projectId) form.append('projectId', baseFields.projectId);
+        form.append('filename', baseFields.filename);
+        form.append('sceneThreshold', String(baseFields.sceneThreshold));
+        form.append('targetFaceHeight', String(baseFields.targetFaceHeight));
+        form.append('minZoom', String(baseFields.minZoom));
+        form.append('maxZoom', String(baseFields.maxZoom));
+        form.append('sampleOffsetX', String(baseFields.sampleOffsetX));
+        form.append('sampleOffsetY', String(baseFields.sampleOffsetY));
+        form.append('sampleZoom', String(baseFields.sampleZoom));
+        form.append('sampleHeadroomBias', String(baseFields.sampleHeadroomBias));
+        if (baseFields.speakerRefTimeSec !== undefined) {
+          form.append('speakerRefTimeSec', String(baseFields.speakerRefTimeSec));
+        }
+        if (baseFields.speakerRefDataUrl) {
+          form.append('speakerRefDataUrl', baseFields.speakerRefDataUrl);
+        }
+        startResp = await fetch('/api/face-track/create-json?async=1', {
+          method: 'POST',
+          body: form,
+        });
+      }
+
+      const startData = (await startResp.json().catch(() => ({}))) as {
+        jobId?: string;
+        status?: string;
+        stage?: string;
+        percent?: number;
+        logs?: string[];
+        error?: string;
+        ok?: boolean;
+        filename?: string;
+        savedPath?: string;
+        sceneCount?: number;
+        usedSpeakerRef?: boolean;
+        jsonText?: string;
+      };
+
+      if (!startResp.ok) {
+        throw new Error(startData.error || `Face-track request failed (HTTP ${startResp.status}).`);
+      }
+
+      const applyCompletedResult = (result: {
+        filename?: string;
+        savedPath?: string;
+        sceneCount?: number;
+        usedSpeakerRef?: boolean;
+        jsonText?: string;
+      }) => {
+        if (!result.jsonText || !result.filename) {
+          throw new Error('Face-track finished without JSON output.');
+        }
+        const parsed = parseGeneralDataJson(result.jsonText, result.filename);
+        setFaceTrack(parsed);
+        setRawFaceJsonText(result.jsonText);
+        setFaceJsonSavedPath(result.savedPath || null);
+        setFaceJobPercent(100);
+        setFaceJsonStatus(
+          `Created ${result.filename} (${result.sceneCount ?? parsed.targets.length} scenes${result.usedSpeakerRef ? ' · speaker ref matched' : ''}).`,
+        );
+        onTemplateChange({ videoFrameMode: 'auto-face' });
+        showToast(`Created ${result.filename} with ${result.sceneCount ?? parsed.targets.length} scene(s).`);
+        setIsCreatingFaceJson(false);
+      };
+
+      // Handle synchronous response if server ever returns result directly
+      if (startData.jsonText && startData.filename) {
+        applyCompletedResult(startData);
+        return;
+      }
+
+      if (!startData.jobId) {
+        throw new Error(startData.error || 'Server did not return a face-track job ID.');
+      }
+
+      if (typeof startData.percent === 'number') setFaceJobPercent(startData.percent);
+      if (Array.isArray(startData.logs) && startData.logs.length > 0) setFaceJobLogs(startData.logs);
+      if (startData.stage) setFaceJsonStatus(startData.stage);
+
+      const jobId = startData.jobId;
+      let transientErrors = 0;
+
+      const pollOnce = async () => {
+        try {
+          const pollResp = await fetch(`/api/face-track/jobs/${encodeURIComponent(jobId)}`);
+          if (!pollResp.ok) {
+            const errPayload = (await pollResp.json().catch(() => ({}))) as { error?: string };
+            throw new Error(errPayload.error || `Job status check failed (HTTP ${pollResp.status}).`);
+          }
+          transientErrors = 0;
+          const job = (await pollResp.json()) as {
+            status?: 'running' | 'done' | 'error';
+            stage?: string;
+            percent?: number;
+            logs?: string[];
+            error?: string;
+            result?: {
+              filename?: string;
+              savedPath?: string;
+              sceneCount?: number;
+              usedSpeakerRef?: boolean;
+              jsonText?: string;
+            };
+          };
+          if (typeof job.percent === 'number') setFaceJobPercent(job.percent);
+          if (Array.isArray(job.logs)) setFaceJobLogs(job.logs);
+          if (job.stage) setFaceJsonStatus(job.stage);
+
+          if (job.status === 'done' && job.result) {
+            facePollTimerRef.current = null;
+            applyCompletedResult(job.result);
+            return;
+          }
+          if (job.status === 'error') {
+            facePollTimerRef.current = null;
+            setFaceJsonError(job.error || 'Face-track JSON generation failed.');
+            setFaceJsonStatus(null);
+            setIsCreatingFaceJson(false);
+            return;
+          }
+          facePollTimerRef.current = window.setTimeout(() => void pollOnce(), 1200);
+        } catch (pollErr) {
+          transientErrors += 1;
+          if (transientErrors >= 4) {
+            facePollTimerRef.current = null;
+            const msg = pollErr instanceof Error ? pollErr.message : 'Lost connection while polling face-track job.';
+            setFaceJsonError(msg);
+            setFaceJsonStatus(null);
+            setIsCreatingFaceJson(false);
+            return;
+          }
+          facePollTimerRef.current = window.setTimeout(() => void pollOnce(), 1600);
+        }
+      };
+
+      facePollTimerRef.current = window.setTimeout(() => void pollOnce(), 900);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Face-track JSON generation failed.';
+      setFaceJsonError(msg);
+      setFaceJsonStatus(null);
+      setIsCreatingFaceJson(false);
+    }
+  };
+
   const handleFinalizeSubtitle = async () => {
     setSrtError(null);
     if (subtitleAssResult.cueCount === 0) {
@@ -1581,7 +2363,7 @@ export function ShortsTemplateView({
       }
       let mergedSaved: string | undefined;
       if (template.showEqualizer && includeAssInRender) {
-        const res = await saveFileToTemp('merged_eq_and_subs.ass', mergedAssText, 'utf8', activeProjectId);
+        const res = await saveFileToTemp('merged_eq_and_subs.ass', computeMergedAssText(), 'utf8', activeProjectId);
         if (res) mergedSaved = res;
       }
 
@@ -1596,6 +2378,7 @@ export function ShortsTemplateView({
         timestamp: new Date().toLocaleTimeString(),
         usedKaraokeEngine: subtitleAssResult.usedKaraokeEngine,
         appliedFxCount: subtitleAssResult.appliedFxCount,
+        rtlCorrectedCount: subtitleAssResult.rtlCorrectedCount,
         rescaledFrom: subtitleAssResult.rescaledFrom,
         requiredFonts: subtitleAssResult.requiredFonts,
         missingFonts,
@@ -1650,7 +2433,11 @@ export function ShortsTemplateView({
       setIncludeSubtitles(true);
       setFinalizedAssText(subtitleAssResult.fullAss);
       setSubtitleAssSavedPath(saved);
-      setSubtitleAssStatus(`subtitle.ass generated (${subtitleAssResult.cueCount} cues · ${activeSubtitleStyle.styleName}) and saved into the temp project folder.`);
+      const rtlNote =
+        rtlCorrectionAllLines && subtitleAssResult.rtlCorrectedCount > 0
+          ? ` · RTL corrected ${subtitleAssResult.rtlCorrectedCount}`
+          : '';
+      setSubtitleAssStatus(`subtitle.ass generated (${subtitleAssResult.cueCount} cues · ${activeSubtitleStyle.styleName}${rtlNote}) and saved into the temp project folder.`);
       showToast(`subtitle.ass saved: ${saved}`);
     } catch (err) {
       setSubtitleAssStatus(err instanceof Error ? err.message : 'subtitle.ass generation failed.');
@@ -1664,7 +2451,7 @@ export function ShortsTemplateView({
     setMergedAssStatus(null);
     setIsGeneratingMergedAss(true);
     try {
-      const saved = await saveFileToTemp('merged_eq_and_subs.ass', mergedAssText, 'utf8', activeProjectId);
+      const saved = await saveFileToTemp('merged_eq_and_subs.ass', computeMergedAssText(), 'utf8', activeProjectId);
       if (!saved) {
         throw new Error('Could not save merged_eq_and_subs.ass into the temp project folder.');
       }
@@ -1758,8 +2545,10 @@ export function ShortsTemplateView({
     setZoneGeneratedAt(new Date().toLocaleTimeString());
     setZoneOpen(true);
 
-    const burnEq = template.showEqualizer && includeAssInRender;
-    const burnSub = includeSubtitles && subtitleAssResult.cueCount > 0;
+    // Gate saving/embedding .ass files strictly on real decoded audio.
+    // When audio extraction is unfinished, NO .ass files are saved/embedded and Colab builds EQ.ass itself.
+    const burnEq = hasRealAudio && template.showEqualizer && includeAssInRender;
+    const burnSub = hasRealAudio && includeSubtitles && subtitleAssResult.cueCount > 0;
     const saved: string[] = [];
     try {
       if (mainMedia?.file && !savedMediaPaths.main) {
@@ -1783,7 +2572,7 @@ export function ShortsTemplateView({
         if (subSaved) saved.push(subSaved);
         let mergedSaved: string | undefined;
         if (burnEq) {
-          const ms = await saveFileToTemp('merged_eq_and_subs.ass', mergedAssText, 'utf8', activeProjectId);
+          const ms = await saveFileToTemp('merged_eq_and_subs.ass', computeMergedAssText(), 'utf8', activeProjectId);
           if (ms) {
             saved.push(ms);
             mergedSaved = ms;
@@ -1812,6 +2601,7 @@ export function ShortsTemplateView({
       }
       const overlayUrl = canvasRef.current?.renderPngDataUrl('overlay');
       if (overlayUrl) {
+        setOneGoOverlayDataUrl(overlayUrl);
         const ovSaved = await saveFileToTemp('shorts_card_overlay_transparent.png', overlayUrl, 'base64', activeProjectId);
         if (ovSaved) saved.push(ovSaved);
       }
@@ -1819,19 +2609,29 @@ export function ShortsTemplateView({
       // Ignore save errors on static/offline environments; code still generates cleanly
     }
     setSavedTempPaths(saved);
-    const burnLabel =
-      burnEq && burnSub
+    const burnLabel = !hasRealAudio
+      ? 'audio not ready — no .ass embedded; Colab will build EQ.ass'
+      : burnEq && burnSub
         ? 'EQ + Subtitles'
         : burnEq
           ? 'EQ only'
           : burnSub
             ? 'Subtitles only'
             : 'no .ass burn';
-    showToast(`Generated render code (${burnLabel}) · ${saved.length} asset(s) ready in temp_audio/.`);
+    showToast(`Generated render code + ONE-GO bundle (${burnLabel}) · ${saved.length} asset(s) ready.`);
 
     window.setTimeout(() => {
       codeZoneRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
     }, 60);
+  };
+
+  const handleGenerateOneGoColab = async () => {
+    const overlayUrl = canvasRef.current?.renderPngDataUrl('overlay');
+    if (overlayUrl) {
+      setOneGoOverlayDataUrl(overlayUrl);
+    }
+    setScriptTab('colab-one-go');
+    await handleGenerateRenderCodeZone();
   };
 
   const handleRunVideoRendering = async () => {
@@ -1844,8 +2644,8 @@ export function ShortsTemplateView({
         body: JSON.stringify({
           pyFilename: DEFAULT_WINDOWS_PY_FILENAME,
           batFilename: DEFAULT_WINDOWS_BAT_FILENAME,
-          pyCode: windowsEngineCode,
-          batCode: launcherBatCode,
+          pyCode: generateWindowsRenderEngine(eqConfig, template, exportMeta),
+          batCode: generateWindowsLauncherBat(DEFAULT_WINDOWS_PY_FILENAME, appRoot),
         }),
       });
       const payload = await resp.json().catch(() => ({}));
@@ -2095,14 +2895,76 @@ export function ShortsTemplateView({
               />
             </div>
 
-            {/* Audio extraction / decode banners visible directly on Shorts tab */}
-            {isDecoding && (
-              <div className="flex items-center gap-2 rounded-md border border-[#3B4252] bg-[#14171D] px-3 py-2 text-xs text-[#CBD2DC]">
-                <Loader2 className="h-3.5 w-3.5 animate-spin text-[#E86A33]" aria-hidden="true" />
-                <span>{statusMessage || 'Extracting audio with FFmpeg…'}</span>
+            {/* VK.com-style lightweight timeline thumbnail strip (no full video download) */}
+            {(thumbsLoading || timelineThumbs.length > 0 || thumbsError) && (
+              <div className="space-y-1">
+                {thumbsLoading ? (
+                  <div className="flex items-center gap-2 rounded border border-[#2A2F38] bg-[#111315] px-2.5 py-1.5 text-[10.5px] text-[#9AA2AE]">
+                    <Loader2 className="h-3 w-3 animate-spin text-[#E86A33]" aria-hidden="true" />
+                    <span>Generating lightweight timeline thumbnails on server…</span>
+                  </div>
+                ) : thumbsError ? (
+                  <div className="text-[10.5px] text-[#8B939E]">{thumbsError}</div>
+                ) : (
+                  <div
+                    data-testid="timeline-thumb-strip"
+                    className="grid gap-1 overflow-x-auto rounded border border-[#2A2F38] bg-[#0E1013] p-1"
+                    style={{ gridTemplateColumns: `repeat(${timelineThumbs.length}, minmax(48px, 1fr))` }}
+                  >
+                    {timelineThumbs.map((thumb) => {
+                      const isNear = Math.abs(currentTime - thumb.timeSec) < Math.max(0.5, effectiveDuration / (timelineThumbs.length * 2));
+                      return (
+                        <button
+                          key={thumb.url}
+                          type="button"
+                          title={`Jump to ${formatShortDur(thumb.timeSec)}`}
+                          onClick={() => onSeek(thumb.timeSec)}
+                          className={`group relative overflow-hidden rounded-sm border transition-colors ${
+                            isNear ? 'border-[#E86A33]' : 'border-transparent hover:border-[#F6B86B]/60'
+                          }`}
+                        >
+                          <img
+                            src={thumb.url}
+                            alt={`Frame at ${formatShortDur(thumb.timeSec)}`}
+                            loading="lazy"
+                            className="aspect-video w-full object-cover"
+                          />
+                          <span className="pointer-events-none absolute bottom-0 right-0 rounded-tl bg-black/70 px-1 font-mono text-[9px] leading-tight text-[#E6E9ED]">
+                            {formatShortDur(thumb.timeSec)}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
               </div>
             )}
-            {!isDecoding && statusMessage && !errorMessage && (
+
+            {/* Single-upload progress & audio extraction banners visible directly on Shorts tab */}
+            {mainUploadPct !== null && (
+              <div className="space-y-1.5 rounded-md border border-[#3B4252] bg-[#14171D] px-3 py-2 text-xs text-[#CBD2DC]">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-[#E86A33]" aria-hidden="true" />
+                    <span className="truncate">{mainUploadText || 'Uploading video…'}</span>
+                  </div>
+                  <span className="shrink-0 font-mono text-[11px] text-[#F6B86B]">{mainUploadPct}%</span>
+                </div>
+                <div className="h-1.5 w-full overflow-hidden rounded-full bg-[#262A30]">
+                  <div
+                    className="h-full bg-[#E86A33] transition-all duration-150"
+                    style={{ width: `${Math.max(2, Math.min(100, mainUploadPct))}%` }}
+                  />
+                </div>
+              </div>
+            )}
+            {mainUploadPct === null && isDecoding && (
+              <div className="flex items-center gap-2 rounded-md border border-[#3B4252] bg-[#14171D] px-3 py-2 text-xs text-[#CBD2DC]">
+                <Loader2 className="h-3.5 w-3.5 animate-spin text-[#E86A33]" aria-hidden="true" />
+                <span>{statusMessage || 'Extracting audio with ffmpeg -vn -c:a copy…'}</span>
+              </div>
+            )}
+            {mainUploadPct === null && !isDecoding && statusMessage && !errorMessage && (
               <div className="rounded-md border border-[#2E4D3B] bg-[#14231A] px-3 py-2 text-xs text-[#9CE3B8]">
                 {statusMessage}
               </div>
@@ -2149,11 +3011,25 @@ export function ShortsTemplateView({
                       </div>
                     )}
                     <div className="min-w-0">
-                      <div className="text-[11px] font-semibold text-[#E6E9ED]">
-                        Background image / video
+                      <div className="flex items-center gap-2">
+                        <span className="text-[11px] font-semibold text-[#E6E9ED]">
+                          Background image / video
+                        </span>
+                        <label className="inline-flex cursor-pointer items-center gap-1 text-[10px] font-medium text-[#CBD2DC]">
+                          <input
+                            type="checkbox"
+                            data-testid="stage-disable-bg-checkbox"
+                            checked={template.bgMode === 'none'}
+                            onChange={(e) => onTemplateChange({ bgMode: e.target.checked ? 'none' : 'motion' })}
+                            className="h-3 w-3 accent-[#E86A33]"
+                          />
+                          <span>No bg</span>
+                        </label>
                       </div>
                       <div className="truncate text-[11px] text-[#8B939E]">
-                        {bgMedia ? (
+                        {template.bgMode === 'none' ? (
+                          'Background disabled (excluded from ONE-GO)'
+                        ) : bgMedia ? (
                           <>
                             {bgMedia.name}
                             {bgMeta ? ` · ${bgMeta.width}×${bgMeta.height}${bgMeta.duration ? ` · ${formatShortDur(bgMeta.duration)}` : ''}` : ''}
@@ -2279,6 +3155,8 @@ export function ShortsTemplateView({
                           setMainMeta(null);
                           setSavedMediaPaths((p) => ({ ...p, main: undefined }));
                           setSlotNotice((p) => ({ ...p, main: undefined }));
+                          setTimelineThumbs([]);
+                          setThumbsError(null);
                         }}
                         className="inline-flex h-7 w-7 items-center justify-center rounded border border-[#323842] bg-[#1A1E24] text-[#9AA2AE] hover:text-[#E58A87]"
                       >
@@ -2401,6 +3279,15 @@ export function ShortsTemplateView({
                   <Download className="h-3.5 w-3.5" aria-hidden="true" />
                   <span>{isYoutubeMode ? 'YouTube EQ .ass' : 'Shorts EQ .ass'}</span>
                 </button>
+                <button
+                  type="button"
+                  onClick={() => void handleGenerateOneGoColab()}
+                  className="inline-flex h-8 items-center gap-1.5 rounded-md border border-[#4E9A6F] bg-[#162C20] px-3 text-xs font-semibold text-[#9CE3B8] transition-colors hover:bg-[#1E3B2B]"
+                  title="Generate zero-edit self-contained ONE-GO Colab cell with baked .ass, overlay PNG, face JSON, and Drive paths"
+                >
+                  <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>ONE-GO Colab</span>
+                </button>
               </div>
               <button
                 type="button"
@@ -2519,8 +3406,18 @@ export function ShortsTemplateView({
           }}
           onUploadAssStyleFile={(file) => void handleUploadAssStyleFile(file)}
           onDeleteSubtitleStyle={(id) => {
-            setCustomSubtitleStyles((prev) => prev.filter((s) => s.id !== id));
-            fetch(`/api/subtitle-styles/${encodeURIComponent(id)}`, { method: 'DELETE' }).catch(() => undefined);
+            fetch(`/api/subtitle-styles/${encodeURIComponent(id)}`, { method: 'DELETE' })
+              .then((r) => (r.ok ? r.json() : null))
+              .then((data: { styles?: SubtitleStyleTemplate[] } | null) => {
+                if (Array.isArray(data?.styles)) {
+                  setCustomSubtitleStyles(data.styles);
+                } else {
+                  setCustomSubtitleStyles((prev) => prev.filter((s) => s.id !== id));
+                }
+              })
+              .catch(() => {
+                setCustomSubtitleStyles((prev) => prev.filter((s) => s.id !== id));
+              });
             if (activeSubtitleStyleId === id) {
               setActiveSubtitleStyleId(BUILT_IN_SUBTITLE_STYLES[0].id);
             }
@@ -2528,6 +3425,12 @@ export function ShortsTemplateView({
             setFinalizedAssText(null);
           }}
           onToggleIncludeSubtitles={setIncludeSubtitles}
+          rtlCorrectionAllLines={rtlCorrectionAllLines}
+          onToggleRtlCorrectionAllLines={(enabled) => {
+            setRtlCorrectionAllLines(enabled);
+            setFinalizedSubInfo(null);
+            setFinalizedAssText(null);
+          }}
           onSrtTextChange={(txt) => {
             setSrtText(txt);
             setFinalizedSubInfo(null);
@@ -2536,7 +3439,7 @@ export function ShortsTemplateView({
           }}
           onUploadSrtFile={(file) => void handleUploadSrtFile(file)}
           onDownloadSubtitleAss={() => downloadTextFile(subtitleAssResult.fullAss, 'subtitle.ass')}
-          onDownloadMergedAss={() => downloadTextFile(mergedAssText, 'merged_eq_and_subs.ass')}
+          onDownloadMergedAss={() => downloadTextFile(computeMergedAssText(), 'merged_eq_and_subs.ass')}
           onGenerateEqAss={() => void handleGenerateEqAss()}
           isGeneratingEqAss={isGeneratingEqAss}
           eqAssStatus={eqAssStatus}
@@ -2592,10 +3495,36 @@ export function ShortsTemplateView({
           onExportStylePresets={handleExportStylePresets}
           onImportStylePresets={handleImportStylePresets}
           recordedFaceTrack={recordedFaceTrack}
-          faceTrackEngineSnippet={faceTrackEngineCode}
+          faceTrackEngineSnippet={
+            recordedFaceTrack
+              ? generateFaceTrackEngineSnippet(recordedFaceTrack, {
+                  inputVideo: mainMedia?.name || 'main_video.mp4',
+                  outputVideo: `${formatSlug}_face_tracked.mp4`,
+                  fps: template.fps,
+                  preset: template.mainPreset,
+                  crf: template.mainCrf,
+                })
+              : ''
+          }
           appRoot={appRoot}
           onCopyText={(text, label) => void handleCopyText(label, text)}
           onDownloadText={(content, filename) => downloadTextFile(content, filename)}
+          currentTime={currentTime}
+          speakerRefThumbUrl={speakerRefThumbUrl}
+          onSnapSpeakerFrame={handleSnapSpeakerFrame}
+          onClearSpeakerFrame={handleClearSpeakerFrame}
+          sampleFraming={sampleFraming}
+          onUseCurrentFramingAsSample={handleUseCurrentFramingAsSample}
+          onCreateFaceTrackJson={() => void handleCreateFaceTrackJson()}
+          isCreatingFaceJson={isCreatingFaceJson}
+          faceJsonStatus={faceJsonStatus}
+          faceJsonError={faceJsonError}
+          faceJsonSavedPath={faceJsonSavedPath}
+          faceJobPercent={faceJobPercent}
+          faceJobLogs={faceJobLogs}
+          rawFaceJsonText={rawFaceJsonText}
+          onClearFaceTrack={handleClearFaceTrack}
+          onApplyAiBackground={handleApplyAiBackground}
         />
       </div>
 
@@ -2860,6 +3789,7 @@ export function ShortsTemplateView({
                   { id: 'windows-python', label: 'Windows PC (Python)' },
                   { id: 'launcher-bat', label: 'Launcher (.bat)' },
                   { id: 'colab-python', label: 'Google Colab (#@param)' },
+                  { id: 'colab-one-go', label: 'ONE-GO Colab (Zero-Edit)' },
                   { id: 'face-track', label: 'Face-Track Engine' },
                   { id: 'ffmpeg', label: 'FFmpeg Command' },
                   { id: 'prompt', label: 'AI Prompt & Spec' },
@@ -2937,6 +3867,8 @@ export function ShortsTemplateView({
                       downloadTextFile(activeScriptText, DEFAULT_WINDOWS_BAT_FILENAME);
                     } else if (scriptTab === 'colab-python') {
                       downloadTextFile(activeScriptText, 'ass_shorts_colab.py');
+                    } else if (scriptTab === 'colab-one-go') {
+                      downloadTextFile(activeScriptText, 'ass_shorts_one_go.py');
                     } else if (scriptTab === 'face-track') {
                       downloadTextFile(activeScriptText, 'face_track_engine.py');
                     } else if (scriptTab === 'ffmpeg') {
@@ -2956,9 +3888,11 @@ export function ShortsTemplateView({
                       ? `Download ${DEFAULT_WINDOWS_PY_FILENAME}`
                       : scriptTab === 'launcher-bat'
                         ? `Download ${DEFAULT_WINDOWS_BAT_FILENAME}`
-                        : scriptTab === 'face-track'
-                          ? 'Download face_track_engine.py'
-                          : 'Download'}
+                        : scriptTab === 'colab-one-go'
+                          ? 'Download ass_shorts_one_go.py'
+                          : scriptTab === 'face-track'
+                            ? 'Download face_track_engine.py'
+                            : 'Download'}
                   </span>
                 </button>
               </div>
@@ -2994,6 +3928,40 @@ export function ShortsTemplateView({
                       <span>Show Audio settings in Colab cell</span>
                     </label>
                   </div>
+                </div>
+              )}
+              {scriptTab === 'colab-one-go' && (
+                <div className="space-y-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <p>
+                      Zero-edit Colab cell (<span className="font-mono">ass_shorts_one_go.py</span>): zero <span className="font-mono">#@param</span> fields, no embedded video, and no huge <span className="font-mono">EQ.ass</span> — Colab reads your video from Drive and generates EQ natively.
+                    </p>
+                    {activeScriptSizeLabel && (
+                      <span className="shrink-0 rounded border border-[#2E4D3B] bg-[#14231A] px-2 py-0.5 font-mono text-[10px] font-semibold text-[#9CE3B8]">
+                        {activeScriptSizeLabel}
+                      </span>
+                    )}
+                  </div>
+                  <label className="block space-y-1">
+                    <span className="text-[10.5px] font-medium text-[#CBD2DC]">
+                      Main video path in Google Drive (baked into ONE-GO — no #@param needed)
+                    </span>
+                    <input
+                      type="text"
+                      value={drivePaths.main ?? ''}
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        setDrivePaths((prev) => ({ ...prev, main: val }));
+                      }}
+                      placeholder={`/content/drive/MyDrive/ai_video_pipeline/folder/${mainMedia?.name || 'your_video.mp4'}`}
+                      className="h-8 w-full rounded border border-[#323842] bg-[#111315] px-2.5 font-mono text-[11px] text-[#E6E9ED] placeholder-[#5D6572] focus:border-[#E86A33] focus:outline-none"
+                    />
+                  </label>
+                  {!hasRealAudio && (
+                    <p className="rounded border border-[#5A421D] bg-[#241B0E] px-2.5 py-1 text-[10.5px] text-[#F6B86B]">
+                      Audio extraction is not finished yet — NO .ass files are embedded in this ONE-GO cell. Colab will generate EQ.ass automatically from your Drive video.
+                    </p>
+                  )}
                 </div>
               )}
               {scriptTab === 'face-track' &&

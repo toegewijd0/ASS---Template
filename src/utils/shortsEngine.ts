@@ -122,6 +122,7 @@ export function buildStyleCacheFilename(
 }
 
 const SHARED_PYTHON_ENGINE_BODY = String.raw`
+import ctypes
 import hashlib
 import json
 import math
@@ -131,8 +132,13 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import wave
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
+
+# Adjust how much of CURRENTLY AVAILABLE RAM the render engine may use (0.10 to 0.85).
+RAM_USAGE_PCT = 0.65
 
 try:
     import numpy as np
@@ -163,7 +169,7 @@ def _hash01(seed):
 
 
 def _find_font(size, serif=False):
-    """Finds a real scalable TrueType font on Windows, macOS, or Linux (never falls back to tiny 10px bitmap when available)."""
+    """Finds a real scalable TrueType font on Windows, macOS, or Linux."""
     win_fonts = Path(os.environ.get("WINDIR", r"C:\Windows")) / "Fonts"
     candidates = (
         [
@@ -208,7 +214,6 @@ def _fnv1a_hex8(text):
 
 
 def _ffprobe_duration(path):
-    """Returns media duration in seconds via ffprobe, or 0.0 when unavailable."""
     try:
         if not path or not os.path.exists(path) or not shutil.which("ffprobe"):
             return 0.0
@@ -223,7 +228,6 @@ def _ffprobe_duration(path):
 
 
 def _ffprobe_dims(path):
-    """Returns (width, height) of a media file via ffprobe, or (0, 0)."""
     try:
         if not path or not os.path.exists(path) or not shutil.which("ffprobe"):
             return (0, 0)
@@ -255,54 +259,7 @@ def _has_audio_stream(path):
         return False
 
 
-def _smoothstep_seg(t0, t1):
-    """Smoothstep easing factor between two keyframe times (Premiere-style ease)."""
-    span = max(1e-6, float(t1) - float(t0))
-    k = f"clip((t-{float(t0):.6f})/{span:.6f},0,1)"
-    return f"({k})^2*(3-2*({k}))"
-
-
-def _build_keyframe_zoompan_exprs(kfs, transition_mode):
-    """Builds piecewise zoom/cx/cy/headroom expressions over time.
-
-    Every scene keyframe (time, zoom, face center, headroom) is interpolated
-    toward the next one with a smoothstep ease (or stepped instantly for
-    'cut' mode) - the same Premiere Pro keyframed Motion model used by the
-    app preview, so the rendered framing matches the preview exactly.
-    """
-    n = len(kfs)
-    if n == 0:
-        return "1.0", "0.5", "0.5", "0.38"
-
-    def lerp(getter, i):
-        a = float(getter(kfs[i]))
-        b = float(getter(kfs[i + 1]))
-        if transition_mode == "smooth" and abs(b - a) > 1e-9:
-            s = _smoothstep_seg(kfs[i]["t"], kfs[i + 1]["t"])
-            return f"{a:.6f}+({b:.6f}-{a:.6f})*({s})"
-        return f"{a:.6f}"
-
-    def build(getter):
-        expr = f"{float(getter(kfs[-1])):.6f}"
-        for i in range(n - 2, -1, -1):
-            expr = f"if(lt(t,{float(kfs[i + 1]['t']):.6f}),{lerp(getter, i)},{expr})"
-        return expr
-
-    return (
-        build(lambda k: k["zoom"]),
-        build(lambda k: k["cx"]),
-        build(lambda k: k["cy"]),
-        build(lambda k: k.get("headroom", 0.38)),
-    )
-
-
-def _subst_time_var(expr, fps):
-    """Replaces the bare 't' variable with zoompan's (on/fps) frame clock."""
-    return re.sub(r"\bt\b", f"(on/{max(1, int(fps))})", expr)
-
-
 def _evaluate_keyframe_at_time(kfs, time_sec, transition_mode):
-    """Evaluates (zoom, cx, cy, headroom) at a single timestamp matching _build_keyframe_zoompan_exprs."""
     if not kfs:
         return 1.0, 0.5, 0.5, 0.38
     t = float(time_sec)
@@ -326,7 +283,6 @@ def _evaluate_keyframe_at_time(kfs, time_sec, transition_mode):
 
 
 def _derive_project_id_from_main_video(main_video_path, fallback="default"):
-    """Derives the temp project folder name from the directory containing the main video file."""
     raw = str(main_video_path or "").strip().replace("\\", "/")
     if raw and "/" in raw:
         parts = [pt for pt in raw.split("/") if pt]
@@ -339,8 +295,111 @@ def _derive_project_id_from_main_video(main_video_path, fallback="default"):
     return re.sub(r"[^A-Za-z0-9._-]+", "_", str(fallback or "default")).replace("..", "_").strip("._-")[:96] or "default"
 
 
+def _derive_output_mp4_name(main_video_path, main_crf, fallback_stem="shorts_final_render"):
+    raw = str(main_video_path or "").strip().replace("\\", "/")
+    stem = Path(raw).stem.strip() if raw else ""
+    if not stem:
+        stem = str(fallback_stem or "shorts_final_render").strip()
+    stem = re.sub(r'[<>:"/\\|?*]+', "_", stem).strip(" ._") or "shorts_final_render"
+    crf_i = max(0, min(51, int(round(float(main_crf)))))
+    return f"{stem}_crf{crf_i}.mp4"
+
+
+def _detect_memory_plan(ram_usage_pct=None, src_w=1920, src_h=1080):
+    pct = float(RAM_USAGE_PCT if ram_usage_pct is None else ram_usage_pct)
+    pct = max(0.10, min(0.85, pct))
+    total_bytes = avail_bytes = 0
+    source = "fallback"
+    try:
+        import psutil
+        vm = psutil.virtual_memory()
+        total_bytes = int(vm.total)
+        avail_bytes = int(vm.available)
+        source = "psutil"
+    except Exception:
+        pass
+    if total_bytes <= 0 or avail_bytes <= 0:
+        if os.name == "nt":
+            try:
+                class _MEMORYSTATUSEX(ctypes.Structure):
+                    _fields_ = [
+                        ("dwLength", ctypes.c_ulong),
+                        ("dwMemoryLoad", ctypes.c_ulong),
+                        ("ullTotalPhys", ctypes.c_ulonglong),
+                        ("ullAvailPhys", ctypes.c_ulonglong),
+                        ("ullTotalPageFile", ctypes.c_ulonglong),
+                        ("ullAvailPageFile", ctypes.c_ulonglong),
+                        ("ullTotalVirtual", ctypes.c_ulonglong),
+                        ("ullAvailVirtual", ctypes.c_ulonglong),
+                        ("sullAvailExtendedVirtual", ctypes.c_ulonglong),
+                    ]
+                stat = _MEMORYSTATUSEX()
+                stat.dwLength = ctypes.sizeof(_MEMORYSTATUSEX)
+                if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(stat)):
+                    total_bytes = int(stat.ullTotalPhys)
+                    avail_bytes = int(stat.ullAvailPhys)
+                    source = "win32"
+            except Exception:
+                pass
+        elif os.path.exists("/proc/meminfo"):
+            try:
+                info = {}
+                for ln in Path("/proc/meminfo").read_text(encoding="utf-8", errors="ignore").splitlines():
+                    m = re.match(r"^(\w+):\s+(\d+)\s*kB", ln)
+                    if m:
+                        info[m.group(1)] = int(m.group(2)) * 1024
+                total_bytes = info.get("MemTotal", 0)
+                avail_bytes = info.get("MemAvailable", info.get("MemFree", 0))
+                source = "procfs"
+                # Respect container / Colab cgroup memory limits if lower than host RAM
+                for lim_p, cur_p in (
+                    ("/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory.current"),
+                    ("/sys/fs/cgroup/memory/memory.limit_in_bytes", "/sys/fs/cgroup/memory/memory.usage_in_bytes"),
+                ):
+                    if os.path.exists(lim_p) and os.path.exists(cur_p):
+                        lim_raw = Path(lim_p).read_text(encoding="utf-8").strip()
+                        if lim_raw.isdigit():
+                            lim_b = int(lim_raw)
+                            cur_b = int(Path(cur_p).read_text(encoding="utf-8").strip() or "0")
+                            if 64 * 1024 * 1024 < lim_b < total_bytes:
+                                total_bytes = lim_b
+                                avail_bytes = min(avail_bytes, max(0, lim_b - cur_b))
+                                source = "cgroup"
+                                break
+            except Exception:
+                pass
+    if total_bytes <= 0 or avail_bytes <= 0:
+        total_bytes = 4 * 1024 ** 3
+        avail_bytes = 2 * 1024 ** 3
+
+    total_mb = total_bytes / (1024.0 * 1024.0)
+    avail_mb = avail_bytes / (1024.0 * 1024.0)
+    budget_mb = max(512.0, avail_mb * pct)
+    cpu_count = max(1, os.cpu_count() or 2)
+
+    px_ratio = max(0.5, (max(1, int(src_w or 1920)) * max(1, int(src_h or 1080))) / (1920.0 * 1080.0))
+    est_worker_mb = max(480.0, 680.0 * px_ratio)
+    if budget_mb < 1600:
+        scene_workers = 1
+    else:
+        scene_workers = max(1, min(4, cpu_count, int(budget_mb // est_worker_mb)))
+    ffmpeg_threads = max(1, min(cpu_count, int(budget_mb // 420.0)))
+    worker_threads = max(1, ffmpeg_threads // scene_workers)
+    queue_size = max(64, min(1024, int(budget_mb // 8.0)))
+    return {
+        "source": source,
+        "total_gb": round(total_mb / 1024.0, 2),
+        "avail_gb": round(avail_mb / 1024.0, 2),
+        "pct": round(pct * 100.0, 1),
+        "budget_mb": int(round(budget_mb)),
+        "scene_workers": scene_workers,
+        "ffmpeg_threads": ffmpeg_threads,
+        "worker_threads": worker_threads,
+        "queue_size": queue_size,
+    }
+
+
 def _find_auto_json_path(search_dirs):
-    """Finds a .json face-tracking file inside the given directories. Picks randomly if more than one exists."""
     seen = set()
     for d in search_dirs:
         if not d:
@@ -369,7 +428,6 @@ def _find_auto_json_path(search_dirs):
 
 
 def resolve_app_root(cfg):
-    """Anchors style_cache/ and temp_audio/ to the ASS EQ Studio app root, never a random cwd."""
     configured = str(cfg.get("app_root") or "").strip()
     if configured:
         p = Path(configured).expanduser()
@@ -383,7 +441,6 @@ def resolve_app_root(cfg):
 
 
 def resolve_media_path(raw_path, app_root, work_dir):
-    """Finds an input file across absolute path, app_root, temp_audio/, script dir, cwd, Downloads, and Desktop."""
     if not raw_path:
         return ""
     s = str(raw_path).strip().strip('"')
@@ -397,6 +454,8 @@ def resolve_media_path(raw_path, app_root, work_dir):
     home = Path.home()
     candidates = [
         app_root / s,
+        app_root / "styles" / s,
+        app_root / "styles" / name,
         work_dir / s,
         work_dir / name,
         app_root / name,
@@ -417,7 +476,6 @@ def resolve_media_path(raw_path, app_root, work_dir):
 
 
 def get_style_cache_path(cfg, effective_dur, app_root=None):
-    """Returns a deterministic path inside <APP_ROOT>/style_cache/ keyed by every style + encode parameter."""
     root = Path(app_root) if app_root is not None else resolve_app_root(cfg)
     raw_cache = str(cfg.get("style_cache_dir") or "style_cache").strip()
     cache_dir = Path(raw_cache) if Path(raw_cache).is_absolute() else (root / raw_cache)
@@ -441,7 +499,6 @@ def get_style_cache_path(cfg, effective_dur, app_root=None):
 
 
 def extract_audio_to_temp(video_or_audio_path, temp_dir="temp_audio"):
-    """Runs ffmpeg -vn -c:a copy to save the audio track into temp_audio/ with zero re-encoding."""
     src = Path(video_or_audio_path)
     if not src.exists():
         return None
@@ -450,7 +507,6 @@ def extract_audio_to_temp(video_or_audio_path, temp_dir="temp_audio"):
     video_exts = {".mp4", ".mkv", ".mov", ".webm", ".avi", ".flv", ".wmv", ".m4v", ".ts", ".mts", ".m2ts", ".mpg", ".mpeg"}
     if src.suffix.lower() not in video_exts:
         return str(src)
-
     codec = "aac"
     if shutil.which("ffprobe"):
         pr = subprocess.run(
@@ -462,11 +518,9 @@ def extract_audio_to_temp(video_or_audio_path, temp_dir="temp_audio"):
         found = (pr.stdout.strip().splitlines() or [""])[0].strip().lower()
         if found:
             codec = found
-
     if not _has_audio_stream(src):
         print(f"[AUDIO] Source has no audio stream -> skipping audio extract ({src.name})")
         return None
-
     ext_map = {"aac": ".m4a", "alac": ".m4a", "mp3": ".mp3", "opus": ".opus", "vorbis": ".ogg", "flac": ".flac"}
     ext = ext_map.get(codec, ".mka")
     out_audio = out_dir / f"{src.stem}_audio{ext}"
@@ -521,11 +575,6 @@ def _hex_to_ass_color(hex_str, opacity=1.0):
 
 
 def apply_channel_handle_to_eq_ass(src_path, out_path, cfg, dur):
-    """Writes/updates the Channel handle line inside an .ass file BEFORE merging.
-
-    When cfg['show_handle'] is True -> active 'Dialogue:' line.
-    When cfg['show_handle'] is False -> falls under 'Comment:' so it stays inside the .ass file.
-    """
     if not src_path or not os.path.exists(src_path):
         return src_path
     txt = str(cfg.get("handle_text") or "").strip().replace("\r\n", "\\N").replace("\n", "\\N")
@@ -631,10 +680,10 @@ def _count_ass_events_by_kind(events):
         if len(parts) < 10:
             continue
         st = parts[3].strip().lower()
-        body = parts[9]
+        eff = parts[8].strip().lower()
         if st == "channel":
             ch_n += 1
-        elif r"\p1" in body or "audioeq" in st or st.startswith("eq"):
+        elif eff in ("eq-main", "eq-peak") or "audioeq" in st or st.startswith("eq"):
             eq_n += 1
         else:
             sub_n += 1
@@ -642,9 +691,6 @@ def _count_ass_events_by_kind(events):
 
 
 def merge_ass_files(eq_path, sub_path, out_path, w, h):
-    """Combines EQ .ass + Subtitle .ass into a single resolution-locked .ass file for reliable FFmpeg libass rendering.
-    Automatically rescales Style definitions and \\pos/\\move tags when an input file uses a different PlayRes.
-    """
     tw, th = max(1, int(w)), max(1, int(h))
     eq_raw = Path(eq_path).read_text(encoding="utf-8", errors="ignore") if eq_path and os.path.exists(eq_path) else ""
     sub_raw = Path(sub_path).read_text(encoding="utf-8", errors="ignore") if sub_path and os.path.exists(sub_path) else ""
@@ -701,7 +747,6 @@ _ASS_DRAW_CMD_RE = re.compile(r"([a-zA-Z]+|-?\d+(?:\.\d+)?)")
 
 
 def _shift_ass_drawing_payload(payload, dx, dy):
-    """Shifts every (x, y) coordinate pair inside an ASS \\p1 vector path by (+dx, +dy)."""
     tokens = _ASS_DRAW_CMD_RE.findall(payload)
     out = []
     cmd = ""
@@ -735,10 +780,6 @@ def _shift_ass_drawing_payload(payload, dx, dy):
 
 
 def normalize_eq_ass_an5_to_an7(src_path, out_path):
-    """Rewrites legacy \\an5\\pos(X,Y)\\p1 vector drawing lines (which Linux libass shifts left
-    when coordinates are negative) into \\an7\\pos(0,0)\\p1 with absolute positive coordinates.
-    Already-normalized \\an7\\pos(0,0) files are left completely untouched.
-    """
     if not src_path or not os.path.exists(src_path):
         return src_path
     text = Path(src_path).read_text(encoding="utf-8", errors="ignore")
@@ -814,7 +855,162 @@ def _resolve_fonts_dir(cfg, app_root):
     return p
 
 
-# ── SUBS & EQ PIPELINE (EQ .ass + Gemini SRT + JSON->SRT + subtitle.ass + Merge) ──
+# ── EXACT STUDIO KARAOKE ENGINE BRIDGE (calls repo's src/utils/subtitles.ts) ──
+
+_KARAOKE_LINE_RE = re.compile(
+    r"^(?:comment|dialogue):[^,\n]*,[^,\n]*,[^,\n]*,[^,\n]*,[^,\n]*,[^,\n]*,[^,\n]*,[^,\n]*,\s*(?:code|template)\b",
+    re.I | re.M,
+)
+
+def _has_karaoke_template_lines(raw_ass):
+    return bool(raw_ass and _KARAOKE_LINE_RE.search(str(raw_ass)))
+
+
+def _ensure_node_for_karaoke():
+    if shutil.which("node") and shutil.which("npx"):
+        return True
+    print("[KARAOKE ENGINE] Node.js not found — installing Node.js 20 LTS for exact Studio karaoke engine...")
+    try:
+        subprocess.check_call(
+            ["bash", "-lc", "curl -fsSL https://deb.nodesource.com/setup_20.x | bash - && apt-get install -y -qq nodejs"],
+        )
+    except Exception as _e:
+        print(f"[KARAOKE ENGINE] Could not install Node.js automatically: {_e}")
+        return False
+    return bool(shutil.which("node") and shutil.which("npx"))
+
+
+_EXACT_KARAOKE_RUNNER_MJS = """import fs from 'node:fs';
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
+
+const [appRoot, srtPath, stylePath, outAssPath, wStr, hStr, layerStr, saveStyleFlag, fallbackName, rtlFlag] = process.argv.slice(2);
+const modUrl = pathToFileURL(path.join(appRoot, 'src', 'utils', 'subtitles.ts')).href;
+const { parseAssStyleTemplate, buildSubtitleAssFromSrt } = await import(modUrl);
+
+const rawAss = fs.readFileSync(stylePath, 'utf8');
+const tpl = parseAssStyleTemplate(rawAss, fallbackName || path.basename(stylePath));
+
+if (saveStyleFlag === '1') {
+  const stylesDir = path.join(appRoot, 'styles');
+  fs.mkdirSync(stylesDir, { recursive: true });
+  const indexPath = path.join(stylesDir, 'saved_styles.json');
+  let list = [];
+  try { list = JSON.parse(fs.readFileSync(indexPath, 'utf8')); } catch {}
+  if (!Array.isArray(list)) list = [];
+  const slug = (tpl.name || 'custom_style').toLowerCase().replace(/[^a-z0-9_-]+/g, '_').replace(/^_+|_+$/g, '').slice(0, 48) || 'custom_style';
+  tpl.id = 'style_' + slug;
+  const savedAssPath = path.join(stylesDir, tpl.id + '.ass');
+  fs.writeFileSync(savedAssPath, tpl.rawAss || rawAss, 'utf8');
+  const next = [...list.filter(x => x && x.id !== tpl.id && x.name !== tpl.name), tpl];
+  fs.writeFileSync(indexPath, JSON.stringify(next, null, 2), 'utf8');
+}
+
+let built = null;
+if (srtPath && fs.existsSync(srtPath)) {
+  const srtText = fs.readFileSync(srtPath, 'utf8');
+  built = buildSubtitleAssFromSrt({
+    srtText,
+    styleTemplate: tpl,
+    playResX: Number(wStr) || 1080,
+    playResY: Number(hStr) || 1920,
+    layer: Number(layerStr) || 10,
+    rtlCorrectionAllLines: rtlFlag === '1',
+  });
+  if (!built.fullAss) {
+    throw new Error('Subtitle generator returned empty output (check SRT cues).');
+  }
+  fs.mkdirSync(path.dirname(outAssPath), { recursive: true });
+  fs.writeFileSync(outAssPath, built.fullAss, 'utf8');
+}
+
+console.log('__COLAB_KARAOKE_JSON__' + JSON.stringify({
+  id: tpl.id,
+  name: tpl.name,
+  styleName: tpl.styleName,
+  hasKaraokeTemplate: Boolean(tpl.hasKaraokeTemplate),
+  templateSummary: tpl.templateSummary || '',
+  requiredFonts: (built && built.requiredFonts) || tpl.requiredFonts || [],
+  cueCount: built ? built.cueCount : 0,
+  appliedFxCount: built ? built.appliedFxCount : 0,
+  usedKaraokeEngine: built ? Boolean(built.usedKaraokeEngine) : false,
+  rtlCorrectedCount: (built && typeof built.rtlCorrectedCount === 'number') ? built.rtlCorrectedCount : null,
+  rescaledFrom: (built && built.rescaledFrom) || null,
+}));
+"""
+
+
+def run_exact_studio_subtitle_engine(app_root, srt_path, style_ass_path, out_ass_path, w, h, layer=10, save_to_styles=False, fallback_name="", rtl_correction_all_lines=False):
+    """Executes the EXACT Studio TypeScript parseAssStyleTemplate + buildSubtitleAssFromSrt + applyKaraokeTemplateToCues."""
+    root_p = Path(app_root)
+    sub_ts = root_p / "src" / "utils" / "subtitles.ts"
+    if not sub_ts.exists():
+        raise FileNotFoundError(f"Missing Studio engine file: {sub_ts}")
+    if not _ensure_node_for_karaoke():
+        raise RuntimeError("Node.js + npx are required to run the exact Studio karaoke engine in Colab.")
+    runner_path = Path(out_ass_path).parent / "_colab_karaoke_runner.mjs"
+    runner_path.parent.mkdir(parents=True, exist_ok=True)
+    runner_path.write_text(_EXACT_KARAOKE_RUNNER_MJS, encoding="utf-8")
+    try:
+        res = subprocess.run(
+            [
+                "npx", "--yes", "tsx", str(runner_path),
+                str(root_p), str(srt_path or ""), str(style_ass_path), str(out_ass_path),
+                str(int(w)), str(int(h)), str(int(layer)),
+                "1" if save_to_styles else "0",
+                fallback_name or Path(style_ass_path).name,
+                "1" if rtl_correction_all_lines else "0",
+            ],
+            capture_output=True, text=True,
+        )
+        if res.returncode != 0:
+            raise RuntimeError(f"Exact Studio karaoke engine failed:\n{(res.stderr or res.stdout)[-1200:]}")
+        marker = "__COLAB_KARAOKE_JSON__"
+        meta_lines = [ln for ln in res.stdout.splitlines() if marker in ln]
+        meta = json.loads(meta_lines[-1].split(marker, 1)[1]) if meta_lines else {}
+        return str(out_ass_path), meta
+    finally:
+        try:
+            runner_path.unlink(missing_ok=True)
+        except Exception:
+            pass
+
+
+def _resolve_repo_style_ass(app_root, requested_name=""):
+    """Finds a saved .ass style template inside <APP_ROOT>/styles/."""
+    styles_dir = Path(app_root) / "styles"
+    if not styles_dir.exists():
+        return ""
+    if requested_name:
+        cand = styles_dir / requested_name
+        if cand.exists() and cand.is_file():
+            return str(cand.resolve())
+        cand_ass = styles_dir / f"{requested_name}.ass"
+        if cand_ass.exists() and cand_ass.is_file():
+            return str(cand_ass.resolve())
+        idx_path = styles_dir / "saved_styles.json"
+        if idx_path.exists():
+            try:
+                for it in json.loads(idx_path.read_text(encoding="utf-8")):
+                    if not isinstance(it, dict):
+                        continue
+                    if requested_name.lower() in (str(it.get("id", "")).lower(), str(it.get("name", "")).lower(), str(it.get("styleName", "")).lower()):
+                        raw_ass = str(it.get("rawAss") or "")
+                        if raw_ass.strip():
+                            tmp_p = styles_dir / f"{re.sub(r'[^a-zA-Z0-9_-]', '_', str(it.get('id') or 'style'))}.ass"
+                            if not tmp_p.exists():
+                                tmp_p.write_text(raw_ass, encoding="utf-8")
+                            return str(tmp_p.resolve())
+            except Exception:
+                pass
+    ass_files = sorted(f for f in styles_dir.glob("*.ass") if f.is_file() and f.stat().st_size > 0)
+    if ass_files:
+        print(f"[REPO STYLE] Using saved style from styles/ -> {ass_files[0].name}")
+        return str(ass_files[0].resolve())
+    return ""
+
+
+# ── SUBS & EQ PIPELINE (EQ .ass + Gemini SRT + JSON->SRT + Exact Karaoke + Merge) ──
 
 BUILT_IN_SUBTITLE_STYLES_PY = {
     "Shorts Bold White": {
@@ -882,9 +1078,6 @@ def _horizon_line_ass(ox, half_span, cy, half_thick, step):
 
 
 def generate_eq_ass_from_audio(audio_src, out_ass_path, cfg, dur_hint=0.0):
-    """Analyzes audio via FFmpeg + NumPy FFT and writes a resolution-locked EQ .ass file
-    (plus the Channel handle line as Dialogue or Comment based on show_handle).
-    """
     if not audio_src or not os.path.exists(audio_src):
         print("[EQ GEN] No audio/video source found — skipping EQ .ass generation.")
         return ""
@@ -995,8 +1188,6 @@ def generate_eq_ass_from_audio(audio_src, out_ass_path, cfg, dur_hint=0.0):
     blur_tag = f"\\blur{blur_amount:.1f}" if blur_amount > 0 else ""
     sec_blur = f"\\blur{max(1.2, blur_amount * 1.6):.1f}" if eq_style == "horizon" else blur_tag
     bc_tag = f"\\3c{b_ass}" if border_width > 0 else ""
-    # Use \an7\pos(0,0) with absolute positive coordinates (identical to Studio App)
-    # so Linux libass never shifts bounding boxes left!
     base_tags = f"\\an7\\pos(0,0)\\bord{border_width}{bc_tag}{blur_tag}{alpha_tag}\\shad0"
     sec_tags = f"\\an7\\pos(0,0)\\bord{border_width}{bc_tag}{sec_blur}{alpha_tag}\\shad0"
     style_line = f"Style: {style_name},Arial,20,{_hex_ass_style_col(primary_color, opacity_pct)},&H000000FF,{_hex_ass_style_col(border_color, opacity_pct)},&H00000000,0,0,0,0,100,100,0,0,1,{border_width},0,7,0,0,0,1"
@@ -1138,7 +1329,6 @@ def _cues_to_srt_text(cues):
 
 
 def _normalize_gemini_segments_to_srt(raw_json_text, max_duration_sec=None):
-    """Exact Python port of normalizeGeminiSegmentsToSrt from geminiSrtHelpers.ts."""
     cleaned = str(raw_json_text or "").strip()
     cleaned = re.sub(r"^\x60{3}(?:json)?\s*", "", cleaned, flags=re.I)
     cleaned = re.sub(r"\s*\x60{3}$", "", cleaned).strip()
@@ -1213,16 +1403,192 @@ def _get_colab_gemini_api_key():
     return ""
 
 
-def generate_srt_via_gemini(media_path, out_srt_path, language="auto", model_name="gemini-2.5-flash"):
-    """Mirrors the app's /api/generate-srt-gemini endpoint inside Colab:
-    1. Extracts compact 16 kHz mono 48 kbps MP3 via FFmpeg.
-    2. Reads GEMINI_API_KEY from env or Colab Secrets (userdata).
-    3. Calls Gemini via google-genai SDK with structured JSON schema.
-    4. Normalizes cues to monotonic, non-overlapping SRT and saves to work_dir/subtitle.srt.
+def _detect_silence_intervals(audio_path, silence_thresh_db=-40.0, min_silence_len_ms=30, seek_step_ms=10):
+    """Detects silence ranges [start_sec, end_sec] using pydub (preferred) with a pure numpy/FFmpeg fallback."""
+    try:
+        from pydub import AudioSegment
+        from pydub.silence import detect_silence
+        audio = AudioSegment.from_file(str(audio_path))
+        ranges = detect_silence(
+            audio,
+            min_silence_len=max(1, int(min_silence_len_ms)),
+            silence_thresh=float(silence_thresh_db),
+            seek_step=max(1, int(seek_step_ms)),
+        )
+        return [[round(s / 1000.0, 3), round(e / 1000.0, 3)] for s, e in ranges]
+    except Exception:
+        pass
+
+    with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tf:
+        wav_p = tf.name
+    try:
+        subprocess.check_call(
+            ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-i", str(audio_path), "-vn", "-ac", "1", "-ar", "16000", "-f", "wav", wav_p]
+        )
+        with wave.open(wav_p, "rb") as wf:
+            sr = wf.getframerate()
+            pcm = np.frombuffer(wf.readframes(wf.getnframes()), dtype=np.int16).astype(np.float32) / 32768.0
+        if len(pcm) == 0:
+            return []
+        step = max(1, int(round(sr * max(1, int(seek_step_ms)) / 1000.0)))
+        win = max(step, int(round(sr * max(1, int(min_silence_len_ms)) / 1000.0)))
+        thresh_lin = 10.0 ** (float(silence_thresh_db) / 20.0)
+        sq = pcm * pcm
+        cs = np.concatenate(([0.0], np.cumsum(sq, dtype=np.float64)))
+        starts = np.arange(0, max(0, len(pcm) - win + 1), step)
+        if len(starts) == 0:
+            return []
+        rms = np.sqrt(np.maximum(0.0, (cs[starts + win] - cs[starts]) / float(win)))
+        silent_mask = rms <= thresh_lin
+        intervals = []
+        in_sil = False
+        s_start = last_end = 0.0
+        for idx, is_s in enumerate(silent_mask):
+            t0 = starts[idx] / float(sr)
+            t1 = min(len(pcm) / float(sr), (starts[idx] + win) / float(sr))
+            if is_s and not in_sil:
+                in_sil = True
+                s_start = t0
+                last_end = t1
+            elif is_s and in_sil:
+                last_end = t1
+            elif not is_s and in_sil:
+                in_sil = False
+                if (last_end - s_start) * 1000.0 >= float(min_silence_len_ms):
+                    intervals.append([round(s_start, 3), round(last_end, 3)])
+        if in_sil and (last_end - s_start) * 1000.0 >= float(min_silence_len_ms):
+            intervals.append([round(s_start, 3), round(last_end, 3)])
+        return intervals
+    except Exception as _sil_err:
+        print(f"[SILENCE DETECT] Warning: fallback silence scan failed ({_sil_err}); continuing without silence snap.")
+        return []
+    finally:
+        try:
+            os.remove(wav_p)
+        except Exception:
+            pass
+
+
+def _enrich_words_with_silence(raw_words, silence_intervals, total_duration=0.0, audio_path="", silence_threshold=-40.0, min_silence_len=30):
+    """Applies the exact Cell 1 silence adjustment & metadata enrichment to word-level timestamps."""
+    cap = float(total_duration) if total_duration and float(total_duration) > 0 else None
+    cleaned = []
+    for item in (raw_words or []):
+        if not isinstance(item, dict):
+            continue
+        w_txt = re.sub(r"\s+", " ", str(item.get("word") or item.get("text") or "")).strip()
+        if not w_txt:
+            continue
+        try:
+            ws = float(item.get("start", item.get("start_sec")))
+            we = float(item.get("end", item.get("end_sec")))
+        except Exception:
+            continue
+        if not (math.isfinite(ws) and math.isfinite(we)):
+            continue
+        ws = max(0.0, ws)
+        we = max(ws + 0.02, we)
+        if cap is not None:
+            if ws >= cap:
+                continue
+            we = min(cap, we)
+            if we <= ws:
+                we = min(cap, ws + 0.02)
+        cleaned.append((ws, we, w_txt))
+
+    cleaned.sort(key=lambda x: x[0])
+    words_data = []
+    previous_end = 0.0
+    for word_start, word_end, word_text in cleaned:
+        # Snap start time forward if it falls inside a detected silence interval (exact Cell 1 behavior)
+        for s_start, s_end in silence_intervals:
+            if s_start <= word_start < s_end:
+                word_start = s_end
+                break
+        if word_start < previous_end:
+            word_start = previous_end
+        if word_end <= word_start:
+            word_end = min(cap, word_start + 0.05) if (cap is not None and word_start + 0.05 <= cap) else (word_start + 0.05)
+
+        silence_duration = word_start - previous_end
+        word_entry = {
+            "word": word_text,
+            "start": round(word_start, 3),
+            "end": round(word_end, 3),
+            "duration": round(word_end - word_start, 3),
+            "silence_before": round(silence_duration, 3),
+            "silence_type": (
+                "silence" if silence_duration > 0.8 else
+                "pause" if silence_duration > 0.2 else
+                "gap" if silence_duration > 0.05 else
+                "none"
+            ),
+            "has_punctuation": bool(any(p in word_text for p in ",.!?;:،؟؛")),
+            "is_speech_start": bool(silence_duration > 0.1),
+            "silence_intervals": [
+                [s_start, s_end] for s_start, s_end in silence_intervals
+                if s_start <= word_end and s_end >= word_start
+            ],
+        }
+        words_data.append(word_entry)
+        previous_end = word_end
+
+    computed_dur = round(max(previous_end, float(total_duration or 0.0)), 3)
+    return {
+        "audio_path": str(audio_path),
+        "total_duration": computed_dur,
+        "silence_threshold": float(silence_threshold),
+        "min_silence_len": int(min_silence_len),
+        "silence_intervals": silence_intervals,
+        "words": words_data,
+    }
+
+
+def _extract_gemini_audio_bytes(media_path, tmp_dir):
+    tmp_mp3 = Path(tmp_dir) / "_gemini_srt_audio.mp3"
+    conv = subprocess.run(
+        ["ffmpeg", "-y", "-i", str(media_path), "-vn", "-ac", "1", "-ar", "16000", "-b:a", "48k", "-f", "mp3", str(tmp_mp3)],
+        capture_output=True, text=True,
+    )
+    if conv.returncode != 0 or not tmp_mp3.exists() or tmp_mp3.stat().st_size == 0:
+        raise RuntimeError("Could not extract audio track from media for Gemini transcription.")
+    max_bytes = 18 * 1024 * 1024
+    if tmp_mp3.stat().st_size > max_bytes:
+        tmp_mp3.unlink(missing_ok=True)
+        raise RuntimeError("Audio exceeds 18 MB limit for single-shot Gemini transcription. Trim the clip shorter.")
+    audio_bytes = tmp_mp3.read_bytes()
+    try:
+        tmp_mp3.unlink(missing_ok=True)
+    except Exception:
+        pass
+    return audio_bytes
+
+
+def _ensure_genai_client(api_key):
+    try:
+        from google import genai
+        from google.genai import types as gtypes
+    except ImportError:
+        print("[GEMINI] Installing google-genai SDK...")
+        subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", "google-genai"])
+        from google import genai
+        from google.genai import types as gtypes
+    return genai.Client(api_key=api_key), gtypes
+
+
+def transcribe_audio_to_json_via_gemini(
+    media_path,
+    out_json_path,
+    language="auto",
+    model_name="gemini-2.5-flash",
+    silence_threshold=-40.0,
+    min_silence_len=30,
+):
+    """Cell 1 equivalent powered by Gemini instead of Whisper:
+    Produces word-level timestamps enriched with exact silence intervals -> transcribed-<filename>.json.
     """
     if not media_path or not os.path.exists(media_path):
-        raise FileNotFoundError(f"Media file not found for Gemini SRT generation: {media_path}")
-
+        raise FileNotFoundError(f"Media file not found for Gemini transcription: {media_path}")
     api_key = _get_colab_gemini_api_key()
     if not api_key:
         raise RuntimeError(
@@ -1230,53 +1596,28 @@ def generate_srt_via_gemini(media_path, out_srt_path, language="auto", model_nam
             "add a secret named GEMINI_API_KEY (free key from Google AI Studio), enable notebook access, and re-run."
         )
 
-    out_p = Path(out_srt_path)
+    out_p = Path(out_json_path)
     out_p.parent.mkdir(parents=True, exist_ok=True)
-    dur = _ffprobe_duration(media_path) or None
-    tmp_mp3 = out_p.parent / "_gemini_srt_audio.mp3"
-    conv = subprocess.run(
-        ["ffmpeg", "-y", "-i", str(media_path), "-vn", "-ac", "1", "-ar", "16000", "-b:a", "48k", "-f", "mp3", str(tmp_mp3)],
-        capture_output=True, text=True,
-    )
-    if conv.returncode != 0 or not tmp_mp3.exists() or tmp_mp3.stat().st_size == 0:
-        raise RuntimeError("Could not extract audio track from media for Gemini transcription.")
-
-    max_bytes = 18 * 1024 * 1024
-    if tmp_mp3.stat().st_size > max_bytes:
-        tmp_mp3.unlink(missing_ok=True)
-        raise RuntimeError("Audio exceeds 18 MB limit for single-shot Gemini transcription. Trim the clip shorter.")
-
-    audio_bytes = tmp_mp3.read_bytes()
-    try:
-        tmp_mp3.unlink(missing_ok=True)
-    except Exception:
-        pass
-
-    try:
-        from google import genai
-        from google.genai import types as gtypes
-    except ImportError:
-        print("[GEMINI SRT] Installing google-genai SDK...")
-        subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", "google-genai"])
-        from google import genai
-        from google.genai import types as gtypes
+    dur = _ffprobe_duration(media_path) or 0.0
+    audio_bytes = _extract_gemini_audio_bytes(media_path, out_p.parent)
+    client, gtypes = _ensure_genai_client(api_key)
 
     safe_lang = re.sub(r"[^a-zA-Z0-9\s\-()]", "", str(language or "auto")).strip()[:40]
-    dur_note = f" Total audio duration is {dur:.2f} seconds." if dur else ""
+    dur_note = f" Total audio duration is {dur:.2f} seconds." if dur > 0 else ""
     lang_note = (
-        f" Expected primary spoken language: {safe_lang}. Keep transcript in that language."
+        f" Expected primary spoken language: {safe_lang}. Keep every word verbatim in that language."
         if safe_lang and safe_lang.lower() != "auto"
         else " Transcribe verbatim in the original spoken language(s)."
     )
     prompt_text = (
-        "Transcribe all spoken dialogue in this audio into subtitle segments with accurate start_sec and end_sec timestamps in seconds."
+        "Transcribe ALL spoken words in this audio with accurate WORD-LEVEL start and end timestamps (in seconds). "
+        "Each array item must contain a single spoken word (keep punctuation attached to the word where natural). "
         f"{dur_note}{lang_note} "
-        "Break lines into short readable subtitle cues (roughly 2 to 6 seconds each, natural phrase breaks). "
+        "Timestamps must be strictly monotonic and match actual speech onset/offset closely. "
         "Skip pure silence or instrumental music with no speech. If there is no speech at all, return []."
     )
 
-    print(f"[GEMINI SRT] Transcribing {Path(media_path).name} ({model_name}, lang={safe_lang or 'auto'})...")
-    client = genai.Client(api_key=api_key)
+    print(f"[GEMINI JSON] Transcribing word-level timings for {Path(media_path).name} ({model_name}, lang={safe_lang or 'auto'})...")
     resp = client.models.generate_content(
         model=model_name,
         contents=[
@@ -1285,9 +1626,9 @@ def generate_srt_via_gemini(media_path, out_srt_path, language="auto", model_nam
         ],
         config=gtypes.GenerateContentConfig(
             system_instruction=(
-                "You are a precise audio subtitle transcriber. Return ONLY a JSON array of subtitle segments "
-                "with accurate monotonic numeric timestamps start_sec and end_sec (in seconds) and verbatim text. "
-                "Never hallucinate words during silence."
+                "You are a precision word-level audio aligner and transcriber. Return ONLY a JSON array of objects "
+                "with keys word (single spoken word), start (numeric seconds), and end (numeric seconds). "
+                "Never drop words, never merge whole sentences into one item, and never hallucinate words during silence."
             ),
             response_mime_type="application/json",
             response_schema={
@@ -1295,28 +1636,350 @@ def generate_srt_via_gemini(media_path, out_srt_path, language="auto", model_nam
                 "items": {
                     "type": "OBJECT",
                     "properties": {
-                        "start_sec": {"type": "NUMBER"},
-                        "end_sec": {"type": "NUMBER"},
-                        "text": {"type": "STRING"},
+                        "word": {"type": "STRING"},
+                        "start": {"type": "NUMBER"},
+                        "end": {"type": "NUMBER"},
                     },
-                    "required": ["start_sec", "end_sec", "text"],
+                    "required": ["word", "start", "end"],
                 },
             },
         ),
     )
 
-    raw_text = getattr(resp, "text", None) or "[]"
-    cues, srt_text, count = _normalize_gemini_segments_to_srt(raw_text, dur)
-    if count == 0 or not srt_text:
-        print("[GEMINI SRT] No spoken dialogue detected in media.")
+    raw_text = str(getattr(resp, "text", None) or "[]").strip()
+    raw_text = re.sub(r"^\x60{3}(?:json)?\s*", "", raw_text, flags=re.I)
+    raw_text = re.sub(r"\s*\x60{3}$", "", raw_text).strip()
+    try:
+        parsed = json.loads(raw_text)
+    except Exception:
+        raise ValueError("Gemini returned malformed JSON for word-level transcription. Please try again.")
+    if isinstance(parsed, dict):
+        raw_words = parsed.get("words") or parsed.get("segments") or []
+    elif isinstance(parsed, list):
+        raw_words = parsed
+    else:
+        raw_words = []
+
+    print(f"[SILENCE DETECT] Scanning {Path(media_path).name} (thresh={silence_threshold} dBFS, min_len={min_silence_len} ms)...")
+    silence_intervals = _detect_silence_intervals(
+        media_path, silence_thresh_db=silence_threshold, min_silence_len_ms=min_silence_len, seek_step_ms=10
+    )
+    output_data = _enrich_words_with_silence(
+        raw_words,
+        silence_intervals,
+        total_duration=dur,
+        audio_path=str(media_path),
+        silence_threshold=silence_threshold,
+        min_silence_len=min_silence_len,
+    )
+    out_p.write_text(json.dumps(output_data, indent=4, ensure_ascii=False), encoding="utf-8")
+    print(f"[GEMINI JSON] Saved {len(output_data['words'])} word(s) & {len(silence_intervals)} silence region(s) -> {out_p}")
+    return str(out_p), output_data
+
+
+class SRTGenerator:
+    """Exact standalone Cell 2 non-AI SRT generator (with chunks/words compatibility)."""
+    def __init__(self, json_path, max_words_per_line=5, max_chars_per_line=50, silence_break_sec=0.15):
+        with open(json_path, "r", encoding="utf-8") as f:
+            self.data = json.load(f)
+
+        # Adaptation for Script A ("chunks") output
+        if "chunks" in self.data and "words" not in self.data:
+            chunks = self.data["chunks"]
+            words = []
+            prev_end = 0.0
+            for i, chunk in enumerate(chunks):
+                start, end = chunk["timestamp"]
+                word_text = chunk["text"].strip()
+                has_punc = bool(word_text and word_text[-1] in (".", "?", "!", "؟"))
+                silence_before = start - prev_end if i > 0 else start
+                words.append({
+                    "start": start,
+                    "end": end,
+                    "word": word_text,
+                    "has_punctuation": has_punc,
+                    "silence_before": silence_before,
+                })
+                prev_end = end
+            self.data["words"] = words
+            if "audio_path" not in self.data:
+                self.data["audio_path"] = str(json_path).replace(".json", ".wav")
+            if "silence_intervals" not in self.data:
+                self.data["silence_intervals"] = []
+
+        self.max_words = max(1, int(max_words_per_line))
+        self.max_chars = max(1, int(max_chars_per_line))
+        self.silence_break_sec = float(silence_break_sec)
+        self.words = self.data.get("words") or []
+        self.global_silence_intervals = self.data.get("silence_intervals", [])
+
+    def format_timestamp(self, seconds):
+        return _fmt_srt_time(max(0.0, float(seconds)))
+
+    def should_break_line(self, current_idx, current_line_words):
+        if current_idx >= len(self.words) - 1:
+            return False
+        current_word = self.words[current_idx]
+        next_word = self.words[current_idx + 1]
+        if current_word.get("has_punctuation") and str(current_word.get("word", "")).endswith((".", "!", "?", "؟")):
+            return True
+        if float(next_word.get("silence_before", 0.0) or 0.0) > self.silence_break_sec:
+            return True
+        if str(current_word.get("word", "")).lower() in ("are", "is", "was", "were", "the", "a", "an"):
+            if len(current_line_words) >= 3:
+                return True
+        return False
+
+    def calculate_line_end_time(self, last_word_idx):
+        return self.words[last_word_idx]["end"]
+
+    def generate_srt(self, output_path=None):
+        if not output_path:
+            output_path = str(self.data["audio_path"]).rsplit(".", 1)[0] + ".srt"
+
+        subtitles = []
+        subtitle_counter = 1
+        i = 0
+        while i < len(self.words):
+            line_words = []
+            char_count = 0
+            while i < len(self.words):
+                current_word = self.words[i]
+                w_txt = str(current_word.get("word", ""))
+                new_chars = len(w_txt) + (1 if line_words else 0)
+                if len(line_words) >= self.max_words or char_count + new_chars > self.max_chars:
+                    if line_words:
+                        break
+                line_words.append(current_word)
+                char_count += new_chars
+                if self.should_break_line(i, line_words):
+                    i += 1
+                    break
+                i += 1
+
+            if line_words:
+                first_word = line_words[0]
+                last_word = line_words[-1]
+                start_time = float(first_word["start"])
+                sil_before = float(first_word.get("silence_before", 0.0) or 0.0)
+                if sil_before > 0.05:
+                    adjustment = 0.18 if sil_before > 0.3 else min(sil_before * 0.4, 0.13)
+                    start_time = max(0.0, start_time - adjustment)
+                end_time = max(start_time + 0.05, float(last_word["end"]))
+                subtitle_text = " ".join(str(w["word"]) for w in line_words).strip()
+                subtitles.append({
+                    "index": subtitle_counter,
+                    "start": start_time,
+                    "end": end_time,
+                    "text": subtitle_text,
+                })
+                subtitle_counter += 1
+
+        # Second pass: eliminate overlaps and adjust timing
+        for j in range(1, len(subtitles)):
+            prev = subtitles[j - 1]
+            curr = subtitles[j]
+            if curr["start"] < prev["end"]:
+                curr["start"] = prev["end"] + 0.001
+            if curr["end"] <= curr["start"]:
+                curr["end"] = curr["start"] + 0.05
+            if j < len(subtitles) - 1:
+                next_start = subtitles[j + 1]["start"]
+                if curr["end"] > next_start:
+                    curr["end"] = max(curr["start"] + 0.05, next_start - 0.001)
+
+        srt_lines = [
+            f"{sub['index']}\n{self.format_timestamp(sub['start'])} --> {self.format_timestamp(sub['end'])}\n{sub['text']}\n\n"
+            for sub in subtitles
+        ]
+        Path(output_path).parent.mkdir(parents=True, exist_ok=True)
+        Path(output_path).write_text("".join(srt_lines), encoding="utf-8")
+        print(f"[SRT NON-AI] Generated {len(subtitles)} cue(s) (max_words={self.max_words}, max_chars={self.max_chars}, pause>{self.silence_break_sec}s) -> {output_path}")
+        return str(output_path), len(subtitles)
+
+
+def _repair_and_build_srt_from_groups(words, raw_groups, max_gap_guard=0.001):
+    """Maps Gemini's semantic word-index ranges onto exact silence-adjusted word timestamps."""
+    n = len(words)
+    if n == 0:
+        return [], ""
+    parsed = []
+    for g in (raw_groups or []):
+        if not isinstance(g, dict):
+            continue
+        try:
+            si = int(g.get("start_idx"))
+            ei = int(g.get("end_idx"))
+        except Exception:
+            continue
+        if ei < si:
+            si, ei = ei, si
+        parsed.append((si, ei))
+    parsed.sort(key=lambda x: (x[0], x[1]))
+
+    groups = []
+    cursor = 0
+    for si, ei in parsed:
+        si = max(cursor, min(n - 1, si))
+        ei = max(si, min(n - 1, ei))
+        if si > cursor:
+            groups.append((cursor, si - 1))
+        if cursor <= ei:
+            groups.append((si, ei))
+            cursor = ei + 1
+        if cursor >= n:
+            break
+    if cursor < n:
+        groups.append((cursor, n - 1))
+
+    subtitles = []
+    for idx, (si, ei) in enumerate(groups, start=1):
+        line_words = words[si : ei + 1]
+        if not line_words:
+            continue
+        first_word, last_word = line_words[0], line_words[-1]
+        start_time = float(first_word["start"])
+        sil_before = float(first_word.get("silence_before", 0.0) or 0.0)
+        if sil_before > 0.05:
+            adjustment = 0.18 if sil_before > 0.3 else min(sil_before * 0.4, 0.13)
+            start_time = max(0.0, start_time - adjustment)
+        end_time = max(start_time + 0.05, float(last_word["end"]))
+        text = " ".join(str(w["word"]).strip() for w in line_words if str(w.get("word", "")).strip()).strip()
+        subtitles.append({"index": idx, "start": start_time, "end": end_time, "text": text})
+
+    for j in range(1, len(subtitles)):
+        prev, curr = subtitles[j - 1], subtitles[j]
+        if curr["start"] < prev["end"]:
+            curr["start"] = prev["end"] + max_gap_guard
+        if curr["end"] <= curr["start"]:
+            curr["end"] = curr["start"] + 0.05
+        if j < len(subtitles) - 1:
+            next_start = subtitles[j + 1]["start"]
+            if curr["end"] > next_start:
+                curr["end"] = max(curr["start"] + 0.05, next_start - max_gap_guard)
+
+    srt_blocks = [
+        f"{sub['index']}\n{_fmt_srt_time(sub['start'])} --> {_fmt_srt_time(sub['end'])}\n{sub['text']}"
+        for sub in subtitles
+    ]
+    return subtitles, "\n\n".join(srt_blocks) + ("\n" if srt_blocks else "")
+
+
+def generate_srt_from_json_via_gemini(
+    json_path,
+    out_srt_path,
+    max_words_per_line=4,
+    max_chars_per_line=20,
+    silence_break_sec=0.15,
+    model_name="gemini-2.5-flash",
+    language="auto",
+):
+    """Uses Gemini to understand the full transcript meaning, grammar, rhythm, and pauses
+    so subtitle breaks feel natural instead of robotic — while keeping exact word timestamps.
+    """
+    gen = SRTGenerator(
+        json_path,
+        max_words_per_line=max_words_per_line,
+        max_chars_per_line=max_chars_per_line,
+        silence_break_sec=silence_break_sec,
+    )
+    words = gen.words
+    if not words:
+        print("[SRT AI] JSON has 0 words — skipping SRT generation.")
         return "", 0
-    out_p.write_text(srt_text, encoding="utf-8")
-    print(f"[GEMINI SRT] Saved {count} cues -> {out_p}")
-    return str(out_p), count
+
+    api_key = _get_colab_gemini_api_key()
+    if not api_key:
+        print("[SRT AI] GEMINI_API_KEY not found — falling back to non-AI SRTGenerator.")
+        return gen.generate_srt(out_srt_path)
+
+    client, _gtypes = _ensure_genai_client(api_key)
+    full_text = " ".join(str(w.get("word", "")).strip() for w in words).strip()
+    word_rows = [
+        {
+            "i": idx,
+            "w": str(w.get("word", "")).strip(),
+            "dur": round(float(w.get("end", 0.0)) - float(w.get("start", 0.0)), 3),
+            "sil_before": round(float(w.get("silence_before", 0.0) or 0.0), 3),
+            "punc": bool(w.get("has_punctuation", False)),
+        }
+        for idx, w in enumerate(words)
+    ]
+
+    prompt_text = (
+        f"You are creating natural, human-feeling subtitle lines for a {language} short-form video.\n"
+        f"Target guidelines (inspired by our SRTGenerator script):\n"
+        f"- Soft target max_words_per_line: {int(max_words_per_line)}\n"
+        f"- Soft target max_chars_per_line: {int(max_chars_per_line)}\n"
+        f"- Natural pause break threshold: silence_before > {float(silence_break_sec):.2f}s\n"
+        f"- Prefer breaking after ending punctuation (. ! ? ؟) and meaningful pauses.\n"
+        f"\n"
+        f"IMPORTANT — You have permission to bend those numbers slightly whenever strict mechanical splitting "
+        f"would sound robotic or cut a natural phrase, idiom, compound verb, poetic line, or possessive construct in half. "
+        f"Read the WHOLE transcript first to understand context and emotion, then group words into crisp, readable, "
+        f"meaningful cues.\n"
+        f"\n"
+        f"STRICT TECHNICAL RULE:\n"
+        f"Return ONLY a JSON array of contiguous, non-overlapping word-index ranges [start_idx, end_idx] (inclusive) "
+        f"covering every index from 0 to {len(words) - 1} in order. Do NOT skip, repeat, or rewrite any word.\n"
+        f"\n"
+        f"FULL TRANSCRIPT:\n{full_text}\n\n"
+        f"WORDS (index, text, duration, silence_before, has_punctuation):\n"
+        f"{json.dumps(word_rows, ensure_ascii=False)}"
+    )
+
+    try:
+        print(f"[SRT AI] Grouping {len(words)} word(s) naturally with {model_name} (target ~{max_words_per_line}w / ~{max_chars_per_line}c)...")
+        resp = client.models.generate_content(
+            model=model_name,
+            contents=prompt_text,
+            config={
+                "system_instruction": (
+                    "You are an expert subtitle editor for short-form video (Persian, Arabic, English, multilingual). "
+                    "Group word indices into natural, meaningful, emotionally paced subtitle lines that feel human-edited, "
+                    "never robotic. Cover every word index from 0 to N-1 exactly once in order."
+                ),
+                "response_mime_type": "application/json",
+                "response_schema": {
+                    "type": "ARRAY",
+                    "items": {
+                        "type": "OBJECT",
+                        "properties": {
+                            "start_idx": {"type": "INTEGER"},
+                            "end_idx": {"type": "INTEGER"},
+                        },
+                        "required": ["start_idx", "end_idx"],
+                    },
+                },
+            },
+        )
+        raw_text = str(getattr(resp, "text", None) or "[]").strip()
+        raw_text = re.sub(r"^\x60{3}(?:json)?\s*", "", raw_text, flags=re.I)
+        raw_text = re.sub(r"\s*\x60{3}$", "", raw_text).strip()
+        raw_groups = json.loads(raw_text)
+        subtitles, srt_text = _repair_and_build_srt_from_groups(words, raw_groups)
+        if not subtitles or not srt_text:
+            raise ValueError("Empty AI grouping output.")
+        out_p = Path(out_srt_path)
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        out_p.write_text(srt_text, encoding="utf-8")
+        print(f"[SRT AI] Generated {len(subtitles)} natural cue(s) -> {out_p}")
+        return str(out_p), len(subtitles)
+    except Exception as _ai_err:
+        print(f"[SRT AI] Gemini split failed ({_ai_err}) — falling back to exact non-AI SRTGenerator.")
+        return gen.generate_srt(out_srt_path)
+
+
+def generate_srt_via_gemini(media_path, out_srt_path, language="auto", model_name="gemini-2.5-flash"):
+    """Backwards-compatible helper: transcribes to JSON next to out_srt_path, then creates SRT."""
+    out_p = Path(out_srt_path)
+    stem = Path(str(media_path).replace("\\", "/")).stem or "audio"
+    json_path = out_p.parent / f"transcribed-{stem}.json"
+    jp, _data = transcribe_audio_to_json_via_gemini(media_path, str(json_path), language=language, model_name=model_name)
+    return generate_srt_from_json_via_gemini(jp, str(out_p), model_name=model_name, language=language)
 
 
 def extract_srt_from_json_file(json_path, out_srt_path=None):
-    """Python port of jsonSrtExtractor.ts: extracts raw SRT or Whisper segments/subtitles/cues/words from JSON."""
     if not json_path or not os.path.exists(json_path):
         return "", 0, ""
     try:
@@ -1424,6 +2087,108 @@ def _parse_srt_text(srt_text):
     return cues
 
 
+# ── MASAF AUTOMATION "RTL correction - All lines" (runs BEFORE karaoke FX) ──
+_RTL_LRE = "\u202A"
+_RTL_RLE = "\u202B"
+_RTL_PDF = "\u202C"
+_RTL_LRO = "\u202D"
+_RTL_RLO = "\u202E"
+_RTL_CHARS_RE = re.compile(r"[ءآأابپتةثجچحخدذرزژسشصضطظعغفقکكگلمنوهیي۔]")
+_RTL_WEAK_BETWEEN_DIGITS_RE = re.compile(r"(\d)([~!@#$%^&*\-+=;|×÷٪?؟\\/])(\d)")
+_RTL_PUNCT_BEFORE_RE = re.compile(r"\s+([.,،?؟:؛!;۔])")
+_RTL_PUNCT_AFTER_RE = re.compile(r"([.,،?؟:؛!;۔])([^\s.,،?؟:؛!;۔])")
+_RTL_START_BR_BEFORE_RE = re.compile(r"([^\s({[<«“])([({[<«“])")
+_RTL_START_BR_AFTER_RE = re.compile(r"([({[<«“])\s+")
+_RTL_END_BR_BEFORE_RE = re.compile(r"\s+([)}\]>»”])")
+_RTL_END_BR_AFTER_RE = re.compile(r"([)}\]>»”])([^\s)}\]>»”.,،?؟:؛!;۔({[<«“])")
+_RTL_LAST_PUNCT_RE = re.compile(r"([.,?!؟:،۔؛]\s*$)")
+_RTL_DRAWING_RE = re.compile(r"\{\\p[1-9]\d*")
+_RTL_PARTS_RE = re.compile(r"(\{[^}]*\})")
+_RTL_TOK_HARD_NL = "\uE000ASSNL\uE001"
+_RTL_TOK_SOFT_NL = "\uE000ASSnl\uE001"
+_RTL_TOK_HARD_SP = "\uE000ASSh\uE001"
+
+
+def _rtl_remove_chars(s):
+    for _ch in (_RTL_RLE, _RTL_PDF, _RTL_LRE, _RTL_LRO, _RTL_RLO):
+        s = s.replace(_ch, "")
+    return s
+
+
+def _rtl_can_correct(text):
+    return ("\\dcrtl" not in text) and (not _RTL_DRAWING_RE.search(text))
+
+
+def _rtl_normalize_spacing(raw):
+    s = raw.replace("\\N", _RTL_TOK_HARD_NL).replace("\\n", _RTL_TOK_SOFT_NL).replace("\\h", _RTL_TOK_HARD_SP)
+    s = _rtl_remove_chars(s)
+    s = re.sub(r" {2,}|\t+", " ", s)
+    s = _RTL_PUNCT_BEFORE_RE.sub(r"\1", s)
+    s = _RTL_PUNCT_AFTER_RE.sub(r"\1 \2", s)
+    s = _RTL_START_BR_BEFORE_RE.sub(r"\1 \2", s)
+    s = _RTL_START_BR_AFTER_RE.sub(r"\1", s)
+    s = _RTL_END_BR_BEFORE_RE.sub(r"\1", s)
+    s = _RTL_END_BR_AFTER_RE.sub(r"\1 \2", s)
+    s = s.replace(f" {_RTL_TOK_HARD_NL}", _RTL_TOK_HARD_NL).replace(f" {_RTL_TOK_SOFT_NL}", _RTL_TOK_SOFT_NL)
+    return s.replace(_RTL_TOK_HARD_NL, "\\N").replace(_RTL_TOK_SOFT_NL, "\\n").replace(_RTL_TOK_HARD_SP, "\\h")
+
+
+def _rtl_add_rle_non_alpha(s):
+    replaced = s
+    for _ in range(16):
+        nxt = _RTL_WEAK_BETWEEN_DIGITS_RE.sub(f"\\1{_RTL_RLE}\\2{_RTL_PDF}\\3", replaced)
+        if nxt == replaced:
+            break
+        replaced = nxt
+    replaced = _RTL_LAST_PUNCT_RE.sub(f"{_RTL_PDF}{_RTL_RLE}\\1", replaced)
+    replaced = replaced.replace("\\N", f"\\N{_RTL_RLE}")
+    return f"{_RTL_RLE}{replaced}"
+
+
+def rtl_correct_text_if_allowed(text, no_normalize=False):
+    if not text or not _rtl_can_correct(text):
+        return text
+    out = []
+    for part in _RTL_PARTS_RE.split(text):
+        if not part:
+            continue
+        if part.startswith("{") and part.endswith("}"):
+            out.append(part)
+            continue
+        cur = part if no_normalize else _rtl_normalize_spacing(part)
+        if _RTL_CHARS_RE.search(cur):
+            cur = _rtl_add_rle_non_alpha(cur)
+        out.append(cur)
+    return "".join(out)
+
+
+def _apply_rtl_correction_to_srt_text(srt_text):
+    """Applies MasafAutomation RTL correction to every cue body in SRT text (fallback for older repo versions)."""
+    norm = srt_text.lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
+    blocks = re.split(r"\n{2,}", norm.strip())
+    out_blocks = []
+    corrected = 0
+    for blk in blocks:
+        lines = blk.split("\n")
+        if len(lines) < 2:
+            out_blocks.append(blk)
+            continue
+        t_idx = 1 if lines[0].strip().isdigit() else 0
+        if t_idx >= len(lines) or "-->" not in lines[t_idx]:
+            out_blocks.append(blk)
+            continue
+        body_joined = "\\N".join(ln.strip() for ln in lines[t_idx + 1:] if ln.strip())
+        if not body_joined:
+            out_blocks.append(blk)
+            continue
+        ass_body = _srt_inline_to_ass(body_joined)
+        fixed = rtl_correct_text_if_allowed(ass_body)
+        if fixed != ass_body:
+            corrected += 1
+        out_blocks.append("\n".join(lines[:t_idx + 1] + fixed.split("\\N")))
+    return "\n\n".join(out_blocks) + "\n", corrected
+
+
 def _srt_inline_to_ass(text):
     s = re.sub(r"<i>", r"{\\i1}", text, flags=re.I)
     s = re.sub(r"</i>", r"{\\i0}", s, flags=re.I)
@@ -1445,13 +2210,13 @@ def _rescale_ass_style_line(style_line, sx, sy):
     if len(parts) < 23:
         return style_line
     try:
-        parts[2] = str(max(8, int(round(float(parts[2]) * sy))))  # Fontsize
-        parts[13] = f"{float(parts[13]) * sx:.1f}"  # Spacing
-        parts[16] = f"{float(parts[16]) * sy:.1f}"  # Outline
-        parts[17] = f"{float(parts[17]) * sy:.1f}"  # Shadow
-        parts[19] = str(max(0, int(round(float(parts[19]) * sx))))  # MarginL
-        parts[20] = str(max(0, int(round(float(parts[20]) * sx))))  # MarginR
-        parts[21] = str(max(0, int(round(float(parts[21]) * sy))))  # MarginV
+        parts[2] = str(max(8, int(round(float(parts[2]) * sy))))
+        parts[13] = f"{float(parts[13]) * sx:.1f}"
+        parts[16] = f"{float(parts[16]) * sy:.1f}"
+        parts[17] = f"{float(parts[17]) * sy:.1f}"
+        parts[19] = str(max(0, int(round(float(parts[19]) * sx))))
+        parts[20] = str(max(0, int(round(float(parts[20]) * sx))))
+        parts[21] = str(max(0, int(round(float(parts[21]) * sy))))
     except Exception:
         return style_line
     return f"{prefix}: {','.join(parts)}"
@@ -1490,8 +2255,7 @@ def _warn_missing_ass_fonts(style_lines, fonts_dir, event_lines=None):
         missing.append(nm)
     if missing:
         print(f"[FONTS WARNING] Missing font(s) on this machine & in '{fd or 'fonts'}': {', '.join(missing)}.")
-        print("                Linux/Colab will substitute a fallback font (which can change style/weight/case or hide Persian/Arabic glyphs).")
-        print("                Upload matching .ttf/.otf font files (including Bold/Black weights) into your repo/Drive 'fonts/' folder to render identically to Studio.")
+        print("                Linux/Colab will substitute a fallback font. Upload matching .ttf/.otf files into 'fonts/' (or enable upload_custom_fonts).")
 
     if event_lines:
         has_rtl = any(
@@ -1505,15 +2269,14 @@ def _warn_missing_ass_fonts(style_lines, fonts_dir, event_lines=None):
                 if not res_fa.stdout.strip() and not res_ar.stdout.strip():
                     print("[CRITICAL SUBTITLE FONT ERROR] Subtitle .ass contains Persian/Arabic text, NO font files were found in")
                     print(f"                                '{fd or 'fonts'}', and Linux has NO Persian/Arabic fallback font installed!")
-                    print("                                Subtitles WILL render completely INVISIBLE until you upload your font")
-                    print("                                (e.g. Morabba-Bold.ttf) into 'fonts/' or install fonts-noto-core / fonts-vazirmatn.")
             except Exception:
                 pass
 
 
-def build_subtitle_ass_from_srt(srt_text, out_ass_path, cfg, custom_style_ass_path=""):
-    """Converts SRT cues into resolution-locked subtitle.ass using the selected style
-    (active app style, Shorts Bold White, Editorial Gold, or custom .ass file).
+def build_subtitle_ass_from_srt(srt_text, out_ass_path, cfg, custom_style_ass_path="", app_root=None, save_style_to_repo=False):
+    """Converts SRT cues into resolution-locked subtitle.ass.
+    Whenever a custom/saved .ass style contains Aegisub karaoke code/template lines
+    (or when src/utils/subtitles.ts is available), executes the EXACT Studio TS engine!
     """
     cues = _parse_srt_text(srt_text)
     if not cues:
@@ -1521,25 +2284,88 @@ def build_subtitle_ass_from_srt(srt_text, out_ass_path, cfg, custom_style_ass_pa
         return "", 0
 
     w, h = int(cfg["width"]), int(cfg["height"])
+    layer = int(cfg.get("eq_layer", 0) or 0) + 10
     preset = str(cfg.get("subtitle_style_preset") or "active_app_style").strip()
+    root_p = Path(app_root) if app_root is not None else resolve_app_root(cfg)
+
+    use_style_path = custom_style_ass_path if (custom_style_ass_path and os.path.exists(custom_style_ass_path)) else ""
+    if not use_style_path and preset in ("custom_ass_file", "saved_repo_style"):
+        use_style_path = _resolve_repo_style_ass(root_p, str(cfg.get("subtitle_style_ass_path") or "").strip())
+
+    # Prefer the EXACT Studio TypeScript engine whenever using a custom/saved .ass file
+    # (mandatory for karaoke templates with code/template lines).
+    if use_style_path:
+        raw_style = Path(use_style_path).read_text(encoding="utf-8", errors="ignore")
+        has_karaoke = _has_karaoke_template_lines(raw_style)
+        sub_ts_exists = (root_p / "src" / "utils" / "subtitles.ts").exists()
+        if sub_ts_exists:
+            run_rtl = bool(cfg.get("rtl_correction_all_lines", False))
+            srt_tmp = Path(out_ass_path).parent / "subtitle.srt"
+            srt_tmp.parent.mkdir(parents=True, exist_ok=True)
+            srt_tmp.write_text(srt_text, encoding="utf-8")
+            print(f"[EXACT ENGINE] Running Studio src/utils/subtitles.ts + assKaraokeEngine.ts on '{Path(use_style_path).name}' (karaoke={has_karaoke}, rtl_fix={run_rtl})...")
+            out_p_str, meta = run_exact_studio_subtitle_engine(
+                app_root=root_p,
+                srt_path=str(srt_tmp),
+                style_ass_path=use_style_path,
+                out_ass_path=str(out_ass_path),
+                w=w,
+                h=h,
+                layer=layer,
+                save_to_styles=save_style_to_repo,
+                fallback_name=str(cfg.get("_uploaded_style_filename") or Path(use_style_path).name),
+                rtl_correction_all_lines=run_rtl,
+            )
+            if run_rtl and meta.get("rtlCorrectedCount") is None:
+                # Repo on Drive predates assRtlCorrection.ts — apply exact Python RTL fix BEFORE karaoke FX and re-run once
+                fixed_srt, py_rtl_cnt = _apply_rtl_correction_to_srt_text(srt_text)
+                rtl_srt_tmp = Path(out_ass_path).parent / "_subtitle_rtl_pre.srt"
+                rtl_srt_tmp.write_text(fixed_srt, encoding="utf-8")
+                try:
+                    print(f"[RTL CORRECTION] Repo lacks assRtlCorrection.ts — applied Python MasafAutomation RTL fix ({py_rtl_cnt} cue(s)) before karaoke FX...")
+                    out_p_str, meta = run_exact_studio_subtitle_engine(
+                        app_root=root_p,
+                        srt_path=str(rtl_srt_tmp),
+                        style_ass_path=use_style_path,
+                        out_ass_path=str(out_ass_path),
+                        w=w,
+                        h=h,
+                        layer=layer,
+                        save_to_styles=save_style_to_repo,
+                        fallback_name=str(cfg.get("_uploaded_style_filename") or Path(use_style_path).name),
+                        rtl_correction_all_lines=False,
+                    )
+                    meta["rtlCorrectedCount"] = py_rtl_cnt
+                finally:
+                    rtl_srt_tmp.unlink(missing_ok=True)
+            st_lines, ev_lines = _extract_ass_sections(Path(out_p_str).read_text(encoding="utf-8", errors="ignore"))
+            _warn_missing_ass_fonts(st_lines, cfg.get("fonts_dir"), ev_lines)
+            rtl_note = f" | rtl_fixed={meta.get('rtlCorrectedCount')}" if run_rtl else ""
+            print(
+                f"[SUBTITLE.ASS] Exact Studio engine done! style='{meta.get('name')}' "
+                f"| cues={meta.get('cueCount')} | karaoke={meta.get('usedKaraokeEngine')} "
+                f"| fx_lines={meta.get('appliedFxCount')}{rtl_note} | rescaled={meta.get('rescaledFrom')} -> {out_p_str}"
+            )
+            if meta.get("requiredFonts"):
+                print(f"[SUBTITLE.ASS] Required font(s): {', '.join(meta['requiredFonts'])}")
+            return out_p_str, int(meta.get("cueCount") or len(cues))
+        elif has_karaoke:
+            raise RuntimeError(
+                f"Style '{use_style_path}' contains Aegisub karaoke template/code lines, "
+                f"but {root_p / 'src/utils/subtitles.ts'} was not found. Enable clone_github_repo or check app_root_dir."
+            )
+
+    # Built-in / active_app_style simple non-karaoke fallback
     style_name = "ShortsSub"
     src_x, src_y = w, h
     style_lines = []
-
-    if preset == "custom_ass_file" or (custom_style_ass_path and os.path.exists(custom_style_ass_path)):
-        if custom_style_ass_path and os.path.exists(custom_style_ass_path):
-            raw = Path(custom_style_ass_path).read_text(encoding="utf-8", errors="ignore").lstrip("\ufeff")
-            mx = re.search(r"^PlayResX:\s*(\d+)", raw, re.M | re.I)
-            my = re.search(r"^PlayResY:\s*(\d+)", raw, re.M | re.I)
-            if mx:
-                src_x = max(1, int(mx.group(1)))
-            if my:
-                src_y = max(1, int(my.group(1)))
-            st_sec, _ = _extract_ass_sections(raw)
-            if st_sec:
-                style_lines = st_sec
-                style_name = st_sec[0].split(":", 1)[1].split(",", 1)[0].strip() or "Default"
-                print(f"[SUBTITLE STYLE] Loaded custom .ass style '{style_name}' ({src_x}x{src_y}) from {custom_style_ass_path}")
+    if use_style_path:
+        raw = Path(use_style_path).read_text(encoding="utf-8", errors="ignore").lstrip("\ufeff")
+        src_x, src_y = _extract_ass_playres(raw, w, h)
+        st_sec, _ = _extract_ass_sections(raw)
+        if st_sec:
+            style_lines = st_sec
+            style_name = st_sec[0].split(":", 1)[1].split(",", 1)[0].strip() or "Default"
 
     if not style_lines and preset == "active_app_style":
         app_lines = list(cfg.get("active_subtitle_style_lines") or [])
@@ -1559,7 +2385,6 @@ def build_subtitle_ass_from_srt(srt_text, out_ass_path, cfg, custom_style_ass_pa
     sx, sy = w / float(max(1, src_x)), h / float(max(1, src_y))
     needs_rescale = abs(sx - 1.0) > 0.001 or abs(sy - 1.0) > 0.001
     out_styles = [_rescale_ass_style_line(ln, sx, sy) for ln in style_lines]
-    layer = int(cfg.get("eq_layer", 0) or 0) + 10
     note = f" · matched {src_x}x{src_y} -> {w}x{h}" if needs_rescale else ""
 
     header = [
@@ -1580,27 +2405,39 @@ def build_subtitle_ass_from_srt(srt_text, out_ass_path, cfg, custom_style_ass_pa
         "[Events]",
         "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
     ]
-    dialogues = [
-        f"Dialogue: {layer},{_fmt_ass_time(c['start_sec'])},{_fmt_ass_time(c['end_sec'])},{style_name},,0,0,0,,{_srt_inline_to_ass(c['text'])}"
-        for c in cues
-    ]
+    run_rtl = bool(cfg.get("rtl_correction_all_lines", False))
+    rtl_cnt = 0
+    dialogues = []
+    for c in cues:
+        ev_text = _srt_inline_to_ass(c["text"])
+        if run_rtl:
+            fixed_text = rtl_correct_text_if_allowed(ev_text)
+            if fixed_text != ev_text:
+                rtl_cnt += 1
+            ev_text = fixed_text
+        dialogues.append(f"Dialogue: {layer},{_fmt_ass_time(c['start_sec'])},{_fmt_ass_time(c['end_sec'])},{style_name},,0,0,0,,{ev_text}")
     out_p = Path(out_ass_path)
     out_p.parent.mkdir(parents=True, exist_ok=True)
     out_p.write_text("\n".join(header + dialogues) + "\n", encoding="utf-8")
-    _warn_missing_ass_fonts(out_styles, cfg.get("fonts_dir"))
-    print(f"[SUBTITLE.ASS] Generated {len(dialogues)} cues (style={style_name}{note}) -> {out_p}")
+    _warn_missing_ass_fonts(out_styles, cfg.get("fonts_dir"), dialogues)
+    rtl_note = f", rtl_fixed={rtl_cnt}" if run_rtl else ""
+    print(f"[SUBTITLE.ASS] Generated {len(dialogues)} cues (style={style_name}{note}{rtl_note}) -> {out_p}")
     return str(out_p), len(dialogues)
 
 
+def _compute_subtitle_style_sig(cfg, style_ass_path, w, h):
+    preset = str(cfg.get("subtitle_style_preset") or "active_app_style")
+    style_sha = ""
+    if style_ass_path and os.path.exists(style_ass_path):
+        style_sha = hashlib.sha1(Path(style_ass_path).read_bytes()).hexdigest()[:12]
+    elif preset == "active_app_style":
+        raw_lines = "\n".join(cfg.get("active_subtitle_style_lines") or [])
+        style_sha = hashlib.sha1(raw_lines.encode("utf-8")).hexdigest()[:12]
+    payload = f"{preset}|{style_sha}|{w}x{h}|layer{int(cfg.get('eq_layer', 0) or 0) + 10}|rtl{1 if cfg.get('rtl_correction_all_lines') else 0}"
+    return hashlib.sha1(payload.encode("utf-8")).hexdigest()[:16]
+
+
 def run_subs_and_eq_pipeline(cfg):
-    """Runs the EXACT Subs & EQ tab workflow before preview or final render, with smart cache/skip:
-    - Temp folder is named after the folder containing main_video_path.
-    - Before generating EQ .ass / subtitle.srt / subtitle.ass / merged_eq_and_subs.ass:
-      1) If a direct path is provided and exists -> SKIP generation and reuse it.
-      2) Else if the artifact already exists inside work_dir -> CACHE HIT, skip generation and reuse it.
-      3) Only generate when missing.
-    - Also normalizes legacy \\an5\\pos(x,y) EQ drawings to \\an7\\pos(0,0) for Linux libass.
-    """
     app_root = resolve_app_root(cfg)
     raw_work = str(cfg.get("work_dir") or "temp_audio").strip()
     work = Path(raw_work) if Path(raw_work).is_absolute() else (app_root / raw_work)
@@ -1623,6 +2460,7 @@ def run_subs_and_eq_pipeline(cfg):
     burn_mode = str(cfg.get("ass_burn_mode") or "merged")
     want_eq = burn_mode in ("merged", "eq")
     want_sub = burn_mode in ("merged", "subs")
+    force_sub = bool(cfg.get("force_rebuild_subtitles", False))
 
     def _non_empty(p):
         try:
@@ -1630,7 +2468,7 @@ def run_subs_and_eq_pipeline(cfg):
         except Exception:
             return False
 
-    # Step 1: EQ .ass (direct path -> cached in work_dir -> generate fresh)
+    # Step 1: EQ .ass
     eq_out = ""
     eq_was_generated = False
     raw_eq = str(cfg.get("eq_ass_path") or "").strip()
@@ -1662,13 +2500,22 @@ def run_subs_and_eq_pipeline(cfg):
                 eq_was_generated = True
                 cfg["eq_ass_path"] = eq_out
 
-    # Step 2: SRT acquisition (direct srt_path -> cached work_dir/subtitle.srt -> JSON -> Gemini)
+    # Step 2: SRT acquisition
+    # - Direct srt_path always wins.
+    # - When generate_srt_with_gemini is CHECKED: reuse/create transcribed-<filename>.json (or subtitle_json_path)
+    #   and ALWAYS REWRITE work_dir/subtitle.srt using AI (Gemini natural breaks) or exact non-AI SRTGenerator.
+    # - When generate_srt_with_gemini is UNCHECKED: skip SRT generation (reuse existing subtitle.srt if present).
     srt_text = ""
     srt_was_updated = False
     cached_srt = work / "subtitle.srt"
     raw_srt = str(cfg.get("srt_path") or "").strip()
     raw_sub_json = str(cfg.get("subtitle_json_path") or "").strip()
     cand_srt = resolve_media_path(raw_srt, app_root, work) if raw_srt else ""
+    want_gen_srt = bool(cfg.get("generate_srt_with_gemini", False))
+
+    media_stem_src = main_path if (main_path and os.path.exists(main_path)) else (audio_src or raw_main or "media")
+    media_stem = re.sub(r'[<>:"/\\|?*]+', "_", Path(str(media_stem_src).replace("\\", "/")).stem).strip(" ._") or "media"
+    transcribed_json_path = work / f"transcribed-{media_stem}.json"
 
     if raw_srt and _non_empty(cand_srt):
         srt_text = Path(cand_srt).read_text(encoding="utf-8", errors="ignore")
@@ -1677,43 +2524,121 @@ def run_subs_and_eq_pipeline(cfg):
             cached_srt.write_text(srt_text, encoding="utf-8")
             srt_was_updated = True
         print(f"[SKIP SRT GEN] Direct srt_path exists -> {cand_srt}")
+    elif want_gen_srt:
+        active_json = ""
+        if raw_sub_json:
+            cand_json = resolve_media_path(raw_sub_json, app_root, work)
+            if _non_empty(cand_json):
+                active_json = cand_json
+                print(f"[JSON INPUT] Using subtitle_json_path -> {active_json}")
+            else:
+                print(f"[JSON INPUT] Warning: subtitle_json_path not found -> {cand_json}")
+
+        if not active_json:
+            if _non_empty(transcribed_json_path) and not bool(cfg.get("force_retranscribe_json", False)):
+                active_json = str(transcribed_json_path)
+                print(f"[CACHE HIT JSON] Reusing {transcribed_json_path.name} (set force_retranscribe_json=True to re-transcribe)")
+            elif audio_src and os.path.exists(audio_src):
+                active_json, _tdata = transcribe_audio_to_json_via_gemini(
+                    audio_src,
+                    str(transcribed_json_path),
+                    language=str(cfg.get("gemini_language") or "auto"),
+                    model_name=str(cfg.get("gemini_model") or "gemini-2.5-flash"),
+                    silence_threshold=float(cfg.get("silence_threshold", -40.0)),
+                    min_silence_len=int(cfg.get("min_silence_len", 30)),
+                )
+            else:
+                print("[GEMINI JSON] Warning: no audio/video file found to transcribe.")
+
+        if active_json and _non_empty(active_json):
+            try:
+                _jdata = json.loads(Path(active_json).read_text(encoding="utf-8", errors="ignore"))
+            except Exception:
+                _jdata = {}
+            has_word_or_chunk = isinstance(_jdata, dict) and (
+                (isinstance(_jdata.get("words"), list) and len(_jdata.get("words")) > 0)
+                or (isinstance(_jdata.get("chunks"), list) and len(_jdata.get("chunks")) > 0)
+            )
+            if has_word_or_chunk:
+                max_w = max(1, int(cfg.get("max_words_per_line", 4)))
+                max_c = max(1, int(cfg.get("max_chars_per_line", 20)))
+                sil_brk = float(cfg.get("silence_break_sec", 0.15))
+                if bool(cfg.get("use_gemini_for_srt_split", True)):
+                    srt_saved_path, _cnt = generate_srt_from_json_via_gemini(
+                        active_json,
+                        str(cached_srt),
+                        max_words_per_line=max_w,
+                        max_chars_per_line=max_c,
+                        silence_break_sec=sil_brk,
+                        model_name=str(cfg.get("gemini_model") or "gemini-2.5-flash"),
+                        language=str(cfg.get("gemini_language") or "auto"),
+                    )
+                else:
+                    srt_saved_path, _cnt = SRTGenerator(
+                        active_json,
+                        max_words_per_line=max_w,
+                        max_chars_per_line=max_c,
+                        silence_break_sec=sil_brk,
+                    ).generate_srt(str(cached_srt))
+                if srt_saved_path and _non_empty(srt_saved_path):
+                    srt_text = Path(srt_saved_path).read_text(encoding="utf-8", errors="ignore")
+                    srt_was_updated = True
+            else:
+                srt_text, _cnt, _fld = extract_srt_from_json_file(active_json, str(cached_srt))
+                if srt_text:
+                    srt_was_updated = True
     elif _non_empty(cached_srt):
         srt_text = cached_srt.read_text(encoding="utf-8", errors="ignore")
-        print(f"[CACHE HIT SRT] Reusing existing subtitle.srt in project temp folder -> {cached_srt}")
-    elif raw_sub_json:
-        cand_json = resolve_media_path(raw_sub_json, app_root, work)
-        if _non_empty(cand_json):
-            srt_text, _cnt, _fld = extract_srt_from_json_file(cand_json, str(cached_srt))
-            if srt_text:
-                srt_was_updated = True
-        else:
-            print(f"[JSON->SRT] Warning: subtitle_json_path not found -> {cand_json}")
-    elif bool(cfg.get("generate_srt_with_gemini", False)):
-        if audio_src and os.path.exists(audio_src):
-            srt_saved_path, _cnt = generate_srt_via_gemini(
-                audio_src,
-                str(cached_srt),
-                language=str(cfg.get("gemini_language") or "auto"),
-                model_name=str(cfg.get("gemini_model") or "gemini-2.5-flash"),
-            )
-            if srt_saved_path and _non_empty(srt_saved_path):
-                srt_text = Path(srt_saved_path).read_text(encoding="utf-8", errors="ignore")
-                srt_was_updated = True
-        else:
-            print("[GEMINI SRT] Warning: no audio/video file found to transcribe.")
+        print(f"[SKIP SRT GEN] generate_srt_with_gemini is unchecked — reusing existing {cached_srt}")
     elif raw_srt:
         print(f"[SRT INPUT] Warning: srt_path not found -> {cand_srt}")
+    else:
+        print("[SKIP SRT GEN] generate_srt_with_gemini is unchecked — skipping SRT generation.")
 
-    # Step 3: subtitle.ass (direct subtitle_ass_path -> cached work_dir/subtitle.ass -> convert from SRT)
+    # Step 2b: Resolve subtitle style .ass path & register uploaded styles in styles/saved_styles.json
+    raw_style_path = str(cfg.get("subtitle_style_ass_path") or "").strip()
+    custom_style = resolve_media_path(raw_style_path, app_root, work) if raw_style_path else ""
+    if str(cfg.get("subtitle_style_preset") or "") in ("custom_ass_file", "saved_repo_style") and (not custom_style or not os.path.exists(custom_style)):
+        custom_style = _resolve_repo_style_ass(app_root, raw_style_path)
+    save_style_to_repo = bool(cfg.get("_save_uploaded_style_to_repo", False))
+    if save_style_to_repo and custom_style and os.path.exists(custom_style) and not srt_text:
+        try:
+            run_exact_studio_subtitle_engine(
+                app_root=app_root,
+                srt_path="",
+                style_ass_path=custom_style,
+                out_ass_path=str(work / "subtitle.ass"),
+                w=w,
+                h=h,
+                layer=int(cfg.get("eq_layer", 0) or 0) + 10,
+                save_to_styles=True,
+                fallback_name=str(cfg.get("_uploaded_style_filename") or Path(custom_style).name),
+            )
+            print(f"[SUBTITLE STYLE] Registered '{Path(custom_style).name}' in styles/saved_styles.json.")
+        except Exception as _reg_err:
+            print(f"[SUBTITLE STYLE] Could not register style metadata: {_reg_err}")
+
+    # Step 3: subtitle.ass (automatically rebuilds if style changed or force_rebuild_subtitles=True)
     sub_out = ""
     sub_was_generated = False
     raw_sub = str(cfg.get("subtitle_ass_path") or "").strip()
     direct_sub = resolve_media_path(raw_sub, app_root, work) if raw_sub else ""
     cached_sub = work / "subtitle.ass"
-    custom_style = resolve_media_path(str(cfg.get("subtitle_style_ass_path") or "").strip(), app_root, work) if str(cfg.get("subtitle_style_ass_path") or "").strip() else ""
+    sig_file = work / ".subtitle_style_sig.txt"
+    cur_style_sig = _compute_subtitle_style_sig(cfg, custom_style, w, h)
+    prev_style_sig = sig_file.read_text(encoding="utf-8").strip() if sig_file.exists() else ""
+    style_changed = bool(srt_text and (cur_style_sig != prev_style_sig or force_sub))
 
     if want_sub or srt_text:
-        if _non_empty(direct_sub) and not srt_was_updated:
+        if style_changed:
+            sub_out, _n_cues = build_subtitle_ass_from_srt(
+                srt_text, str(cached_sub), cfg, custom_style, app_root=app_root, save_style_to_repo=save_style_to_repo
+            )
+            if sub_out:
+                sig_file.write_text(cur_style_sig, encoding="utf-8")
+                sub_was_generated = True
+                cfg["subtitle_ass_path"] = sub_out
+        elif _non_empty(direct_sub) and not srt_was_updated:
             print(f"[SKIP SUB.ASS GEN] Direct subtitle_ass_path exists -> {direct_sub}")
             sub_out = direct_sub
             cfg["subtitle_ass_path"] = sub_out
@@ -1722,16 +2647,19 @@ def run_subs_and_eq_pipeline(cfg):
             sub_out = str(cached_sub)
             cfg["subtitle_ass_path"] = sub_out
         elif srt_text:
-            sub_out, _n_cues = build_subtitle_ass_from_srt(srt_text, str(cached_sub), cfg, custom_style)
+            sub_out, _n_cues = build_subtitle_ass_from_srt(
+                srt_text, str(cached_sub), cfg, custom_style, app_root=app_root, save_style_to_repo=save_style_to_repo
+            )
             if sub_out:
+                sig_file.write_text(cur_style_sig, encoding="utf-8")
                 sub_was_generated = True
                 cfg["subtitle_ass_path"] = sub_out
 
-    # Step 4: Merge EQ .ass + subtitle.ass (direct merged_ass_path -> cached work_dir/merged_eq_and_subs.ass -> merge)
+    # Step 4: Merge EQ .ass + subtitle.ass
     raw_merged = str(cfg.get("merged_ass_path") or "").strip()
     direct_merged = resolve_media_path(raw_merged, app_root, work) if raw_merged else ""
     cached_merged = work / "merged_eq_and_subs.ass"
-    if not eq_was_generated and not sub_was_generated:
+    if not eq_was_generated and not sub_was_generated and not force_sub:
         if _non_empty(direct_merged):
             print(f"[SKIP MERGE] Direct merged_ass_path exists -> {direct_merged}")
             m_norm = normalize_eq_ass_an5_to_an7(direct_merged, str(work / "_merged_norm.ass"))
@@ -1755,7 +2683,6 @@ def run_subs_and_eq_pipeline(cfg):
             cfg["_merged_ass_is_ready"] = True
             print(f"[MERGE .ASS] Combined EQ + Channel handle + Subtitles -> {merged_path}")
 
-    # Warn if Channel handle or subtitle fonts (or Persian/Arabic glyph fonts) are unavailable on Linux/Colab
     check_ass = str(cfg.get("merged_ass_path") or cfg.get("subtitle_ass_path") or cfg.get("eq_ass_path") or "")
     if check_ass and os.path.exists(check_ass):
         st_lines, ev_lines = _extract_ass_sections(Path(check_ass).read_text(encoding="utf-8", errors="ignore"))
@@ -1763,9 +2690,7 @@ def run_subs_and_eq_pipeline(cfg):
     return cfg
 
 
-
 def render_motion_bg_frame(w, h, time_sec, cfg):
-    """Procedural motion graphics generator mirroring ASS EQ Studio's 10 styles."""
     style = cfg.get("motion_bg_style", "ambient-pillar")
     t = time_sec * max(0.15, min(3.0, float(cfg.get("motion_bg_speed", 1.0))))
     inten = max(0.2, min(1.6, float(cfg.get("motion_bg_intensity", 1.0))))
@@ -1792,8 +2717,8 @@ def render_motion_bg_frame(w, h, time_sec, cfg):
         sec = np.array(_mix_rgb(tuple(accent.astype(int)), (96, 130, 255), 0.52), dtype=np.float32)
         for band in range(4):
             y0 = 0.16 + band * 0.21
-            wave = y0 + np.sin(xn * 6.9 + t * (0.55 + band * 0.12) + band * 1.9) * (0.045 + band * 0.012)
-            mask = np.clip(1.0 - np.abs(yn - wave) / 0.16, 0.0, 1.0) ** 2
+            wave_v = y0 + np.sin(xn * 6.9 + t * (0.55 + band * 0.12) + band * 1.9) * (0.045 + band * 0.012)
+            mask = np.clip(1.0 - np.abs(yn - wave_v) / 0.16, 0.0, 1.0) ** 2
             col = accent if band % 2 == 0 else sec
             rgb = rgb + mask[..., None] * col * (0.28 * inten)
     elif style == "silver-mist":
@@ -1935,7 +2860,6 @@ def _draw_speaker(draw, cx, cy, size, high, ccol, cop):
 
 
 def build_card_overlay_png(out_path, cfg):
-    """Generates a crisp transparent overlay PNG with Windows/Linux font discovery and full player icons."""
     w, h = int(cfg["width"]), int(cfg["height"])
     cx, cy, cw, ch = cfg["card_rect"]
     vx, vy, vw, vh = cfg["video_rect"]
@@ -1978,14 +2902,12 @@ def build_card_overlay_png(out_path, cfg):
         if cfg.get("show_transport_buttons", True):
             pcx, pcy = cfg["play_center"]
             sz = int(ch * 0.105)
-            # Center pause/play icon
             bw, bh, gap = max(6, int(sz * 0.28)), int(sz * 1.12), max(6, int(sz * 0.24))
             if cfg.get("is_paused_icon", True):
                 draw.rounded_rectangle([pcx - gap // 2 - bw, pcy - bh // 2, pcx - gap // 2, pcy + bh // 2], radius=4, fill=(*ccol, int(cop * 0.88 * 255)))
                 draw.rounded_rectangle([pcx + gap // 2, pcy - bh // 2, pcx + gap // 2 + bw, pcy + bh // 2], radius=4, fill=(*ccol, int(cop * 0.88 * 255)))
             else:
                 draw.polygon([(pcx - sz * 0.38, pcy - bh // 2), (pcx - sz * 0.38, pcy + bh // 2), (pcx + sz * 0.56, pcy)], fill=(*ccol, int(cop * 0.88 * 255)))
-            # Prev / Next double triangles
             spread = int(ctrl_w * 0.29)
             s2 = sz * 0.78
             col_side = (*ccol, int(cop * 0.65 * 255))
@@ -2007,22 +2929,6 @@ def build_card_overlay_png(out_path, cfg):
                 lx, rx_v = cfg["vol_icon_xs"]
                 _draw_speaker(draw, lx, ty + th // 2, int(ch * 0.044), False, ccol, cop)
                 _draw_speaker(draw, rx_v, ty + th // 2, int(ch * 0.044), True, ccol, cop)
-
-    # Channel handle now lives as its own Style+Dialogue line inside the EQ .ass
-    # (no longer baked into the overlay PNG). Opt-in flag kept for legacy configs.
-    if cfg.get("handle_in_overlay", False) and cfg.get("show_handle", True) and (cfg.get("handle_text") or "").strip():
-        txt = cfg["handle_text"].strip()
-        hsize = int(cfg.get("handle_size", 32))
-        hfont = _find_font(hsize, serif=True)
-        hc = _hex_rgb(cfg.get("handle_color", "#EDE3CD"))
-        ha = int(max(0.1, min(1.0, float(cfg.get("handle_opacity", 0.78)))) * 255)
-        sp = int(cfg.get("handle_spacing", 4))
-        total = sum(draw.textlength(ch_i, font=hfont) for ch_i in txt) + sp * max(0, len(txt) - 1)
-        cursor = w / 2.0 - total / 2.0
-        hy = int(cfg.get("handle_y", 1474)) - hsize // 2
-        for ch_i in txt:
-            draw.text((cursor, hy), ch_i, fill=(*hc, ha), font=hfont)
-            cursor += draw.textlength(ch_i, font=hfont) + sp
 
     Path(out_path).parent.mkdir(parents=True, exist_ok=True)
     img.save(out_path, "PNG")
@@ -2088,7 +2994,6 @@ def _parse_face_box_norm(raw_box, rw, rh):
 
 
 def _parse_face_targets(json_path):
-    """Parses general_data.json / face-tracking JSON mirroring faceFraming.ts parseGeneralDataJson."""
     if not json_path or not os.path.exists(json_path):
         return []
     try:
@@ -2178,10 +3083,6 @@ def _parse_face_targets(json_path):
 
 
 def _select_face_targets(cfg, json_path, dur, zoom):
-    """Selects face targets for auto-face mode.
-    Never lets a truncated recorded_face_keyframes array (e.g. from a short test duration_sec)
-    override a fuller general_data_json_path!
-    """
     if cfg.get("video_frame_mode") != "auto-face":
         return []
     recorded_kfs = [
@@ -2217,9 +3118,6 @@ def _select_face_targets(cfg, json_path, dur, zoom):
 
 
 def _compute_exact_scene_crop(cx, cy, zoom, headroom, src_w, src_h, dst_w, dst_h):
-    """Exact even-aligned integer crop rectangle inside the FULL (src_w, src_h) source frame.
-    Mirrors faceFraming.ts compute_scene_crop 1:1 — zero pre-center-crop distortion!
-    """
     z = max(1.0, min(6.0, float(zoom or 1.0)))
     dst_ratio = dst_w / max(1.0, float(dst_h))
     src_ratio = src_w / max(1.0, float(src_h))
@@ -2241,7 +3139,6 @@ def _compute_exact_scene_crop(cx, cy, zoom, headroom, src_w, src_h, dst_w, dst_h
 
 
 def _build_exact_scene_segments(targets, dur, src_w, src_h, dst_w, dst_h, cfg, baseline_fh):
-    """Builds contiguous full-frame crop segments covering [0, dur] matching Studio preview math."""
     usable = []
     for idx, tr in enumerate(targets):
         st = max(0.0, float(tr["start"]))
@@ -2293,13 +3190,15 @@ def _compute_adaptive_zoom(target, baseline_fh, cfg):
 
 
 def render_motion_bg_video(out_mp4, w, h, fps, dur, cfg):
-    """Pipes animated procedural motion-graphics RGB frames into FFmpeg using style_preset & style_crf."""
     total = max(1, int(round(dur * fps)))
     preset = str(cfg.get("style_preset", "veryslow"))
     crf = str(int(round(float(cfg.get("style_crf", 30)))))
+    _mplan = _detect_memory_plan(cfg.get("ram_usage_pct", RAM_USAGE_PCT), w, h)
     cmd = [
         "ffmpeg", "-y",
+        "-thread_queue_size", str(_mplan["queue_size"]),
         "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{w}x{h}", "-r", str(fps), "-i", "-",
+        "-threads", str(_mplan["ffmpeg_threads"]),
         "-c:v", "libx264", "-preset", preset, "-crf", crf,
         "-t", f"{dur:.2f}", "-pix_fmt", "yuv420p", "-movflags", "+faststart", out_mp4,
     ]
@@ -2322,50 +3221,63 @@ def escape_ass_filter_path(p):
     return str(p).replace("\\", "/").replace(":", "\\:").replace("'", "\\'")
 
 
-def _render_framed_main_video(main_path, usable, vw, vh, fps, transition_mode, work):
-    """Pre-renders multi-scene auto-face framing SEQUENTIALLY to a lightweight temp MP4.
-
-    Avoids parallel [main:v]trim=... branches into concat (which forces FFmpeg to buffer
-    gigabytes of uncompressed 1080p/RGBA frames in RAM and freeze Windows via pagefile
-    thrashing, or OOM Google Colab). Each scene seeks directly with -ss/-t, encodes only
-    (vw x vh) yuv420p, and is joined via the concat demuxer with -c copy.
-    """
-    seg_paths = []
+def _render_framed_main_video(main_path, usable, vw, vh, fps, transition_mode, work, mem_plan=None):
+    plan = mem_plan or _detect_memory_plan(RAM_USAGE_PCT, vw, vh)
+    scene_workers = max(1, min(len(usable), int(plan.get("scene_workers", 1))))
+    worker_threads = max(1, int(plan.get("worker_threads", 1)))
+    qsize = max(64, int(plan.get("queue_size", 128)))
+    seg_paths = [Path(work) / f"_face_seg_{i:02d}.mp4" for i in range(len(usable))]
     concat_txt = Path(work) / "_face_concat.txt"
     out_framed = Path(work) / "_framed_main.mp4"
+
+    def _encode_one(i):
+        item = usable[i]
+        st, en = float(item["st"]), float(item["en"])
+        seg_dur = max(0.05, en - st)
+        sx, sy, sw, sh = item["crop"]
+        seg_path = seg_paths[i]
+        if transition_mode == "smooth" and i > 0:
+            psx, psy, _psw, _psh = usable[i - 1]["crop"]
+            ramp = min(0.35, seg_dur * 0.45)
+            p_expr = f"min(1\\,t/{ramp:.3f})"
+            ease = f"({p_expr})*(2-({p_expr}))"
+            x_expr = f"max(0\\,min(iw-ow\\,{psx}+({sx}-{psx})*{ease}))"
+            y_expr = f"max(0\\,min(ih-oh\\,{psy}+({sy}-{psy})*{ease}))"
+            vf = (
+                f"setpts=PTS-STARTPTS,"
+                f"crop=w={sw}:h={sh}:x='{x_expr}':y='{y_expr}',"
+                f"scale={vw}:{vh}:flags=lanczos,fps={fps},setsar=1,format=yuv420p"
+            )
+        else:
+            vf = (
+                f"setpts=PTS-STARTPTS,"
+                f"crop=w={sw}:h={sh}:x={sx}:y={sy},"
+                f"scale={vw}:{vh}:flags=lanczos,fps={fps},setsar=1,format=yuv420p"
+            )
+        seg_cmd = [
+            "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+            "-thread_queue_size", str(qsize),
+            "-ss", f"{st:.3f}", "-i", main_path, "-t", f"{seg_dur:.3f}",
+            "-an", "-vf", vf,
+            "-threads", str(worker_threads),
+            "-c:v", "libx264", "-preset", "ultrafast", "-crf", "15", "-pix_fmt", "yuv420p",
+            str(seg_path),
+        ]
+        subprocess.check_call(seg_cmd)
+        return i
+
     try:
-        for i, item in enumerate(usable):
-            st, en = float(item["st"]), float(item["en"])
-            seg_dur = max(0.05, en - st)
-            sx, sy, sw, sh = item["crop"]
-            seg_path = Path(work) / f"_face_seg_{i:02d}.mp4"
-            if transition_mode == "smooth" and i > 0:
-                psx, psy, _psw, _psh = usable[i - 1]["crop"]
-                ramp = min(0.35, seg_dur * 0.45)
-                p_expr = f"min(1\\,t/{ramp:.3f})"
-                ease = f"({p_expr})*(2-({p_expr}))"
-                x_expr = f"max(0\\,min(iw-ow\\,{psx}+({sx}-{psx})*{ease}))"
-                y_expr = f"max(0\\,min(ih-oh\\,{psy}+({sy}-{psy})*{ease}))"
-                vf = (
-                    f"setpts=PTS-STARTPTS,"
-                    f"crop=w={sw}:h={sh}:x='{x_expr}':y='{y_expr}',"
-                    f"scale={vw}:{vh}:flags=lanczos,fps={fps},setsar=1,format=yuv420p"
-                )
-            else:
-                vf = (
-                    f"setpts=PTS-STARTPTS,"
-                    f"crop=w={sw}:h={sh}:x={sx}:y={sy},"
-                    f"scale={vw}:{vh}:flags=lanczos,fps={fps},setsar=1,format=yuv420p"
-                )
-            seg_cmd = [
-                "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
-                "-ss", f"{st:.3f}", "-i", main_path, "-t", f"{seg_dur:.3f}",
-                "-an", "-vf", vf,
-                "-c:v", "libx264", "-preset", "ultrafast", "-crf", "15", "-pix_fmt", "yuv420p",
-                str(seg_path),
-            ]
-            subprocess.check_call(seg_cmd)
-            seg_paths.append(seg_path)
+        if scene_workers > 1:
+            print(f"[FACE TRACK] Encoding {len(usable)} scenes with {scene_workers} RAM-safe worker(s) ({worker_threads} thread(s)/worker, budget={plan['budget_mb']} MB)...")
+            with ThreadPoolExecutor(max_workers=scene_workers) as pool:
+                futs = [pool.submit(_encode_one, i) for i in range(len(usable))]
+                for fut in as_completed(futs):
+                    fut.result()
+        else:
+            print(f"[FACE TRACK] Encoding {len(usable)} scenes sequentially (low-RAM mode, {worker_threads} thread(s), budget={plan['budget_mb']} MB)...")
+            for i in range(len(usable)):
+                _encode_one(i)
+
         lines = []
         for sp in seg_paths:
             safe_p = str(sp.resolve()).replace("\\", "/").replace("'", "'\\''")
@@ -2401,8 +3313,7 @@ def _render_framed_main_video(main_path, usable, vw, vh, fps, transition_mode, w
 
 def run_shorts_render(cfg):
     if not shutil.which("ffmpeg"):
-        raise RuntimeError("FFmpeg not found on PATH. Install FFmpeg first (Windows: winget install Gyan.FFmpeg).")
-
+        raise RuntimeError("FFmpeg not found on PATH.")
     app_root = resolve_app_root(cfg)
     raw_work = str(cfg.get("work_dir") or "temp_audio").strip()
     work = Path(raw_work) if Path(raw_work).is_absolute() else (app_root / raw_work)
@@ -2420,8 +3331,6 @@ def run_shorts_render(cfg):
     print("=" * 64)
 
     w, h, fps = int(cfg["width"]), int(cfg["height"]), int(cfg["fps"])
-
-    # Resolve the main input FIRST so an empty/0 duration can auto-match the main video.
     raw_main = str(cfg.get("main_video_path") or "").strip()
     main_path = resolve_media_path(raw_main, app_root, work) if raw_main else ""
     has_main = bool(main_path and os.path.exists(main_path))
@@ -2429,7 +3338,7 @@ def run_shorts_render(cfg):
     if has_main:
         print(f"[MAIN VIDEO] Using -> {main_path}")
     elif raw_main:
-        print(f"[WARNING] Main video NOT found: '{raw_main}'. Place it inside {work} or set CONFIG['main_video_path'] to its full path!")
+        print(f"[WARNING] Main video NOT found: '{raw_main}'.")
 
     raw_main_t = float(cfg.get("main_duration_t", 0.0) or 0.0)
     probed_main_dur = _ffprobe_duration(main_path) if (has_main and main_is_video) else 0.0
@@ -2452,20 +3361,23 @@ def run_shorts_render(cfg):
     if not overlay_png or not os.path.exists(overlay_png):
         overlay_png = str(work / "shorts_card_overlay_transparent.png")
         build_card_overlay_png(overlay_png, cfg)
-    print(f"[OVERLAY PNG] Using -> {overlay_png}")
 
-    # Separate reusable style render cache inside <APP_ROOT>/style_cache/
     bg_mode = cfg.get("bg_mode", "motion")
     raw_bg = str(cfg.get("custom_bg_path") or "").strip()
     custom_bg = resolve_media_path(raw_bg, app_root, work) if raw_bg else ""
     bg_is_video = False
-    if bg_mode == "custom" and custom_bg and os.path.exists(custom_bg):
+    if bg_mode == "none" or cfg.get("disable_background"):
+        bg_path = str(work / "_black_bg.png")
+        try:
+            from PIL import Image as _PILImage
+            _PILImage.new("RGB", (w, h), (0, 0, 0)).save(bg_path, "PNG")
+        except Exception:
+            subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-f", "lavfi", "-i", f"color=c=black:s={w}x{h}:d=1", "-frames:v", "1", bg_path], check=False)
+        bg_is_video = False
+    elif bg_mode == "custom" and custom_bg and os.path.exists(custom_bg):
         bg_path = custom_bg
         bg_is_video = Path(custom_bg).suffix.lower() in {".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v"}
-        print(f"[BACKGROUND] Using custom media -> {bg_path}")
     else:
-        if bg_mode == "custom" and raw_bg:
-            print(f"[WARNING] Custom background NOT found: '{raw_bg}'. Falling back to motion background.")
         bg_cfg = dict(cfg)
         if bg_mode == "default":
             bg_cfg["motion_bg_style"] = "ambient-pillar"
@@ -2484,15 +3396,11 @@ def run_shorts_render(cfg):
     single_scene_item = None
     use_external_audio = False
 
-    # Pre-plan face framing BEFORE constructing FFmpeg inputs so multi-scene framing
-    # renders sequentially to a lightweight temp MP4 instead of opening parallel
-    # [main:v]trim=... branches into concat (which causes RAM/pagefile freezes).
     if has_main and main_is_video and cfg.get("video_fit") != "contain":
         raw_json = str(cfg.get("general_data_json_path") or "").strip()
         json_path = resolve_media_path(raw_json, app_root, work) if raw_json else ""
         if not raw_json or (json_path and not os.path.exists(json_path)):
-            auto_dirs = [work] + ([Path(main_path).parent] if has_main else [])
-            found_json = _find_auto_json_path(auto_dirs)
+            found_json = _find_auto_json_path([work] + ([Path(main_path).parent] if has_main else []))
             if found_json:
                 json_path = found_json
         targets = _select_face_targets(cfg, json_path, dur, zoom)
@@ -2500,23 +3408,16 @@ def run_shorts_render(cfg):
         baseline_fh = next((float(t["fh"]) for t in targets if t.get("fh") and float(t["fh"]) > 0.02), None)
         transition_mode = str(cfg.get("face_transition_mode") or "cut")
         if targets:
-            # ── Exact Full-Frame Face-Track Crop Engine ────────────────────────────
-            # Operates directly on the FULL (src_w, src_h) frame (NO pre-center-crop!)
-            # using the exact same even-aligned crop math as faceFraming.ts so off-center
-            # speakers are never clipped and rendered scale matches Studio preview 1:1.
             src_w, src_h = _ffprobe_dims(main_path)
             if src_w <= 0 or src_h <= 0:
                 src_w, src_h = 1920, 1080
             usable = _build_exact_scene_segments(targets, dur, src_w, src_h, vw, vh, cfg, baseline_fh)
             if usable:
-                print(f"[FACE TRACK] {len(usable)} scene(s) | src={src_w}x{src_h} -> dst={vw}x{vh} | mode={transition_mode} | baseline_fh={f'{baseline_fh*100:.1f}%' if baseline_fh else 'auto'}")
-                for item in usable:
-                    sx, sy, sw, sh = item["crop"]
-                    fh_str = f"{float(item['fh'])*100:.1f}%" if item.get("fh") else "n/a"
-                    print(f"  Scene {item['sceneIndex']:>2}: {item['st']:>6.2f}s-{item['en']:>6.2f}s | fh={fh_str:>5} | zoom={item['zoom']:.2f}x | pos=({item['cx']:.3f},{item['cy']:.3f}) | crop={sw}x{sh}@{sx},{sy}")
+                _mem_plan = _detect_memory_plan(cfg.get("ram_usage_pct", RAM_USAGE_PCT), src_w, src_h)
+                print(f"[RAM PLAN] src={_mem_plan['source']} | Total={_mem_plan['total_gb']} GB | Avail={_mem_plan['avail_gb']} GB | Budget={_mem_plan['pct']}% ({_mem_plan['budget_mb']} MB) | workers={_mem_plan['scene_workers']} | threads={_mem_plan['ffmpeg_threads']} | queue={_mem_plan['queue_size']}")
+                print(f"[FACE TRACK] {len(usable)} scene(s) | src={src_w}x{src_h} -> dst={vw}x{vh} | mode={transition_mode}")
                 if len(usable) > 1:
-                    print(f"[FACE TRACK] Pre-rendering {len(usable)} scenes sequentially (low RAM mode)...")
-                    framed_main_path = _render_framed_main_video(main_path, usable, vw, vh, fps, transition_mode, work)
+                    framed_main_path = _render_framed_main_video(main_path, usable, vw, vh, fps, transition_mode, work, mem_plan=_mem_plan)
                     use_external_audio = True
                 else:
                     single_scene_item = usable[0]
@@ -2525,14 +3426,9 @@ def run_shorts_render(cfg):
 
     try:
         ff_args = ["ffmpeg", "-y"]
-        # Input 0: universal black base layer. When the background is shorter than the
-        # main video, the background goes blank (black) after it ends instead of looping.
         ff_args += ["-f", "lavfi", "-t", f"{dur:.2f}", "-i", f"color=c=black:s={w}x{h}:r={fps}"]
         if bg_is_video:
             ff_args += ["-i", bg_path]
-            bg_src_dur = _ffprobe_duration(bg_path)
-            if 0.2 < bg_src_dur < dur - 0.1:
-                print(f"[BACKGROUND] Background ({bg_src_dur:.2f}s) is shorter than the render ({dur:.2f}s) -> it goes blank after it ends (no looping).")
         else:
             ff_args += ["-loop", "1", "-t", f"{dur:.2f}", "-i", bg_path]
         bg_idx = 1
@@ -2559,11 +3455,8 @@ def run_shorts_render(cfg):
             bg_ex.append(f"gblur=sigma={max(1, round(float(cfg['bg_blur']) * 0.7))}")
         if float(cfg.get("bg_dim", 0)) > 0 and bg_mode == "custom":
             bg_ex.append(f"drawbox=x=0:y=0:w=iw:h=ih:color=black@{float(cfg['bg_dim']):.2f}:t=fill")
-        # Keep video compositor streams in yuv420p (only the overlay PNG carries alpha).
-        # This uses ~3x less RAM and bandwidth than format=rgba on both PC and Colab.
         filters.append("[0:v]format=yuv420p[blackbase]")
         filters.append(f"[{bg_idx}:v]{bg_scale},fps={fps},setsar=1" + ("," + ",".join(bg_ex) if bg_ex else "") + ",format=yuv420p[bgv]")
-        # Background over black base: eof_action=pass drops back to black once the bg ends.
         filters.append("[blackbase][bgv]overlay=0:0:eof_action=pass[bgraw]")
 
         cx, cy, cw, ch = cfg["card_rect"]
@@ -2602,14 +3495,11 @@ def run_shorts_render(cfg):
         else:
             filters.append("[stage0]copy[stage1]")
 
-        # Honor explicit EQ & Subtitle burn flags strictly!
-        # Apply the Channel handle toggle (Dialogue vs Comment) BEFORE creating merged_eq_and_subs.ass.
         want_eq = bool(cfg.get("burn_eq_ass", cfg.get("include_ass", True)))
         want_sub = bool(cfg.get("burn_subtitles", cfg.get("include_subtitles", False)))
         raw_eq_ass = str(cfg.get("eq_ass_path") or "").strip() if want_eq else ""
         raw_sub_ass = str(cfg.get("subtitle_ass_path") or "").strip() if want_sub else ""
         raw_merged_ass = str(cfg.get("merged_ass_path") or "temp_audio/merged_eq_and_subs.ass").strip()
-
         eq_ass = resolve_media_path(raw_eq_ass, app_root, work) if raw_eq_ass else ""
         sub_ass = resolve_media_path(raw_sub_ass, app_root, work) if raw_sub_ass else ""
         merged_ass = resolve_media_path(raw_merged_ass, app_root, work) if raw_merged_ass else str(work / "merged_eq_and_subs.ass")
@@ -2624,30 +3514,18 @@ def run_shorts_render(cfg):
         burn_ass = ""
         if merged_ready and want_eq and want_sub:
             burn_ass = merged_ass
-            print(f"[ASS BURN: PRE-MERGED READY] -> {burn_ass}")
         elif use_eq and use_sub:
             eq_norm = normalize_eq_ass_an5_to_an7(eq_ass, str(work / f"_eq_norm_{Path(eq_ass).name}"))
             eq_with_handle = apply_channel_handle_to_eq_ass(eq_norm, str(work / f"_eq_handled_{Path(eq_ass).name}"), cfg, dur)
-            merged_out = str(work / "merged_eq_and_subs.ass")
-            burn_ass = merge_ass_files(eq_with_handle, sub_ass, merged_out, w, h) or ""
-            print(f"[ASS BURN: EQ + SUBS] Merged (with Channel handle toggle) -> {burn_ass}")
+            burn_ass = merge_ass_files(eq_with_handle, sub_ass, str(work / "merged_eq_and_subs.ass"), w, h) or ""
         elif use_eq:
             eq_norm = normalize_eq_ass_an5_to_an7(eq_ass, str(work / f"_eq_norm_{Path(eq_ass).name}"))
             burn_ass = apply_channel_handle_to_eq_ass(eq_norm, str(work / f"_eq_handled_{Path(eq_ass).name}"), cfg, dur)
-            print(f"[ASS BURN: EQ ONLY] -> {burn_ass}")
         elif use_sub:
             burn_ass = sub_ass
-            print(f"[ASS BURN: SUBS ONLY] -> {burn_ass}")
         elif use_premerged:
             m_norm = normalize_eq_ass_an5_to_an7(merged_ass, str(work / "_merged_norm.ass"))
             burn_ass = apply_channel_handle_to_eq_ass(m_norm, str(work / "_merged_handled.ass"), cfg, dur)
-            print(f"[ASS BURN: PRE-MERGED] -> {burn_ass}")
-        else:
-            print(f"[ASS BURN: OFF] (burn_eq_ass={want_eq}, burn_subtitles={want_sub})")
-            if want_eq and raw_eq_ass and not os.path.exists(eq_ass):
-                print(f"[WARNING] EQ .ass requested but not found at '{eq_ass}'.")
-            if want_sub and raw_sub_ass and not os.path.exists(sub_ass):
-                print(f"[WARNING] Subtitle .ass requested but not found at '{sub_ass}'. Click 'Finalize & save subtitle' in the app first.")
 
         if burn_ass and os.path.exists(burn_ass):
             _b_txt = Path(burn_ass).read_text(encoding="utf-8", errors="ignore")
@@ -2672,11 +3550,8 @@ def run_shorts_render(cfg):
 
         fonts_part = f":fontsdir='{escape_ass_filter_path(fonts_dir)}'" if fonts_dir.exists() else ""
         ass_part = f",ass='{escape_ass_filter_path(burn_ass)}'{fonts_part}" if burn_ass else ""
-        if burn_ass and fonts_part:
-            print(f"[FONTS] Using custom fontsdir -> {fonts_dir}")
         filters.append(f"[stage1][{ov_idx}:v]overlay=0:0:shortest=1{vhs_part}{ass_part},format=yuv420p[vout]")
 
-        # ── Audio: main audio (+ optional background music bed) ──────────────────
         audio_input_idx = None
         if use_external_audio or not (has_main and main_is_video):
             if extracted_audio and os.path.exists(extracted_audio):
@@ -2691,11 +3566,7 @@ def run_shorts_render(cfg):
         music_idx = None
         if music_path and os.path.exists(music_path):
             music_idx = len([x for x in ff_args if x == "-i"])
-            if bool(cfg.get("bg_music_loop", True)):
-                ff_args += ["-stream_loop", "-1", "-i", music_path]
-            else:
-                ff_args += ["-i", music_path]
-            print(f"[BG MUSIC] Mixing background music -> {music_path}")
+            ff_args += (["-stream_loop", "-1", "-i", music_path] if bool(cfg.get("bg_music_loop", True)) else ["-i", music_path])
 
         mapped_audio = False
         main_vol = max(0.0, min(2.0, float(cfg.get("main_audio_volume", 1.0))))
@@ -2714,7 +3585,6 @@ def run_shorts_render(cfg):
                 music_chain += f",afade=t=in:st=0:d={fade_in:.2f}"
             if fade_out > 0.01 and dur - fade_out > 0.05:
                 music_chain += f",afade=t=out:st={max(0.0, dur - fade_out):.2f}:d={fade_out:.2f}"
-            # amix averages its inputs (sum / N), so pre-amplify each side by 2 to keep levels.
             if main_audio_ref is not None:
                 filters.append(f"[{main_audio_ref}]volume={main_vol * 2.0:.4f}[amain]")
                 filters.append(f"[{music_idx}:a]{music_chain}[amusic]")
@@ -2726,23 +3596,19 @@ def run_shorts_render(cfg):
         main_preset = str(cfg.get("main_preset", "veryslow"))
         main_crf = str(int(round(float(cfg.get("main_crf", 30)))))
         raw_out = str(cfg.get("output_mp4") or "shorts_final_render.mp4").strip()
-        # Universal output directory (default "output" inside the app root).
         raw_out_dir = str(cfg.get("output_dir") or "output").strip() or "output"
         out_dir = Path(raw_out_dir) if Path(raw_out_dir).is_absolute() else (app_root / raw_out_dir)
-        try:
-            out_dir.mkdir(parents=True, exist_ok=True)
-        except Exception as _e:
-            print(f"[WARNING] Could not create output dir {out_dir}: {_e}")
-        if Path(raw_out).is_absolute():
-            out_mp4 = str(Path(raw_out))
-        else:
-            out_mp4 = str(out_dir / Path(raw_out).name)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        out_mp4 = str(Path(raw_out)) if Path(raw_out).is_absolute() else str(out_dir / Path(raw_out).name)
         ff_args += ["-filter_complex", ";".join(filters), "-map", "[vout]"]
         if mapped_audio:
             ff_args += ["-map", "[aout]"]
         elif not (music_idx is not None and music_vol > 0.001) and main_audio_ref is not None:
             ff_args += ["-map", f"{main_audio_ref}?"]
+        _enc_mem = _detect_memory_plan(cfg.get("ram_usage_pct", RAM_USAGE_PCT), w, h)
+        print(f"[RAM PLAN FINAL] Total={_enc_mem['total_gb']} GB | Avail={_enc_mem['avail_gb']} GB | Budget={_enc_mem['pct']}% ({_enc_mem['budget_mb']} MB) | threads={_enc_mem['ffmpeg_threads']}")
         ff_args += [
+            "-threads", str(_enc_mem["ffmpeg_threads"]),
             "-c:v", "libx264", "-preset", main_preset, "-crf", main_crf,
             "-c:a", "aac", "-b:a", "192k",
             "-t", f"{dur:.2f}", "-movflags", "+faststart", out_mp4,
@@ -2760,9 +3626,6 @@ def run_shorts_render(cfg):
 
 
 def render_preview_frame(cfg, preview_time_sec=0.0, out_png=None):
-    """Renders ONE exact preview frame (at preview_time_sec) including the REAL main video,
-    its framing/auto-face crop, background, glass card blur, overlay PNG, VHS fx, and .ass.
-    """
     if not shutil.which("ffmpeg"):
         raise RuntimeError("FFmpeg not found on PATH.")
     app_root = resolve_app_root(cfg)
@@ -2779,15 +3642,8 @@ def render_preview_frame(cfg, preview_time_sec=0.0, out_png=None):
 
     raw_main_t = float(cfg.get("main_duration_t", 0.0) or 0.0)
     probed_main_dur = _ffprobe_duration(main_path) if (has_main and main_is_video) else 0.0
-    if raw_main_t > 0:
-        dur = max(0.5, raw_main_t)
-    elif probed_main_dur > 0.2:
-        dur = probed_main_dur
-    else:
-        dur = max(0.5, float(cfg.get("duration_sec", 15)))
-
+    dur = max(0.5, raw_main_t if raw_main_t > 0 else (probed_main_dur if probed_main_dur > 0.2 else float(cfg.get("duration_sec", 15))))
     t_sec = max(0.0, min(max(0.0, dur - 0.05), float(preview_time_sec or 0.0)))
-    print(f"[PREVIEW] Rendering single frame at t={t_sec:.2f}s (total dur={dur:.2f}s)...")
 
     raw_ov = str(cfg.get("overlay_png_path") or "temp_audio/shorts_card_overlay_transparent.png").strip()
     overlay_png = resolve_media_path(raw_ov, app_root, work)
@@ -2800,7 +3656,16 @@ def render_preview_frame(cfg, preview_time_sec=0.0, out_png=None):
     custom_bg = resolve_media_path(raw_bg, app_root, work) if raw_bg else ""
     bg_is_video = False
     bg_blank = False
-    if bg_mode == "custom" and custom_bg and os.path.exists(custom_bg):
+    if bg_mode == "none" or cfg.get("disable_background"):
+        tmp_bg_png = str(work / "_preview_bg_black.png")
+        try:
+            from PIL import Image as _PILImage
+            _PILImage.new("RGB", (w, h), (0, 0, 0)).save(tmp_bg_png, "PNG")
+        except Exception:
+            subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-f", "lavfi", "-i", f"color=c=black:s={w}x{h}:d=1", "-frames:v", "1", tmp_bg_png], check=False)
+        bg_path = tmp_bg_png
+        bg_blank = True
+    elif bg_mode == "custom" and custom_bg and os.path.exists(custom_bg):
         bg_path = custom_bg
         bg_is_video = Path(custom_bg).suffix.lower() in {".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v"}
         if bg_is_video:
@@ -2814,9 +3679,7 @@ def render_preview_frame(cfg, preview_time_sec=0.0, out_png=None):
         tmp_bg_png = str(work / "_preview_bg_frame.png")
         render_motion_bg_frame(w, h, t_sec, bg_cfg).save(tmp_bg_png, "PNG")
         bg_path = tmp_bg_png
-        bg_is_video = False
 
-    # Prepare ASS (with Channel handle Dialogue/Comment updated BEFORE merge)
     want_eq = bool(cfg.get("burn_eq_ass", cfg.get("include_ass", True)))
     want_sub = bool(cfg.get("burn_subtitles", cfg.get("include_subtitles", False)))
     raw_eq_ass = str(cfg.get("eq_ass_path") or "").strip() if want_eq else ""
@@ -2859,10 +3722,7 @@ def render_preview_frame(cfg, preview_time_sec=0.0, out_png=None):
     main_idx = None
     if has_main:
         main_idx = 2
-        if main_is_video:
-            ff_args += ["-ss", f"{t_sec:.3f}", "-i", main_path]
-        else:
-            ff_args += ["-i", main_path]
+        ff_args += (["-ss", f"{t_sec:.3f}", "-i", main_path] if main_is_video else ["-i", main_path])
 
     filters = []
     bg_fit = cfg.get("bg_fit", "cover")
@@ -2922,10 +3782,7 @@ def render_preview_frame(cfg, preview_time_sec=0.0, out_png=None):
                 if src_w <= 0 or src_h <= 0:
                     src_w, src_h = 1920, 1080
                 cx_p, cy_p, cw_p, ch_p = _compute_exact_scene_crop(pcx, pcy, pz, phr, src_w, src_h, vw, vh)
-                print(f"[PREVIEW FRAME] Framing @ t={t_sec:.2f}s | zoom={pz:.2f}x | pos=({pcx:.3f},{pcy:.3f}) | crop={cw_p}x{ch_p}@{cx_p},{cy_p} on {src_w}x{src_h}")
-                filters.append(
-                    f"[{main_idx}:v]crop={cw_p}:{ch_p}:{cx_p}:{cy_p},scale={vw}:{vh}:flags=lanczos,setsar=1,format=yuv420p[mainclip]"
-                )
+                filters.append(f"[{main_idx}:v]crop={cw_p}:{ch_p}:{cx_p}:{cy_p},scale={vw}:{vh}:flags=lanczos,setsar=1,format=yuv420p[mainclip]")
             else:
                 filters.append(f"[{main_idx}:v]scale={vw}:{vh}:force_original_aspect_ratio=increase,crop={vw}:{vh},setsar=1,format=yuv420p[mainclip]")
         else:
@@ -2936,7 +3793,6 @@ def render_preview_frame(cfg, preview_time_sec=0.0, out_png=None):
             filters.append(f"[{main_idx}:v]crop=w='{cw_e}':h='{ch_e}':x='(iw-ow)*{ox:.3f}':y='(ih-oh)*{oy:.3f}',scale={vw}:{vh},setsar=1,format=yuv420p[mainclip]")
         filters.append(f"[stage0][mainclip]overlay={vx}:{vy}[stage1]")
     else:
-        print("[PREVIEW] Warning: main_video_path not found — showing background + overlay only.")
         filters.append("[stage0]copy[stage1]")
 
     vhs_extras = []
@@ -3115,12 +3971,36 @@ function buildPythonConfigDict(
     eq_scale: Number(tpl.eqScale.toFixed(2)),
     generate_eq_ass: Boolean(tpl.showEqualizer),
     generate_srt_with_gemini: false,
+    use_existing_srt: Boolean(meta.useExistingSrt ?? tpl.useExistingSrt),
+    spell_check_srt_with_gemini: Boolean(meta.spellCheckSrtWithGemini ?? tpl.spellCheckSrtWithGemini),
     gemini_language: 'auto',
     gemini_model: 'gemini-2.5-flash',
+    ai_bg_provider: meta.aiBgProvider || tpl.aiBgProvider || 'coverr',
+    ai_bg_use_image: Boolean(tpl.aiBgUseImage),
+    ai_bg_apply_effects: Boolean(tpl.aiBgApplyEffects),
+    ai_bg_force_refresh: Boolean(tpl.aiBgForceRefresh),
+    auto_face_engine: meta.autoFaceEngine || tpl.autoFaceEngine || 'python',
+    force_redetect_face: Boolean(tpl.forceRedetectFace),
+    auto_face_scene_threshold: Number((tpl.autoFaceSceneThreshold ?? 0.30).toFixed(2)),
+    auto_face_target_height: Number((tpl.autoFaceTargetHeight ?? 0.32).toFixed(2)),
+    speaker_ref_time_sec:
+      typeof (meta.speakerRefFrameTimeSec ?? tpl.speakerRefFrameTimeSec) === 'number'
+        ? Number((meta.speakerRefFrameTimeSec ?? tpl.speakerRefFrameTimeSec)!.toFixed(2))
+        : -1.0,
     srt_path: '',
     subtitle_json_path: '',
+    force_retranscribe_json: false,
+    silence_threshold: -40,
+    min_silence_len: 30,
+    use_gemini_for_srt_split: true,
+    max_words_per_line: 4,
+    max_chars_per_line: 20,
+    silence_break_sec: 0.15,
+    ram_usage_pct: 0.65,
     subtitle_style_preset: 'active_app_style',
     subtitle_style_ass_path: '',
+    rtl_correction_all_lines: Boolean(meta.rtlCorrectionAllLines),
+    force_rebuild_subtitles: false,
     active_subtitle_style_name: meta.activeSubtitleStyle?.styleName || 'ShortsSub',
     active_subtitle_style_lines: meta.activeSubtitleStyle?.styleLines ?? [
       'Style: ShortsSub,Arial,62,&H00FFFFFF,&H0000FFFF,&H00000000,&H80000000,-1,0,0,0,100,100,0,0,1,4,2,2,60,60,640,1',
@@ -3297,6 +4177,9 @@ bg_music_loop = ${tpl.bgMusicLoop ? 'True' : 'False'}
 # - Default output directory is /content/drive/MyDrive/ai/EQ_ASS_Output.
 # - Temp project folder is auto-named after the folder containing main_video_path.
 # - Leaving general_data_json_path empty auto-picks any .json inside that folder (random if >1).
+# - Output MP4 auto-named: <main_video_stem>_crf<main_crf>.mp4
+# - Optional MasafAutomation RTL correction all lines runs on generated subtitle cues BEFORE karaoke FX.
+# - Uploaded .ass subtitle styles save permanently into styles/ + saved_styles.json.
 # - Toggling show_handle off writes the Channel handle line as 'Comment:' in EQ.ass before merging.
 # - Enabling preview_without_render renders ONE exact frame (with main video + framing + .ass) and stops.
 
@@ -3321,8 +4204,12 @@ eq_ass_path = ${JSON.stringify(tpl.showEqualizer ? `${workDir}/${eqAssName}` : '
 subtitle_ass_path = ${JSON.stringify(meta.includeSubtitlesInRender ? `${workDir}/${subAssName}` : '')}
 duration_sec = ${sliderMaxDur}
 
-#@markdown ### 2. Background Mode, Motion Graphics & Style Encoding
-bg_mode = ${JSON.stringify(tpl.bgMode)} #@param ["default", "motion", "custom"]
+#@markdown ### 2. Background Mode, AI Provider (Coverr replaces Pexels) & Style Encoding
+bg_mode = ${JSON.stringify(tpl.bgMode)} #@param ["default", "motion", "custom", "ai_auto"]
+ai_bg_provider = ${JSON.stringify(meta.aiBgProvider || tpl.aiBgProvider || 'coverr')} #@param ["auto", "coverr", "pixabay", "unsplash", "wikimedia"]
+ai_bg_use_image = ${tpl.aiBgUseImage ? 'True' : 'False'} #@param {type:"boolean"}
+ai_bg_apply_effects = ${tpl.aiBgApplyEffects ? 'True' : 'False'} #@param {type:"boolean"}
+ai_bg_force_refresh = ${tpl.aiBgForceRefresh ? 'True' : 'False'} #@param {type:"boolean"}
 motion_bg_style = ${JSON.stringify(tpl.motionBgStyle)} #@param ${JSON.stringify(motionStyles)}
 motion_bg_base_color = ${JSON.stringify(tpl.motionBgBaseColor)} #@param {type:"string"}
 motion_bg_accent_color = ${JSON.stringify(tpl.motionBgAccentColor)} #@param {type:"string"}
@@ -3333,6 +4220,11 @@ bg_dim = ${tpl.bgDim.toFixed(2)} #@param {type:"slider", min:0, max:0.85, step:0
 style_duration_t = ${Number(tpl.styleDurationSec.toFixed(2))} #@param {type:"number"}
 style_preset = ${JSON.stringify(tpl.stylePreset)} #@param ${JSON.stringify(X264_PRESETS)}
 style_crf = ${Math.round(tpl.styleCrf)} #@param {type:"slider", min:0, max:51, step:1}
+auto_face_engine = ${JSON.stringify(meta.autoFaceEngine || tpl.autoFaceEngine || 'python')} #@param ["python", "gemini", "json_only"]
+force_redetect_face = ${tpl.forceRedetectFace ? 'True' : 'False'} #@param {type:"boolean"}
+auto_face_scene_threshold = ${(tpl.autoFaceSceneThreshold ?? 0.30).toFixed(2)} #@param {type:"number"}
+auto_face_target_height = ${(tpl.autoFaceTargetHeight ?? 0.32).toFixed(2)} #@param {type:"slider", min:0.15, max:0.65, step:0.01}
+speaker_ref_time_sec = ${typeof (meta.speakerRefFrameTimeSec ?? tpl.speakerRefFrameTimeSec) === 'number' ? (meta.speakerRefFrameTimeSec ?? tpl.speakerRefFrameTimeSec)!.toFixed(2) : '-1.0'} #@param {type:"number"}
 ${framingSection}${audioSection}
 #@markdown ### Glass Card, Controls & Appearance
 card_opacity = ${tpl.cardOpacity.toFixed(2)} #@param {type:"slider", min:0.05, max:0.95, step:0.02}
@@ -3340,20 +4232,34 @@ card_blur = ${tpl.cardBlur} #@param {type:"slider", min:0, max:45, step:1}
 card_tint = ${JSON.stringify(tpl.cardTint)} #@param {type:"string"}
 device_label = ${JSON.stringify(tpl.deviceLabel)} #@param {type:"string"}
 
-#@markdown ### Subs & EQ Pipeline (EQ .ass + Channel Handle + Gemini SRT + Style + Merge)
+#@markdown ### Subs & EQ Pipeline (EQ .ass + Channel Handle + Gemini SRT + Karaoke Style + Merge)
 generate_eq_ass = ${tpl.showEqualizer ? 'True' : 'False'} #@param {type:"boolean"}
 eq_x_offset = ${Math.round(tpl.eqXOffset ?? 0)} #@param {type:"slider", min:-${Math.round(tpl.width * 0.45)}, max:${Math.round(tpl.width * 0.45)}, step:4}
 eq_y = ${Math.round(tpl.eqY)} #@param {type:"slider", min:${Math.round(tpl.height * 0.08)}, max:${Math.round(tpl.height * 0.96)}, step:4}
 eq_scale = ${tpl.eqScale.toFixed(2)} #@param {type:"slider", min:0.35, max:1.4, step:0.02}
 show_handle = ${tpl.showHandle ? 'True' : 'False'} #@param {type:"boolean"}
 handle_text = ${JSON.stringify(tpl.handleText)} #@param {type:"string"}
+use_existing_srt = ${(meta.useExistingSrt ?? tpl.useExistingSrt) ? 'True' : 'False'} #@param {type:"boolean"}
 generate_srt_with_gemini = False #@param {type:"boolean"}
 gemini_language = "auto" #@param ["auto", "English", "Persian", "Arabic", "Turkish", "Urdu", "Spanish", "French", "German"]
-gemini_model = "gemini-2.5-flash" #@param ["gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-3.5-flash-lite"]
+gemini_model = "gemini-2.5-flash" #@param ["gemini-2.5-flash", "gemini-helium", "gemini-2.5-flash-lite", "gemini-3.5-flash-lite"]
+force_retranscribe_json = False #@param {type:"boolean"}
+silence_threshold = -40 #@param {type:"number"}
+min_silence_len = 30 #@param {type:"integer"}
+use_gemini_for_srt_split = True #@param {type:"boolean"}
+spell_check_srt_with_gemini = ${(meta.spellCheckSrtWithGemini ?? tpl.spellCheckSrtWithGemini) ? 'True' : 'False'} #@param {type:"boolean"}
+max_words_per_line = 4 #@param {type:"integer"}
+max_chars_per_line = 20 #@param {type:"integer"}
+silence_break_sec = 0.15 #@param {type:"number"}
 srt_path = "" #@param {type:"string"}
 subtitle_json_path = "" #@param {type:"string"}
-subtitle_style_preset = "active_app_style" #@param ["active_app_style", "Shorts Bold White", "Editorial Gold", "custom_ass_file"]
+subtitle_style_preset = "active_app_style" #@param ["active_app_style", "Shorts Bold White", "Editorial Gold", "saved_repo_style", "custom_ass_file"]
 subtitle_style_ass_path = "" #@param {type:"string"}
+upload_subtitle_style_ass = False #@param {type:"boolean"}
+upload_custom_fonts = False #@param {type:"boolean"}
+force_rebuild_subtitles = False #@param {type:"boolean"}
+push_uploaded_assets_to_github = False #@param {type:"boolean"}
+rtl_correction_all_lines = ${meta.rtlCorrectionAllLines ? 'True' : 'False'} #@param {type:"boolean"}
 burn_choice = ${JSON.stringify(meta.assBurnMode || 'merged')} #@param ["merged", "eq", "subs", "none"]
 
 #@markdown ### Preview Without Render
@@ -3368,7 +4274,8 @@ fps = ${tpl.fps} #@param {type:"integer"}
 auto_download_mp4 = False #@param {type:"boolean"}
 
 # ── Setup: Drive mount, GitHub clone, folder-named temp project ──────────────
-import os, re, shutil, subprocess
+import ctypes, hashlib, json, math, os, random, re, shutil, subprocess, sys, tempfile, wave
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 if mount_google_drive:
@@ -3382,7 +4289,10 @@ if not shutil.which("ffmpeg"):
     print("Installing FFmpeg...")
     subprocess.run(["apt-get", "-y", "-qq", "install", "ffmpeg"], capture_output=True)
 
-PROTECTED_CACHE_DIRS = ("style_cache", "fonts")
+# Adjust how much of CURRENTLY AVAILABLE RAM the render engine may use (0.10 to 0.85).
+RAM_USAGE_PCT = 0.65
+
+PROTECTED_CACHE_DIRS = ("style_cache", "fonts", "styles", "video_styles")
 PRESERVED_WORK_DIRS = ("temp_projects", "temp_audio", "output")
 
 
@@ -3406,7 +4316,7 @@ def _merge_dir_add_only(src_dir, dst_dir):
 
 
 def _sync_repo_non_destructive(repo_url, repo_dir):
-    """Clones or checks remote for NEW files in style_cache/ & fonts/ WITHOUT replacing existing files."""
+    """Clones or checks remote for NEW files in style_cache/, fonts/, styles/, video_styles/ WITHOUT replacing existing files."""
     repo_dir = Path(repo_dir).expanduser()
     repo_dir.parent.mkdir(parents=True, exist_ok=True)
     if not (repo_dir / ".git").exists():
@@ -3415,7 +4325,7 @@ def _sync_repo_non_destructive(repo_url, repo_dir):
             tmp_clone = repo_dir.parent / f"._tmp_clone_{repo_dir.name}"
             if tmp_clone.exists():
                 shutil.rmtree(str(tmp_clone), ignore_errors=True)
-            print(f"Cloning {repo_url} into staging folder to preserve existing style_cache/ & fonts/ ...")
+            print(f"Cloning {repo_url} into staging folder to preserve existing cache/fonts/styles ...")
             subprocess.check_call(["git", "clone", "--depth", "1", repo_url, str(tmp_clone)])
             added_cache = 0
             for item in tmp_clone.iterdir():
@@ -3430,7 +4340,7 @@ def _sync_repo_non_destructive(repo_url, repo_dir):
                 elif not dst.exists():
                     shutil.move(str(item), str(dst))
             shutil.rmtree(str(tmp_clone), ignore_errors=True)
-            print(f"[CACHE SAFE] Existing folders preserved. Added {added_cache} new file(s) to style_cache/ or fonts/.")
+            print(f"[CACHE SAFE] Existing folders preserved. Added {added_cache} new file(s) across {', '.join(PROTECTED_CACHE_DIRS)}.")
         else:
             print(f"Cloning {repo_url} -> {repo_dir} ...")
             subprocess.check_call(["git", "clone", "--depth", "1", repo_url, str(repo_dir)])
@@ -3459,11 +4369,57 @@ def _sync_repo_non_destructive(repo_url, repo_dir):
                             target.write_bytes(blob.stdout)
                             added_cache += 1
             if added_cache > 0:
-                print(f"[CACHE SAFE] Added {added_cache} new file(s) to style_cache/ or fonts/ (existing files untouched).")
+                print(f"[CACHE SAFE] Added {added_cache} new file(s) to {', '.join(PROTECTED_CACHE_DIRS)} (existing files untouched).")
             else:
-                print("[CACHE SAFE] No new files in style_cache/ or fonts/ — left untouched.")
+                print(f"[CACHE SAFE] No new files in {', '.join(PROTECTED_CACHE_DIRS)} — left untouched.")
         else:
-            print("[CACHE SAFE] Remote check skipped (offline or rate-limited) — local style_cache/ & fonts/ left untouched.")
+            print("[CACHE SAFE] Remote check skipped (offline or rate-limited) — local folders left untouched.")
+
+
+def _push_assets_to_github(repo_dir, repo_url):
+    """Commits & pushes fonts/, styles/, and video_styles/ to GitHub using Colab Secret GITHUB_TOKEN."""
+    repo_p = Path(repo_dir)
+    if not (repo_p / ".git").exists():
+        print("[GITHUB SYNC] Repo .git folder not found — skipping push.")
+        return
+    token = (os.environ.get("GITHUB_TOKEN") or "").strip()
+    if not token:
+        try:
+            from google.colab import userdata
+            token = (userdata.get("GITHUB_TOKEN") or "").strip()
+        except Exception:
+            token = ""
+    if not token:
+        print("[GITHUB SYNC] Set Colab Secret 'GITHUB_TOKEN' (repo write scope) to push fonts/ & styles/ to GitHub.")
+        return
+
+    sync_dirs = [d for d in ("fonts", "styles", "video_styles") if (repo_p / d).exists()]
+    if not sync_dirs:
+        return
+    subprocess.run(["git", "-C", str(repo_p), "add", "--", *sync_dirs], check=True)
+    status = subprocess.run(
+        ["git", "-C", str(repo_p), "diff", "--cached", "--name-only"],
+        capture_output=True, text=True,
+    )
+    changed = [ln.strip() for ln in status.stdout.splitlines() if ln.strip()]
+    if not changed:
+        print("[GITHUB SYNC] No new/changed fonts or styles to push.")
+        return
+    subprocess.run(["git", "-C", str(repo_p), "config", "user.name", "ASS EQ Studio Colab"], check=False)
+    subprocess.run(["git", "-C", str(repo_p), "config", "user.email", "colab-sync@users.noreply.github.com"], check=False)
+    subprocess.run(
+        ["git", "-C", str(repo_p), "commit", "-m", f"Sync {len(changed)} font/style asset(s) from Colab"],
+        check=True,
+    )
+    clean_url = repo_url.strip().rstrip("/")
+    if not clean_url.endswith(".git"):
+        clean_url += ".git"
+    auth_url = clean_url.replace("https://", f"https://x-access-token:{token}@", 1)
+    res = subprocess.run(["git", "-C", str(repo_p), "push", auth_url, "HEAD"], capture_output=True, text=True)
+    if res.returncode == 0:
+        print(f"[GITHUB SYNC] Pushed {len(changed)} file(s): {', '.join(changed[:8])}")
+    else:
+        print(f"[GITHUB SYNC] Push failed: {(res.stderr or res.stdout).replace(token, '***')[-500:]}")
 
 
 active_app_root = ""
@@ -3478,7 +4434,51 @@ elif app_root_dir and Path(app_root_dir).exists():
     os.chdir(active_app_root)
     print(f"[APP_ROOT] {active_app_root}")
 
+for _d in ("fonts", "styles", "video_styles"):
+    (Path(active_app_root or ".") / _d).mkdir(parents=True, exist_ok=True)
 Path(output_dir).mkdir(parents=True, exist_ok=True)
+
+# Optional Colab interactive uploads for fonts & subtitle style .ass files
+_uploaded_style_filename = ""
+if upload_custom_fonts:
+    try:
+        from google.colab import files as _colab_files
+        print("[FONT UPLOAD] Select one or more .ttf / .otf / .ttc / .woff / .woff2 font files...")
+        _up_fonts = _colab_files.upload()
+        _fonts_dst = Path(active_app_root or ".") / "fonts"
+        _fonts_dst.mkdir(parents=True, exist_ok=True)
+        for _fn, _data in _up_fonts.items():
+            if Path(_fn).suffix.lower() in {".ttf", ".otf", ".ttc", ".woff", ".woff2"}:
+                _tgt = _fonts_dst / Path(_fn).name
+                _tgt.write_bytes(_data)
+                print(f"[FONT UPLOAD] Saved -> {_tgt}")
+            else:
+                print(f"[FONT UPLOAD] Skipped unsupported file: {_fn}")
+    except Exception as _fe:
+        print(f"[FONT UPLOAD] Skipped ({_fe}).")
+
+if upload_subtitle_style_ass:
+    try:
+        from google.colab import files as _colab_files
+        print("[SUBTITLE STYLE UPLOAD] Select your .ass style / karaoke template file...")
+        _up_styles = _colab_files.upload()
+        _styles_dst = Path(active_app_root or ".") / "styles"
+        _styles_dst.mkdir(parents=True, exist_ok=True)
+        for _fn, _data in _up_styles.items():
+            if Path(_fn).suffix.lower() == ".ass":
+                _safe_fn = re.sub(r"[^A-Za-z0-9._-]+", "_", Path(_fn).name)
+                _tgt = _styles_dst / _safe_fn
+                _tgt.write_bytes(_data)
+                subtitle_style_ass_path = str(_tgt.resolve())
+                subtitle_style_preset = "custom_ass_file"
+                _uploaded_style_filename = Path(_fn).name
+                force_rebuild_subtitles = True
+                print(f"[SUBTITLE STYLE UPLOAD] Saved -> {_tgt} (active for this run)")
+            else:
+                print(f"[SUBTITLE STYLE UPLOAD] Skipped non-.ass file: {_fn}")
+    except Exception as _se:
+        print(f"[SUBTITLE STYLE UPLOAD] Skipped ({_se}).")
+
 
 # ── UNIFIED RENDER ENGINE (identical to the Windows render_shorts.py) ────────
 ${SHARED_PYTHON_ENGINE_BODY}
@@ -3489,7 +4489,8 @@ work_dir = f"temp_projects/{project_id_clean}"
 Path(work_dir).mkdir(parents=True, exist_ok=True)
 print(f"[PROJECT] Temp project folder ready -> {work_dir}")
 
-output_mp4_name = "${meta.outputFilename || 'shorts_final_render.mp4'}"
+output_mp4_name = _derive_output_mp4_name(main_video_path, main_crf, fallback_stem=project_id_clean)
+print(f"[OUTPUT NAME] {output_mp4_name}")
 
 CONFIG = ${toPythonLiteral({ ...cfg, app_root: '' })}
 CONFIG.update({
@@ -3553,16 +4554,43 @@ CONFIG.update({
     "show_handle": bool(show_handle),
     "handle_text": handle_text,
     "generate_srt_with_gemini": bool(generate_srt_with_gemini),
+    "use_existing_srt": bool(use_existing_srt),
+    "spell_check_srt_with_gemini": bool(spell_check_srt_with_gemini),
     "gemini_language": gemini_language,
     "gemini_model": gemini_model,
+    "ai_bg_provider": ai_bg_provider,
+    "ai_bg_use_image": bool(ai_bg_use_image),
+    "ai_bg_apply_effects": bool(ai_bg_apply_effects),
+    "ai_bg_force_refresh": bool(ai_bg_force_refresh),
+    "auto_face_engine": auto_face_engine,
+    "force_redetect_face": bool(force_redetect_face),
+    "auto_face_scene_threshold": float(auto_face_scene_threshold),
+    "auto_face_target_height": float(auto_face_target_height),
+    "speaker_ref_time_sec": float(speaker_ref_time_sec),
+    "force_retranscribe_json": bool(force_retranscribe_json),
+    "silence_threshold": float(silence_threshold),
+    "min_silence_len": int(min_silence_len),
+    "use_gemini_for_srt_split": bool(use_gemini_for_srt_split),
+    "max_words_per_line": int(max_words_per_line),
+    "max_chars_per_line": int(max_chars_per_line),
+    "silence_break_sec": float(silence_break_sec),
+    "ram_usage_pct": float(RAM_USAGE_PCT),
     "srt_path": srt_path,
     "subtitle_json_path": subtitle_json_path,
     "subtitle_style_preset": subtitle_style_preset,
     "subtitle_style_ass_path": subtitle_style_ass_path,
+    "rtl_correction_all_lines": bool(rtl_correction_all_lines),
+    "force_rebuild_subtitles": bool(force_rebuild_subtitles),
+    "_save_uploaded_style_to_repo": bool(upload_subtitle_style_ass),
+    "_uploaded_style_filename": _uploaded_style_filename,
 })
 
-# Run exact Subs & EQ pipeline (EQ .ass + Channel handle Dialogue/Comment + Gemini/JSON/file SRT + subtitle.ass + merge)
+# Run exact Subs & EQ pipeline (EQ .ass + Channel handle + SRT + exact Studio karaoke engine + optional RTL fix + merge)
 CONFIG = run_subs_and_eq_pipeline(CONFIG)
+
+# Optional push of uploaded fonts/styles/video_styles back to GitHub
+if push_uploaded_assets_to_github and active_app_root:
+    _push_assets_to_github(active_app_root, github_repo_url)
 
 if preview_without_render:
     from IPython.display import Image as IPyImage, display
@@ -3579,6 +4607,467 @@ else:
         except Exception as _e:
             print("Auto-download skipped:", _e)
 `;
+}
+
+function utf8ToBase64(text: string): string {
+  const utf8Bytes = new TextEncoder().encode(text);
+  let binary = '';
+  const chunkSize = 0x8000;
+  for (let i = 0; i < utf8Bytes.length; i += chunkSize) {
+    binary += String.fromCharCode(...utf8Bytes.subarray(i, i + chunkSize));
+  }
+  return btoa(binary);
+}
+
+function extractDataUrlBase64(dataUrl: string): string {
+  const idx = dataUrl.indexOf(',');
+  return idx >= 0 ? dataUrl.slice(idx + 1).replace(/\s+/g, '') : dataUrl.replace(/\s+/g, '');
+}
+
+function deriveSafeStem(rawName: string | undefined, fallback = 'project'): string {
+  const base = (rawName || '').split(/[\\/]/).pop() || '';
+  const withoutExt = base.replace(/\.[^.]+$/, '');
+  const clean = withoutExt.replace(/[^A-Za-z0-9_-]+/g, '_').replace(/^_+|_+$/g, '');
+  return clean || fallback;
+}
+
+function toPureAsciiString(src: string): string {
+  return src.replace(/[^\x00-\x7F]/g, (ch) => {
+    if (ch === '\u2014' || ch === '\u2013') return '-';
+    if (ch === '\u2192') return '->';
+    if (ch === '\u2026') return '...';
+    if (ch === '\u00b7') return '|';
+    const cp = ch.codePointAt(0) ?? 0x3f;
+    return cp <= 0xffff
+      ? `\\u${cp.toString(16).padStart(4, '0')}`
+      : `\\U${cp.toString(16).padStart(8, '0')}`;
+  });
+}
+
+function toAsciiPythonLiteral(obj: Record<string, unknown>): string {
+  return toPureAsciiString(
+    JSON.stringify(obj, null, 2)
+      .replace(/\btrue\b/g, 'True')
+      .replace(/\bfalse\b/g, 'False')
+      .replace(/\bnull\b/g, 'None'),
+  );
+}
+
+/**
+ * Generates a zero-edit, self-contained ONE-GO Google Colab cell.
+ * Contains ZERO form fields, ZERO prompts, and ZERO hardcoded API keys.
+ * Embeds the compiled Studio UI bundle (manifest, .ass files, overlay PNG, baked face JSON)
+ * as pure-ASCII base64 blobs and extracts them automatically into
+ * /content/drive/MyDrive/ai/EQ_ASS/temp_projects/<project_id>/ on execution.
+ */
+export function generateColabOneGoEngine(
+  eq: EqualizerConfig,
+  tpl: ShortsTemplateConfig,
+  meta: ShortsExportMeta = {},
+): string {
+  const cfg = buildPythonConfigDict(eq, tpl, meta);
+  const projectId = (meta.projectId || '').trim() || deriveSafeStem(meta.mainFilename || meta.mainDriveColabPath, 'one_go_project');
+  const workDir = `temp_projects/${projectId}`;
+  const overlayName = meta.overlayFilename || 'shorts_card_overlay_transparent.png';
+  const eqAssName = meta.assFilename || 'shorts_1080x1920_equalizer.ass';
+  const subAssName = meta.subtitleAssFilename || 'subtitle.ass';
+  const mergedAssName = meta.mergedAssFilename || 'merged_eq_and_subs.ass';
+  const mainStem = deriveSafeStem(meta.mainDriveColabPath || meta.mainFilename, projectId);
+  const faceJsonName = meta.faceJsonFilename
+    ? meta.faceJsonFilename.split(/[\\/]/).pop() || `${mainStem}.json`
+    : `${mainStem}.json`;
+
+  const colabAppRoot = '/content/drive/MyDrive/ai/EQ_ASS';
+  const rawOut = (meta.outputDir || tpl.outputDir || '').trim();
+  const colabOutputDir =
+    rawOut && rawOut !== 'output' && rawOut !== './output'
+      ? rawOut
+      : '/content/drive/MyDrive/ai/EQ_ASS_Output';
+
+  const burnMode = meta.assBurnMode || 'merged';
+  const burnEq = (burnMode === 'merged' || burnMode === 'eq') && tpl.showEqualizer;
+  const burnSub = (burnMode === 'merged' || burnMode === 'subs') && Boolean(meta.includeSubtitlesInRender || meta.embeddedSubtitleAssText);
+
+  const aiBgUrl = (meta.aiBgDirectUrl || '').trim();
+  const aiBgKind = meta.aiBgSelectedKind === 'image' ? 'image' : 'video';
+  const aiBgExt = (() => {
+    try {
+      const p = new URL(aiBgUrl).pathname;
+      const m = p.match(/\.(mp4|mov|webm|mkv|jpg|jpeg|png|webp)$/i);
+      if (m) return `.${m[1].toLowerCase()}`;
+    } catch {
+      // ignore invalid url
+    }
+    return aiBgKind === 'image' ? '.jpg' : '.mp4';
+  })();
+
+  const manifestObj: Record<string, unknown> = {
+    format: 'ass-eq-studio-one-go/v1',
+    project_id: projectId,
+    generated_from: 'ASS EQ Studio UI',
+    resolution: { width: tpl.width, height: tpl.height, fps: tpl.fps },
+    duration_sec: Number(((tpl.mainDurationSec > 0 ? tpl.mainDurationSec : meta.durationSec) ?? 15).toFixed(2)),
+    main_video: {
+      filename: meta.mainFilename || '',
+      drive_colab_path: meta.mainDriveColabPath || '',
+      drive_file_id: meta.mainDriveFileId || '',
+    },
+    background:
+      tpl.bgMode === 'none'
+        ? {
+            bg_mode: 'none',
+            disable_background: true,
+          }
+        : {
+            bg_mode: tpl.bgMode,
+            filename: meta.bgFilename || '',
+            drive_colab_path: meta.bgDriveColabPath || '',
+            drive_file_id: meta.bgDriveFileId || '',
+            ai_direct_url: aiBgUrl,
+            ai_provider: meta.aiBgSelectedProvider || meta.aiBgProvider || tpl.aiBgProvider || 'coverr',
+            ai_kind: aiBgKind,
+            ai_title: meta.aiBgSelectedTitle || '',
+            bg_blur: tpl.bgBlur,
+            bg_dim: tpl.bgDim,
+            motion_style: tpl.motionBgStyle,
+          },
+    framing: {
+      mode: tpl.videoFrameMode,
+      fit: tpl.videoFit,
+      zoom: tpl.videoZoom,
+      offset_x: tpl.videoOffsetX,
+      offset_y: tpl.videoOffsetY,
+      headroom_bias: tpl.faceHeadroomBias,
+      auto_face_target_height: tpl.autoFaceTargetHeight,
+      auto_face_scene_threshold: tpl.autoFaceSceneThreshold,
+      speaker_ref_time_sec: meta.speakerRefFrameTimeSec ?? tpl.speakerRefFrameTimeSec ?? null,
+      sample_anchor: meta.sampleFraming ?? {
+        offsetX: tpl.videoOffsetX,
+        offsetY: tpl.videoOffsetY,
+        zoom: tpl.videoZoom,
+        headroomBias: tpl.faceHeadroomBias,
+      },
+    },
+    encoding: {
+      style_preset: tpl.stylePreset,
+      style_crf: Math.round(tpl.styleCrf),
+      style_duration_t: Number(tpl.styleDurationSec.toFixed(2)),
+      main_preset: tpl.mainPreset,
+      main_crf: Math.round(tpl.mainCrf),
+      main_duration_t: Number(tpl.mainDurationSec.toFixed(2)),
+    },
+    audio: {
+      main_audio_volume: tpl.mainAudioVolume,
+      bg_music_volume: tpl.bgMusicVolume,
+      bg_music_fade_in: tpl.bgMusicFadeInSec,
+      bg_music_fade_out: tpl.bgMusicFadeOutSec,
+      bg_music_loop: tpl.bgMusicLoop,
+      bg_music_filename: meta.bgMusicFilename || '',
+    },
+    equalizer: {
+      enabled: tpl.showEqualizer,
+      style: eq.style,
+      scale: tpl.eqScale,
+      x_offset: Math.round(tpl.eqXOffset ?? 0),
+      y: Math.round(tpl.eqY),
+    },
+    handle: {
+      enabled: tpl.showHandle,
+      text: tpl.handleText,
+    },
+    subtitles: {
+      burn_mode: burnMode,
+      rtl_correction_all_lines: Boolean(meta.rtlCorrectionAllLines),
+      style_name: meta.activeSubtitleStyle?.styleName || '',
+    },
+  };
+
+  // Pure-ASCII base64 payload dictionary: filename -> base64 bytes
+  const embeddedFiles: Record<string, string> = {
+    'project_manifest.json': utf8ToBase64(JSON.stringify(manifestObj, null, 2)),
+  };
+  // Guard against multi-MB vector EQ .ass / merged .ass blobs freezing Colab on paste.
+  // Colab regenerates EQ.ass natively from the Drive main video in seconds.
+  const MAX_EMBED_ASS_BYTES = 256 * 1024;
+  const MAX_EMBED_SUB_BYTES = 512 * 1024;
+  const MAX_EMBED_JSON_BYTES = 512 * 1024;
+  const MAX_EMBED_PNG_B64_LEN = 1500 * 1024;
+
+  const hasEqAss = Boolean(
+    meta.embeddedEqAssText &&
+      meta.embeddedEqAssText.trim().length > 0 &&
+      meta.embeddedEqAssText.length <= MAX_EMBED_ASS_BYTES,
+  );
+  const hasSubAss = Boolean(
+    meta.embeddedSubtitleAssText &&
+      meta.embeddedSubtitleAssText.trim().length > 0 &&
+      meta.embeddedSubtitleAssText.length <= MAX_EMBED_SUB_BYTES,
+  );
+  const hasMergedAss = Boolean(
+    meta.embeddedMergedAssText &&
+      meta.embeddedMergedAssText.trim().length > 0 &&
+      meta.embeddedMergedAssText.length <= MAX_EMBED_ASS_BYTES,
+  );
+  const hasFaceJson = Boolean(
+    meta.embeddedFaceJsonText &&
+      meta.embeddedFaceJsonText.trim().length > 0 &&
+      meta.embeddedFaceJsonText.length <= MAX_EMBED_JSON_BYTES,
+  );
+  const overlayB64 =
+    meta.embeddedOverlayPngDataUrl && meta.embeddedOverlayPngDataUrl.includes('base64,')
+      ? extractDataUrlBase64(meta.embeddedOverlayPngDataUrl)
+      : '';
+  const hasOverlayPng = overlayB64.length > 0 && overlayB64.length <= MAX_EMBED_PNG_B64_LEN;
+
+  if (hasEqAss && meta.embeddedEqAssText) {
+    embeddedFiles[eqAssName] = utf8ToBase64(meta.embeddedEqAssText);
+  }
+  if (hasSubAss && meta.embeddedSubtitleAssText) {
+    embeddedFiles[subAssName] = utf8ToBase64(meta.embeddedSubtitleAssText);
+  }
+  if (hasMergedAss && meta.embeddedMergedAssText) {
+    embeddedFiles[mergedAssName] = utf8ToBase64(meta.embeddedMergedAssText);
+  }
+  if (hasFaceJson && meta.embeddedFaceJsonText) {
+    embeddedFiles[faceJsonName] = utf8ToBase64(meta.embeddedFaceJsonText);
+  }
+  if (hasOverlayPng) {
+    embeddedFiles[overlayName] = overlayB64;
+  }
+
+  const bundleLines = Object.entries(embeddedFiles).map(
+    ([fname, b64]) => `    ${JSON.stringify(fname)}: ${JSON.stringify(b64)},`,
+  );
+
+  const bgDisabled = tpl.bgMode === 'none';
+  const mainPathCandidate = meta.mainDriveColabPath || meta.mainFilename || '';
+  const bgPathCandidate = bgDisabled ? '' : (meta.bgDriveColabPath || meta.bgFilename || '');
+  const oneGoCfg = toAsciiPythonLiteral({
+    ...cfg,
+    app_root: '',
+    project_id: projectId,
+    work_dir: workDir,
+    main_video_path: mainPathCandidate,
+    audio_or_video_path: mainPathCandidate || meta.audioFilename || '',
+    bg_mode: bgDisabled ? 'none' : cfg.bg_mode,
+    disable_background: bgDisabled,
+    custom_bg_path: bgPathCandidate,
+    overlay_png_path: hasOverlayPng ? `${workDir}/${overlayName}` : `${workDir}/${overlayName}`,
+    eq_ass_path: burnEq ? `${workDir}/${eqAssName}` : '',
+    subtitle_ass_path: burnSub ? `${workDir}/${subAssName}` : '',
+    merged_ass_path: burnEq && burnSub ? `${workDir}/${mergedAssName}` : '',
+    general_data_json_path: hasFaceJson ? `${workDir}/${faceJsonName}` : (meta.faceJsonFilename || ''),
+    burn_eq_ass: burnEq,
+    include_ass: burnEq,
+    burn_subtitles: burnSub,
+    include_subtitles: burnSub,
+    ass_burn_mode: burnMode,
+    output_dir: colabOutputDir,
+    generate_eq_ass: burnEq && !hasEqAss,
+    generate_srt_with_gemini: false,
+    use_existing_srt: true,
+    force_redetect_face: false,
+    force_rebuild_subtitles: false,
+    ai_bg_direct_url: bgDisabled ? '' : aiBgUrl,
+    ai_bg_provider: bgDisabled ? '' : (meta.aiBgSelectedProvider || meta.aiBgProvider || tpl.aiBgProvider || 'coverr'),
+  });
+
+  const bgConstantsBlock = bgDisabled
+    ? ''
+    : `ONE_GO_BG_DRIVE_PATH = ${JSON.stringify(bgPathCandidate)}
+ONE_GO_BG_DRIVE_ID = ${JSON.stringify(meta.bgDriveFileId || '')}
+ONE_GO_AI_BG_URL = ${JSON.stringify(aiBgUrl)}
+ONE_GO_AI_BG_EXT = ${JSON.stringify(aiBgExt)}
+`;
+
+  const bgStepBlock = bgDisabled
+    ? `# Background disabled in Studio UI (no background layer generated or downloaded).
+resolved_bg_path = ""
+resolved_bg_mode = "none"
+`
+    : `# 5. If an AI stock background URL was chosen in Studio UI, download it directly (no API key embedded)
+resolved_bg_path = ONE_GO_BG_DRIVE_PATH
+resolved_bg_mode = ${JSON.stringify(tpl.bgMode)}
+if ONE_GO_AI_BG_URL:
+    _ai_dl = work_dir_path / f"ai_selected_bg{ONE_GO_AI_BG_EXT}"
+    try:
+        if not _ai_dl.exists() or _ai_dl.stat().st_size < 1024:
+            print(f"[ONE-GO] Downloading selected stock background -> {_ai_dl.name}")
+            _req = urllib.request.Request(ONE_GO_AI_BG_URL, headers={"User-Agent": "Mozilla/5.0 ASS-EQ-Studio-OneGo/1.0"})
+            with urllib.request.urlopen(_req, timeout=60) as _resp:
+                _ai_dl.write_bytes(_resp.read())
+        resolved_bg_path = str(_ai_dl.resolve())
+        resolved_bg_mode = "custom"
+        print(f"[ONE-GO] Selected AI background ready ({_ai_dl.stat().st_size // 1024} KB)")
+    except Exception as _bg_err:
+        print(f"[ONE-GO] Direct stock URL download failed ({_bg_err}); falling back to Drive/default background.")
+`;
+
+  const bgFallbackCheckBlock = bgDisabled
+    ? ''
+    : `if resolved_bg_path and resolved_bg_mode == "custom" and not Path(resolved_bg_path).exists():
+    _bg_fb = work_dir_path / Path(resolved_bg_path).name
+    if _bg_fb.exists():
+        resolved_bg_path = str(_bg_fb)
+    elif ONE_GO_BG_DRIVE_ID:
+        print(f"[ONE-GO] Background file not found at {resolved_bg_path} (Drive ID: {ONE_GO_BG_DRIVE_ID}).")
+`;
+
+  // Ensure the entire emitted script is pure ASCII and has zero Colab form-param markers.
+  const rawScript = `#@title ASS EQ Studio - ONE-GO Self-Contained Renderer (Zero-Edit) { display-mode: "code" }
+# Press Play and wait for the finished MP4. Zero parameters, zero prompts, zero manual edits.
+# Main video is NEVER embedded - Colab reads it directly from ONE_GO_MAIN_DRIVE_PATH on Drive.
+# Large EQ .ass files are generated natively on Colab so this snippet stays tiny (~100-350 KB).
+# Optional API keys (if ever needed for fallback) are read safely from Colab Secrets / env vars only.
+
+import base64, ctypes, hashlib, json, math, os, random, re, shutil, subprocess, sys, tempfile, urllib.request, wave
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from pathlib import Path
+
+ONE_GO_PROJECT_ID = ${JSON.stringify(projectId)}
+ONE_GO_REPO_URL = ${JSON.stringify(GITHUB_REPO_URL)}
+ONE_GO_APP_ROOT = ${JSON.stringify(colabAppRoot)}
+ONE_GO_OUTPUT_DIR = ${JSON.stringify(colabOutputDir)}
+ONE_GO_MAIN_DRIVE_PATH = ${JSON.stringify(mainPathCandidate)}
+ONE_GO_MAIN_DRIVE_ID = ${JSON.stringify(meta.mainDriveFileId || '')}
+${bgConstantsBlock}ONE_GO_HAS_EMBEDDED_EQ = ${hasEqAss ? 'True' : 'False'}
+ONE_GO_HAS_EMBEDDED_SUB = ${hasSubAss ? 'True' : 'False'}
+ONE_GO_HAS_EMBEDDED_MERGED = ${hasMergedAss ? 'True' : 'False'}
+ONE_GO_HAS_EMBEDDED_FACE_JSON = ${hasFaceJson ? 'True' : 'False'}
+ONE_GO_FACE_JSON_NAME = ${JSON.stringify(faceJsonName)}
+ONE_GO_MAIN_CRF = ${Math.round(tpl.mainCrf)}
+ONE_GO_MAIN_STEM = ${JSON.stringify(mainStem)}
+
+# Self-extracting Studio UI bundle (pure ASCII base64 blobs)
+ONE_GO_BUNDLE_B64 = {
+${bundleLines.join('\n')}
+}
+
+# 1. Mount Google Drive silently
+try:
+    from google.colab import drive as _gdrive
+    _gdrive.mount("/content/drive")
+except Exception as _drive_err:
+    print("[ONE-GO] Drive mount skipped:", _drive_err)
+
+# 2. Ensure FFmpeg is installed
+if not shutil.which("ffmpeg"):
+    print("[ONE-GO] Installing FFmpeg...")
+    subprocess.run(["apt-get", "-y", "-qq", "install", "ffmpeg"], capture_output=True)
+
+# 3. Non-destructive repo sync anchored at ONE_GO_APP_ROOT
+RAM_USAGE_PCT = 0.65
+PROTECTED_CACHE_DIRS = ("style_cache", "fonts", "styles", "video_styles")
+PRESERVED_WORK_DIRS = ("temp_projects", "temp_audio", "output")
+
+def _merge_dir_add_only(src_dir, dst_dir):
+    src_p, dst_p = Path(src_dir), Path(dst_dir)
+    if not src_p.exists():
+        return 0
+    dst_p.mkdir(parents=True, exist_ok=True)
+    added = 0
+    for item in src_p.rglob("*"):
+        if not item.is_file():
+            continue
+        target = dst_p / item.relative_to(src_p)
+        if not target.exists():
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(str(item), str(target))
+            added += 1
+    return added
+
+def _sync_repo_non_destructive(repo_url, repo_dir):
+    repo_dir = Path(repo_dir).expanduser()
+    repo_dir.parent.mkdir(parents=True, exist_ok=True)
+    if not (repo_dir / ".git").exists():
+        has_existing = repo_dir.exists() and any(repo_dir.iterdir())
+        if has_existing:
+            tmp_clone = repo_dir.parent / f"._tmp_clone_{repo_dir.name}"
+            if tmp_clone.exists():
+                shutil.rmtree(str(tmp_clone), ignore_errors=True)
+            subprocess.check_call(["git", "clone", "--depth", "1", repo_url, str(tmp_clone)])
+            for item in tmp_clone.iterdir():
+                dst = repo_dir / item.name
+                if item.name in PROTECTED_CACHE_DIRS:
+                    _merge_dir_add_only(item, dst)
+                elif item.name in PRESERVED_WORK_DIRS and dst.exists():
+                    continue
+                elif not dst.exists():
+                    shutil.move(str(item), str(dst))
+            shutil.rmtree(str(tmp_clone), ignore_errors=True)
+        else:
+            print(f"[ONE-GO] Cloning {repo_url} -> {repo_dir}")
+            subprocess.check_call(["git", "clone", "--depth", "1", repo_url, str(repo_dir)])
+    else:
+        print(f"[ONE-GO] Using existing repo at {repo_dir}")
+
+repo_dir = Path(ONE_GO_APP_ROOT).expanduser()
+_sync_repo_non_destructive(ONE_GO_REPO_URL, repo_dir)
+os.chdir(str(repo_dir))
+active_app_root = str(repo_dir.resolve())
+for _d in ("fonts", "styles", "video_styles"):
+    (Path(active_app_root) / _d).mkdir(parents=True, exist_ok=True)
+Path(ONE_GO_OUTPUT_DIR).mkdir(parents=True, exist_ok=True)
+
+# 4. Self-extract baked Studio UI bundle into temp_projects/<project_id>/
+work_dir_path = Path(active_app_root) / "temp_projects" / ONE_GO_PROJECT_ID
+work_dir_path.mkdir(parents=True, exist_ok=True)
+for _fname, _b64 in ONE_GO_BUNDLE_B64.items():
+    _dest = work_dir_path / _fname
+    _dest.write_bytes(base64.b64decode(_b64.encode("ascii")))
+print(f"[ONE-GO] Extracted {len(ONE_GO_BUNDLE_B64)} baked project file(s) -> {work_dir_path}")
+
+${bgStepBlock}
+# 6. Warn clearly if Drive media path is missing so user sees exact file ID fallback
+resolved_main_path = ONE_GO_MAIN_DRIVE_PATH
+if resolved_main_path and not Path(resolved_main_path).exists():
+    _fallback_cand = work_dir_path / Path(resolved_main_path).name
+    if _fallback_cand.exists():
+        resolved_main_path = str(_fallback_cand)
+    elif ONE_GO_MAIN_DRIVE_ID:
+        print(f"[ONE-GO] Main video not found at {ONE_GO_MAIN_DRIVE_PATH} (Drive ID: {ONE_GO_MAIN_DRIVE_ID}).")
+${bgFallbackCheckBlock}
+
+# 7. Unified render engine (identical to Windows & standard Colab cell)
+${SHARED_PYTHON_ENGINE_BODY}
+
+output_mp4_name = _derive_output_mp4_name(resolved_main_path, ONE_GO_MAIN_CRF, fallback_stem=ONE_GO_MAIN_STEM)
+print(f"[ONE-GO] Output MP4 -> {output_mp4_name}")
+
+CONFIG = ${oneGoCfg}
+CONFIG.update({
+    "app_root": active_app_root,
+    "project_id": ONE_GO_PROJECT_ID,
+    "work_dir": str(Path("temp_projects") / ONE_GO_PROJECT_ID),
+    "main_video_path": resolved_main_path,
+    "audio_or_video_path": resolved_main_path,
+    "custom_bg_path": resolved_bg_path,
+    "bg_mode": resolved_bg_mode,
+    "output_mp4": output_mp4_name,
+    "output_dir": ONE_GO_OUTPUT_DIR,
+    "general_data_json_path": (
+        str((work_dir_path / ONE_GO_FACE_JSON_NAME).resolve())
+        if ONE_GO_HAS_EMBEDDED_FACE_JSON
+        else str(CONFIG.get("general_data_json_path") or "")
+    ),
+    "ram_usage_pct": float(RAM_USAGE_PCT),
+})
+
+# Only run Subs/EQ generation if any required .ass was NOT already baked in the Studio bundle
+if (CONFIG.get("burn_eq_ass") and not ONE_GO_HAS_EMBEDDED_EQ) or (
+    CONFIG.get("burn_subtitles") and not ONE_GO_HAS_EMBEDDED_SUB
+) or (CONFIG.get("burn_eq_ass") and CONFIG.get("burn_subtitles") and not ONE_GO_HAS_EMBEDDED_MERGED):
+    print("[ONE-GO] Generating missing .ass layers via pipeline...")
+    CONFIG = run_subs_and_eq_pipeline(CONFIG)
+else:
+    print("[ONE-GO] Using baked Studio UI .ass files (skipping redundant EQ/subtitle generation).")
+
+final_mp4 = run_shorts_render(CONFIG)
+print(f"[ONE-GO DONE] Final video saved -> {Path(final_mp4).resolve()}")
+`;
+
+  // Guarantee zero Colab form parameter tags and 100% pure ASCII output.
+  return toPureAsciiString(rawScript).replace(/#@\s*param\b/gi, '# param');
 }
 
 /**

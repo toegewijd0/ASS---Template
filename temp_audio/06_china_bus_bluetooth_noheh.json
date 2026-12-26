@@ -1,0 +1,51 @@
+{
+  "engine": "gemini-3.5-flash-lite",
+  "requested_engine": "gemini",
+  "source_video": "06_china_bus_bluetooth_noheh.mp4",
+  "width": 1920,
+  "height": 1080,
+  "duration_sec": 74.326,
+  "speaker_ref_time_sec": null,
+  "sample_framing": {
+    "offsetX": 0,
+    "offsetY": 0,
+    "zoom": 1,
+    "headroomBias": 0.38,
+    "targetFaceHeight": 0.32
+  },
+  "scenes": [
+    {
+      "start": 0,
+      "end": 7.21,
+      "cx": 0.6515,
+      "cy": 0.3015,
+      "fw": 0.165,
+      "fh": 0.349,
+      "adaptiveZoom": 1,
+      "headroomBias": 0.38,
+      "note": "gemini-3.5-flash-lite scene 1 (z=1x)"
+    },
+    {
+      "start": 7.21,
+      "end": 54.01,
+      "cx": 0.327,
+      "cy": 0.2925,
+      "fw": 0.058,
+      "fh": 0.147,
+      "adaptiveZoom": 2.18,
+      "headroomBias": 0.38,
+      "note": "gemini-3.5-flash-lite scene 2 (z=2.18x)"
+    },
+    {
+      "start": 54.01,
+      "end": 74.326,
+      "cx": 0.527,
+      "cy": 0.4465,
+      "fw": 0.03,
+      "fh": 0.069,
+      "adaptiveZoom": 4.64,
+      "headroomBias": 0.38,
+      "note": "gemini-3.5-flash-lite scene 3 (z=4.64x)"
+    }
+  ]
+}

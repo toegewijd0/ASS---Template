@@ -445,31 +445,6 @@ export function renderVhsBlueprintScene(params: {
     ctx.restore();
   }
 
-  // Subtitles: either finalized .ass document OR preview sample highlight-bar caption
-  if (subtitleDoc) {
-    drawAssSubtitlesAtTime(ctx, subtitleDoc, currentTime, width, height);
-  } else if (captionStyle) {
-    const fsRatio = Number(captionStyle.font_size_ratio_of_width ?? 0.055);
-    const fs = Math.max(20, Math.round(Math.min(width, height * 1.1) * fsRatio * (width > height ? 0.62 : 1)));
-    const textCol = String(captionStyle.text_color ?? '#f5f5f5');
-    const boxCol = String(captionStyle.highlight_box_color ?? '#5a0f0f');
-    const sampleLine = 'Sample highlight-bar caption';
-    ctx.save();
-    ctx.font = `800 ${fs}px "Plus Jakarta Sans", sans-serif`;
-    const tw = ctx.measureText(sampleLine).width;
-    const padX = Math.round(fs * 0.42);
-    const padY = Math.round(fs * 0.22);
-    const boxW = tw + padX * 2;
-    const boxH = fs + padY * 2;
-    const boxY = winY + winH - boxH - Math.round(winH * 0.08);
-    ctx.fillStyle = boxCol;
-    ctx.fillRect((width - boxW) / 2, boxY, boxW, boxH);
-    ctx.fillStyle = textCol;
-    ctx.textAlign = 'center';
-    ctx.textBaseline = 'middle';
-    ctx.fillText(sampleLine, width / 2, boxY + boxH / 2);
-    ctx.restore();
-  }
 
   // Watermark logo/handle centered inside bottom strip below footage window
   // (overlay mode omits it: the handle ships as its own Dialogue line in the EQ .ass)

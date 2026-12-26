@@ -1,7 +1,9 @@
-import { AlertTriangle, Check, ChevronDown, ChevronRight, Copy, Download, FileArchive, FileJson, FolderOpen, Link2, Loader2, Plus, RotateCcw, Sparkles, Trash2, Upload } from 'lucide-react';
+import { AlertTriangle, Camera, Check, ChevronDown, ChevronRight, Copy, Download, FileArchive, FileJson, FolderOpen, Link2, Loader2, Plus, RotateCcw, Search, Sparkles, Trash2, Upload } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   adaptTemplateForResolution,
+  type AiBgProvider,
+  type AutoFaceEngine,
   type BackgroundMode,
   type MediaFitMode,
   type ShortsTemplateConfig,
@@ -28,7 +30,7 @@ import { generateBatchBgPrerenderScript } from '../utils/motionBatchPrerender';
 import type { SidebarSectionId, StylePresetStore } from '../utils/stylePresets';
 import type { SubtitleStyleTemplate } from '../utils/subtitles';
 
-export type InspectorSubTab = 'styles' | 'layout' | 'background' | 'audio' | 'subtitles';
+export type InspectorSubTab = 'styles' | 'layout' | 'background' | 'audio' | 'subtitles' | 'face' | 'ai';
 
 export interface InstalledCustomFont {
   filename: string;
@@ -45,6 +47,7 @@ export interface FinalizedSubtitleInfo {
   timestamp: string;
   usedKaraokeEngine?: boolean;
   appliedFxCount?: number;
+  rtlCorrectedCount?: number;
   rescaledFrom?: { x: number; y: number };
   requiredFonts?: string[];
   missingFonts?: string[];
@@ -73,6 +76,8 @@ interface ShortsTemplateInspectorProps {
   onUploadAssStyleFile: (file: File) => void;
   onDeleteSubtitleStyle: (id: string) => void;
   onToggleIncludeSubtitles: (enabled: boolean) => void;
+  rtlCorrectionAllLines: boolean;
+  onToggleRtlCorrectionAllLines: (enabled: boolean) => void;
   onSrtTextChange: (text: string) => void;
   onUploadSrtFile: (file: File) => void;
   onDownloadSubtitleAss: () => void;
@@ -135,6 +140,31 @@ interface ShortsTemplateInspectorProps {
   appRoot?: string;
   onCopyText?: (text: string, label: string) => void;
   onDownloadText?: (content: string, filename: string) => void;
+  // Update #5 & #6: Speaker reference frame snap, Face Track builder & AI stock background apply
+  currentTime?: number;
+  speakerRefThumbUrl?: string | null;
+  onSnapSpeakerFrame?: () => void;
+  onClearSpeakerFrame?: () => void;
+  sampleFraming?: { offsetX: number; offsetY: number; zoom: number; headroomBias: number } | null;
+  onUseCurrentFramingAsSample?: () => void;
+  onCreateFaceTrackJson?: () => void;
+  isCreatingFaceJson?: boolean;
+  faceJsonStatus?: string | null;
+  faceJsonError?: string | null;
+  faceJsonSavedPath?: string | null;
+  faceJobPercent?: number | null;
+  faceJobLogs?: string[];
+  rawFaceJsonText?: string | null;
+  onClearFaceTrack?: () => void;
+  onApplyAiBackground?: (candidate: {
+    downloadUrl: string;
+    title: string;
+    ext: string;
+    kind: 'video' | 'image';
+    provider: string;
+    recommendedBlur?: number;
+    recommendedDim?: number;
+  }) => Promise<void> | void;
 }
 
 const SUB_TABS: Array<{ id: InspectorSubTab; label: string }> = [
@@ -142,7 +172,9 @@ const SUB_TABS: Array<{ id: InspectorSubTab; label: string }> = [
   { id: 'layout', label: 'Layout' },
   { id: 'background', label: 'Bg' },
   { id: 'audio', label: 'Audio' },
-  { id: 'subtitles', label: 'Subs & EQ' },
+  { id: 'subtitles', label: 'Subs' },
+  { id: 'face', label: 'Face' },
+  { id: 'ai', label: 'AI' },
 ];
 
 export function ShortsTemplateInspector({
@@ -168,6 +200,8 @@ export function ShortsTemplateInspector({
   onUploadAssStyleFile,
   onDeleteSubtitleStyle,
   onToggleIncludeSubtitles,
+  rtlCorrectionAllLines,
+  onToggleRtlCorrectionAllLines,
   onSrtTextChange,
   onUploadSrtFile,
   onDownloadSubtitleAss,
@@ -225,8 +259,164 @@ export function ShortsTemplateInspector({
   appRoot,
   onCopyText,
   onDownloadText,
+  currentTime = 0,
+  speakerRefThumbUrl,
+  onSnapSpeakerFrame,
+  onClearSpeakerFrame,
+  sampleFraming,
+  onUseCurrentFramingAsSample,
+  onCreateFaceTrackJson,
+  isCreatingFaceJson = false,
+  faceJsonStatus,
+  faceJsonError,
+  faceJsonSavedPath,
+  faceJobPercent = null,
+  faceJobLogs = [],
+  rawFaceJsonText,
+  onClearFaceTrack,
+  onApplyAiBackground,
 }: ShortsTemplateInspectorProps) {
   const [subTab, setSubTab] = useState<InspectorSubTab>('layout');
+  // Update #5 AI tab state
+  const [aiProviders, setAiProviders] = useState<
+    Array<{
+      id: string;
+      label: string;
+      supportsVideo: boolean;
+      supportsImage: boolean;
+      requiresKey: boolean;
+      envVar: string | null;
+      configured: boolean;
+      note: string;
+    }>
+  >([]);
+  const [aiGeminiConfigured, setAiGeminiConfigured] = useState<boolean | null>(null);
+  const [aiTranscriptionModel, setAiTranscriptionModel] = useState<string>('gemini-helium');
+  const [aiTopicHint, setAiTopicHint] = useState('');
+  const [aiSearchQuery, setAiSearchQuery] = useState('');
+  const [aiPlan, setAiPlan] = useState<{
+    themeSummary: string;
+    atmosphere: string;
+    colorPalette: string[];
+    searchQueries: string[];
+    recommendedBlur: number;
+    recommendedDim: number;
+    rationale: string;
+  } | null>(null);
+  const [aiCandidates, setAiCandidates] = useState<
+    Array<{
+      id: string;
+      provider: string;
+      kind: 'video' | 'image';
+      title: string;
+      previewUrl: string;
+      downloadUrl: string;
+      width?: number;
+      height?: number;
+      durationSec?: number;
+      ext: string;
+    }>
+  >([]);
+  const [aiWarnings, setAiWarnings] = useState<string[]>([]);
+  const [aiBusyPlan, setAiBusyPlan] = useState(false);
+  const [aiBusySearch, setAiBusySearch] = useState(false);
+  const [aiApplyingId, setAiApplyingId] = useState<string | null>(null);
+  const [aiError, setAiError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (subTab !== 'ai') return;
+    let active = true;
+    fetch('/api/ai/providers')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data: {
+        providers?: typeof aiProviders;
+        geminiConfigured?: boolean;
+        transcriptionModel?: string;
+      } | null) => {
+        if (!active || !data) return;
+        if (Array.isArray(data.providers)) setAiProviders(data.providers);
+        if (typeof data.geminiConfigured === 'boolean') setAiGeminiConfigured(data.geminiConfigured);
+        if (data.transcriptionModel) setAiTranscriptionModel(data.transcriptionModel);
+      })
+      .catch(() => undefined);
+    return () => {
+      active = false;
+    };
+  }, [subTab]);
+
+  const handleAiSearch = async (queryOverride?: string) => {
+    const q = (queryOverride ?? aiSearchQuery).trim();
+    if (!q) {
+      setAiError('Enter a search query or run "Analyze Mood" first.');
+      return;
+    }
+    setAiError(null);
+    setAiWarnings([]);
+    setAiBusySearch(true);
+    try {
+      const resp = await fetch('/api/ai/search-background', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          query: q,
+          provider: template.aiBgProvider,
+          useImage: template.aiBgUseImage,
+        }),
+      });
+      const data = (await resp.json().catch(() => ({}))) as {
+        error?: string;
+        candidates?: typeof aiCandidates;
+        warnings?: string[];
+      };
+      if (!resp.ok) throw new Error(data.error || `Search failed (HTTP ${resp.status}).`);
+      setAiCandidates(Array.isArray(data.candidates) ? data.candidates : []);
+      setAiWarnings(Array.isArray(data.warnings) ? data.warnings : []);
+      if ((data.candidates ?? []).length === 0 && (data.warnings ?? []).length === 0) {
+        setAiWarnings([`No results found for "${q}". Try a different keyword or provider.`]);
+      }
+    } catch (err) {
+      setAiError(err instanceof Error ? err.message : 'Stock search failed.');
+    } finally {
+      setAiBusySearch(false);
+    }
+  };
+
+  const handleAiAnalyzeAndSearch = async () => {
+    setAiError(null);
+    setAiWarnings([]);
+    setAiBusyPlan(true);
+    try {
+      const resp = await fetch('/api/ai/background-plan', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          transcript: srtText,
+          topicHint: aiTopicHint,
+        }),
+      });
+      const data = (await resp.json().catch(() => ({}))) as {
+        error?: string;
+        plan?: typeof aiPlan;
+      };
+      if (!resp.ok || !data.plan) throw new Error(data.error || `AI analysis failed (HTTP ${resp.status}).`);
+      setAiPlan(data.plan);
+      if (template.aiBgApplyEffects) {
+        onChange({
+          bgBlur: data.plan.recommendedBlur,
+          bgDim: data.plan.recommendedDim,
+        });
+      }
+      const firstQuery = data.plan.searchQueries[0];
+      if (firstQuery) {
+        setAiSearchQuery(firstQuery);
+        await handleAiSearch(firstQuery);
+      }
+    } catch (err) {
+      setAiError(err instanceof Error ? err.message : 'AI mood planning failed.');
+    } finally {
+      setAiBusyPlan(false);
+    }
+  };
   const [addingPresetForStyleId, setAddingPresetForStyleId] = useState<string | null>(null);
   const [newPresetName, setNewPresetName] = useState('');
   const presetJsonInputRef = useRef<HTMLInputElement | null>(null);
@@ -356,6 +546,7 @@ export function ShortsTemplateInspector({
   const [addVideoStyleOpen, setAddVideoStyleOpen] = useState(false);
   const [videoStyleJsonInput, setVideoStyleJsonInput] = useState('');
   const activeVideoStyle = videoStyles.find((s) => s.id === template.videoStyleId) ?? videoStyles[0];
+  const isVhsStyle = activeVideoStyle?.rendererKind === 'vhs-grunge';
 
   // Custom motion style entry state
   const [customOpen, setCustomOpen] = useState(false);
@@ -418,11 +609,11 @@ export function ShortsTemplateInspector({
       aria-label="Shorts template settings"
       className="rounded-lg border border-[#262A30] bg-[#181B1F]"
     >
-      {/* Compact 5-tab bar keeps sidebar organized and easy to scan */}
+      {/* Compact 7-tab bar keeps sidebar organized and easy to scan */}
       <div
         role="tablist"
         aria-label="Template inspector sections"
-        className="grid grid-cols-5 border-b border-[#262A30] bg-[#14171B] p-1 gap-1 rounded-t-lg"
+        className="grid grid-cols-7 border-b border-[#262A30] bg-[#14171B] p-1 gap-0.5 rounded-t-lg"
       >
         {SUB_TABS.map((tab) => {
           const active = subTab === tab.id;
@@ -433,7 +624,7 @@ export function ShortsTemplateInspector({
               role="tab"
               aria-selected={active}
               onClick={() => setSubTab(tab.id)}
-              className={`rounded-md py-1.5 text-[10.5px] font-semibold transition-colors ${
+              className={`rounded-md py-1.5 text-[10px] font-semibold transition-colors ${
                 active
                   ? 'bg-[#E86A33] text-[#111315]'
                   : 'text-[#8B939E] hover:bg-[#1E2228] hover:text-[#E6E9ED]'
@@ -920,9 +1111,29 @@ export function ShortsTemplateInspector({
         </div>
       )}
 
-      {/* ── TAB 1: LAYOUT (Resolution, Card, Video Frame, EQ Placement, Player UI, Handle) ── */}
+      {/* ── TAB 1: LAYOUT (Personalized per active style) ── */}
       {subTab === 'layout' && (
         <div>
+          <div className="flex items-center justify-between gap-2 border-b border-[#262A30] bg-[#14171D] px-4 py-2">
+            <div className="min-w-0">
+              <div className="truncate text-[10.5px] font-semibold text-[#F6B86B]">
+                {activeVideoStyle ? activeVideoStyle.name : 'Shorts Card'}
+              </div>
+              <div className="text-[9.5px] text-[#8B939E]">
+                {isVhsStyle
+                  ? 'VHS layout — glass card & player UI controls hidden'
+                  : 'Shorts card layout — full card, frame & player controls'}
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => setSubTab('styles')}
+              className="shrink-0 rounded border border-[#323842] bg-[#181B1F] px-2 py-0.5 text-[9.5px] font-medium text-[#CBD2DC] hover:border-[#E86A33] hover:text-[#F6B86B]"
+            >
+              Switch style
+            </button>
+          </div>
+
           <div className="border-b border-[#262A30] p-4 space-y-2.5">
             <div className="flex items-center justify-between gap-2">
               <h2 className="text-xs font-semibold text-[#E6E9ED]">Canvas format &amp; resolution</h2>
@@ -1044,35 +1255,92 @@ export function ShortsTemplateInspector({
             </div>
           </div>
 
-          <div className="border-b border-[#262A30] p-4">
-            <div className="flex items-center justify-between gap-2">
-              <h2 className="text-xs font-semibold text-[#E6E9ED]">Frosted glass card</h2>
-              <SectionDefaultButton onClick={() => (onResetSection ? onResetSection('card') : onReset())} />
-            </div>
-            <div className="mt-3 space-y-3">
-              <SliderRow id="tpl-card-y" label="Card Y position" value={template.cardY} min={Math.round(template.height * 0.16)} max={Math.round(template.height * 0.82)} step={4} display={`${template.cardY} px`} onChange={(v) => onChange({ cardY: v })} />
-              <SliderRow id="tpl-card-w" label="Card width" value={template.cardWidth} min={Math.round(template.width * 0.4)} max={template.width - 24} step={4} display={`${template.cardWidth} px`} onChange={(v) => onChange({ cardWidth: v })} />
-              <SliderRow id="tpl-card-h" label="Card height" value={template.cardHeight} min={Math.round(template.height * 0.18)} max={Math.round(template.height * 0.72)} step={4} display={`${template.cardHeight} px`} onChange={(v) => onChange({ cardHeight: v })} />
-              <SliderRow id="tpl-card-radius" label="Corner radius" value={template.cardRadius} min={0} max={88} step={2} display={`${template.cardRadius} px`} onChange={(v) => onChange({ cardRadius: v })} />
-              <SliderRow id="tpl-card-opacity" label="Glass opacity" value={template.cardOpacity} min={0.05} max={0.92} step={0.02} display={`${Math.round(template.cardOpacity * 100)}%`} onChange={(v) => onChange({ cardOpacity: v })} />
-              <SliderRow id="tpl-card-blur" label="Backdrop blur" value={template.cardBlur} min={0} max={45} step={1} display={`${template.cardBlur} px`} onChange={(v) => onChange({ cardBlur: v })} />
+          {isVhsStyle && (
+            <div className="border-b border-[#262A30] p-4 space-y-2.5">
               <div className="flex items-center justify-between gap-2">
-                <label htmlFor="tpl-card-tint" className="text-xs text-[#9AA2AE]">Glass tint</label>
-                <input id="tpl-card-tint" type="color" value={template.cardTint} onChange={(e) => onChange({ cardTint: e.target.value })} className="h-7 w-9 cursor-pointer rounded border border-[#2F353F] bg-[#111315] p-0.5" />
+                <h2 className="text-xs font-semibold text-[#E6E9ED]">VHS outro title card (final 2.8s)</h2>
+                <SectionDefaultButton onClick={() => onResetSection?.('outro')} />
               </div>
-              <SliderRow id="tpl-card-border" label="Rim border opacity" value={template.cardBorderOpacity} min={0} max={0.6} step={0.02} display={`${Math.round(template.cardBorderOpacity * 100)}%`} onChange={(v) => onChange({ cardBorderOpacity: v })} />
+              <p className="text-[10px] leading-relaxed text-[#8B939E]">
+                Film-strip sprocket bars, red-sepia crushed grade, CRT scanlines, and grain are driven by the active{' '}
+                <span className="font-mono text-[#CBD2DC]">{activeVideoStyle?.blueprint_name}</span> blueprint.
+              </p>
+              <label className="block text-[11px] text-[#9AA2AE]">
+                <span className="mb-1 block">Tier 1 · Speaker / Channel</span>
+                <input
+                  type="text"
+                  value={template.outroSpeaker}
+                  onChange={(e) => onChange({ outroSpeaker: e.target.value })}
+                  className="h-7 w-full rounded border border-[#2F353F] bg-[#111315] px-2 text-xs text-[#E6E9ED] focus:border-[#E86A33] focus:outline-none"
+                />
+              </label>
+              <label className="block text-[11px] text-[#9AA2AE]">
+                <span className="mb-1 block">Tier 2 · Title line</span>
+                <input
+                  type="text"
+                  value={template.outroTitle}
+                  onChange={(e) => onChange({ outroTitle: e.target.value })}
+                  className="h-7 w-full rounded border border-[#2F353F] bg-[#111315] px-2 text-xs text-[#E6E9ED] focus:border-[#E86A33] focus:outline-none"
+                />
+              </label>
+              <label className="block text-[11px] text-[#9AA2AE]">
+                <span className="mb-1 block">Tier 2 · Highlight phrase</span>
+                <input
+                  type="text"
+                  value={template.outroHighlight}
+                  onChange={(e) => onChange({ outroHighlight: e.target.value })}
+                  className="h-7 w-full rounded border border-[#2F353F] bg-[#111315] px-2 text-xs text-[#E8C33A] focus:border-[#E86A33] focus:outline-none"
+                />
+              </label>
+              <label className="block text-[11px] text-[#9AA2AE]">
+                <span className="mb-1 block">Tier 3 · Date / Subtitle</span>
+                <input
+                  type="text"
+                  value={template.outroDate}
+                  onChange={(e) => onChange({ outroDate: e.target.value })}
+                  className="h-7 w-full rounded border border-[#2F353F] bg-[#111315] px-2 text-xs text-[#E6E9ED] focus:border-[#E86A33] focus:outline-none"
+                />
+              </label>
             </div>
-          </div>
+          )}
+
+          {!isVhsStyle && (
+            <div className="border-b border-[#262A30] p-4">
+              <div className="flex items-center justify-between gap-2">
+                <h2 className="text-xs font-semibold text-[#E6E9ED]">Frosted glass card</h2>
+                <SectionDefaultButton onClick={() => (onResetSection ? onResetSection('card') : onReset())} />
+              </div>
+              <div className="mt-3 space-y-3">
+                <SliderRow id="tpl-card-y" label="Card Y position" value={template.cardY} min={Math.round(template.height * 0.16)} max={Math.round(template.height * 0.82)} step={4} display={`${template.cardY} px`} onChange={(v) => onChange({ cardY: v })} />
+                <SliderRow id="tpl-card-w" label="Card width" value={template.cardWidth} min={Math.round(template.width * 0.4)} max={template.width - 24} step={4} display={`${template.cardWidth} px`} onChange={(v) => onChange({ cardWidth: v })} />
+                <SliderRow id="tpl-card-h" label="Card height" value={template.cardHeight} min={Math.round(template.height * 0.18)} max={Math.round(template.height * 0.72)} step={4} display={`${template.cardHeight} px`} onChange={(v) => onChange({ cardHeight: v })} />
+                <SliderRow id="tpl-card-radius" label="Corner radius" value={template.cardRadius} min={0} max={88} step={2} display={`${template.cardRadius} px`} onChange={(v) => onChange({ cardRadius: v })} />
+                <SliderRow id="tpl-card-opacity" label="Glass opacity" value={template.cardOpacity} min={0.05} max={0.92} step={0.02} display={`${Math.round(template.cardOpacity * 100)}%`} onChange={(v) => onChange({ cardOpacity: v })} />
+                <SliderRow id="tpl-card-blur" label="Backdrop blur" value={template.cardBlur} min={0} max={45} step={1} display={`${template.cardBlur} px`} onChange={(v) => onChange({ cardBlur: v })} />
+                <div className="flex items-center justify-between gap-2">
+                  <label htmlFor="tpl-card-tint" className="text-xs text-[#9AA2AE]">Glass tint</label>
+                  <input id="tpl-card-tint" type="color" value={template.cardTint} onChange={(e) => onChange({ cardTint: e.target.value })} className="h-7 w-9 cursor-pointer rounded border border-[#2F353F] bg-[#111315] p-0.5" />
+                </div>
+                <SliderRow id="tpl-card-border" label="Rim border opacity" value={template.cardBorderOpacity} min={0} max={0.6} step={0.02} display={`${Math.round(template.cardBorderOpacity * 100)}%`} onChange={(v) => onChange({ cardBorderOpacity: v })} />
+              </div>
+            </div>
+          )}
 
           <div className="border-b border-[#262A30] p-4">
             <div className="flex items-center justify-between gap-2">
-              <h2 className="text-xs font-semibold text-[#E6E9ED]">Main video rectangle</h2>
+              <h2 className="text-xs font-semibold text-[#E6E9ED]">
+                {isVhsStyle ? 'Speaker video framing' : 'Main video rectangle'}
+              </h2>
               <SectionDefaultButton onClick={() => onResetSection?.('mainVideo')} />
             </div>
             <div className="mt-3 space-y-3">
-              <SliderRow id="tpl-vid-pad" label="Inner padding" value={template.videoPadding} min={16} max={72} step={2} display={`${template.videoPadding} px`} onChange={(v) => onChange({ videoPadding: v })} />
-              <SliderRow id="tpl-vid-ratio" label="Width share" value={template.videoWidthRatio} min={0.34} max={0.58} step={0.01} display={`${Math.round(template.videoWidthRatio * 100)}%`} onChange={(v) => onChange({ videoWidthRatio: v })} />
-              <SliderRow id="tpl-vid-radius" label="Frame corner radius" value={template.videoRadius} min={0} max={36} step={2} display={`${template.videoRadius} px`} onChange={(v) => onChange({ videoRadius: v })} />
+              {!isVhsStyle && (
+                <>
+                  <SliderRow id="tpl-vid-pad" label="Inner padding" value={template.videoPadding} min={16} max={72} step={2} display={`${template.videoPadding} px`} onChange={(v) => onChange({ videoPadding: v })} />
+                  <SliderRow id="tpl-vid-ratio" label="Width share" value={template.videoWidthRatio} min={0.34} max={0.58} step={0.01} display={`${Math.round(template.videoWidthRatio * 100)}%`} onChange={(v) => onChange({ videoWidthRatio: v })} />
+                  <SliderRow id="tpl-vid-radius" label="Frame corner radius" value={template.videoRadius} min={0} max={36} step={2} display={`${template.videoRadius} px`} onChange={(v) => onChange({ videoRadius: v })} />
+                </>
+              )}
               <div className="flex items-center justify-between gap-2 text-xs text-[#9AA2AE]">
                 <span>Video fit</span>
                 <FitToggle value={template.videoFit} onChange={(videoFit) => onChange({ videoFit })} />
@@ -1318,35 +1586,37 @@ export function ShortsTemplateInspector({
             </div>
           </div>
 
-          <div className="border-b border-[#262A30] p-4">
-            <div className="flex items-center justify-between gap-2">
-              <label className="flex flex-1 cursor-pointer items-center justify-between text-xs font-semibold text-[#E6E9ED]">
-                <span>Now-playing player UI</span>
-                <input type="checkbox" checked={template.showPlayerControls} onChange={(e) => onChange({ showPlayerControls: e.target.checked })} className="h-4 w-4 accent-[#E86A33]" />
-              </label>
-              <SectionDefaultButton onClick={() => onResetSection?.('playerUi')} />
-            </div>
-            {template.showPlayerControls && (
-              <div className="mt-3 space-y-3">
-                <label className="block text-xs text-[#9AA2AE]">
-                  <span className="mb-1 block">Device label</span>
-                  <input type="text" value={template.deviceLabel} onChange={(e) => onChange({ deviceLabel: e.target.value })} placeholder="AirPods" className="h-8 w-full rounded-md border border-[#2F353F] bg-[#111315] px-2.5 text-xs text-[#E6E9ED] focus:border-[#E86A33] focus:outline-none" />
+          {!isVhsStyle && (
+            <div className="border-b border-[#262A30] p-4">
+              <div className="flex items-center justify-between gap-2">
+                <label className="flex flex-1 cursor-pointer items-center justify-between text-xs font-semibold text-[#E6E9ED]">
+                  <span>Now-playing player UI</span>
+                  <input type="checkbox" checked={template.showPlayerControls} onChange={(e) => onChange({ showPlayerControls: e.target.checked })} className="h-4 w-4 accent-[#E86A33]" />
                 </label>
-                <div className="grid grid-cols-2 gap-2 text-xs text-[#9AA2AE]">
-                  <label className="flex cursor-pointer items-center gap-2"><input type="checkbox" checked={template.showAirplayIcon} onChange={(e) => onChange({ showAirplayIcon: e.target.checked })} className="h-3.5 w-3.5 accent-[#E86A33]" /><span>AirPlay icon</span></label>
-                  <label className="flex cursor-pointer items-center gap-2"><input type="checkbox" checked={template.showProgressBar} onChange={(e) => onChange({ showProgressBar: e.target.checked })} className="h-3.5 w-3.5 accent-[#E86A33]" /><span>Progress bar</span></label>
-                  <label className="flex cursor-pointer items-center gap-2"><input type="checkbox" checked={template.showTransportButtons} onChange={(e) => onChange({ showTransportButtons: e.target.checked })} className="h-3.5 w-3.5 accent-[#E86A33]" /><span>Transport icons</span></label>
-                  <label className="flex cursor-pointer items-center gap-2"><input type="checkbox" checked={template.showVolumeSlider} onChange={(e) => onChange({ showVolumeSlider: e.target.checked })} className="h-3.5 w-3.5 accent-[#E86A33]" /><span>Volume slider</span></label>
-                </div>
-                <SliderRow id="tpl-vol-level" label="Volume knob position" value={template.volumeLevel} min={0} max={1} step={0.02} display={`${Math.round(template.volumeLevel * 100)}%`} onChange={(v) => onChange({ volumeLevel: v })} />
-                <div className="flex items-center justify-between gap-2">
-                  <label htmlFor="tpl-ctrl-color" className="text-xs text-[#9AA2AE]">Controls color</label>
-                  <input id="tpl-ctrl-color" type="color" value={template.controlColor} onChange={(e) => onChange({ controlColor: e.target.value })} className="h-7 w-9 cursor-pointer rounded border border-[#2F353F] bg-[#111315] p-0.5" />
-                </div>
-                <SliderRow id="tpl-ctrl-opacity" label="Controls opacity" value={template.controlOpacity} min={0.2} max={1} step={0.04} display={`${Math.round(template.controlOpacity * 100)}%`} onChange={(v) => onChange({ controlOpacity: v })} />
+                <SectionDefaultButton onClick={() => onResetSection?.('playerUi')} />
               </div>
-            )}
-          </div>
+              {template.showPlayerControls && (
+                <div className="mt-3 space-y-3">
+                  <label className="block text-xs text-[#9AA2AE]">
+                    <span className="mb-1 block">Device label</span>
+                    <input type="text" value={template.deviceLabel} onChange={(e) => onChange({ deviceLabel: e.target.value })} placeholder="AirPods" className="h-8 w-full rounded-md border border-[#2F353F] bg-[#111315] px-2.5 text-xs text-[#E6E9ED] focus:border-[#E86A33] focus:outline-none" />
+                  </label>
+                  <div className="grid grid-cols-2 gap-2 text-xs text-[#9AA2AE]">
+                    <label className="flex cursor-pointer items-center gap-2"><input type="checkbox" checked={template.showAirplayIcon} onChange={(e) => onChange({ showAirplayIcon: e.target.checked })} className="h-3.5 w-3.5 accent-[#E86A33]" /><span>AirPlay icon</span></label>
+                    <label className="flex cursor-pointer items-center gap-2"><input type="checkbox" checked={template.showProgressBar} onChange={(e) => onChange({ showProgressBar: e.target.checked })} className="h-3.5 w-3.5 accent-[#E86A33]" /><span>Progress bar</span></label>
+                    <label className="flex cursor-pointer items-center gap-2"><input type="checkbox" checked={template.showTransportButtons} onChange={(e) => onChange({ showTransportButtons: e.target.checked })} className="h-3.5 w-3.5 accent-[#E86A33]" /><span>Transport icons</span></label>
+                    <label className="flex cursor-pointer items-center gap-2"><input type="checkbox" checked={template.showVolumeSlider} onChange={(e) => onChange({ showVolumeSlider: e.target.checked })} className="h-3.5 w-3.5 accent-[#E86A33]" /><span>Volume slider</span></label>
+                  </div>
+                  <SliderRow id="tpl-vol-level" label="Volume knob position" value={template.volumeLevel} min={0} max={1} step={0.02} display={`${Math.round(template.volumeLevel * 100)}%`} onChange={(v) => onChange({ volumeLevel: v })} />
+                  <div className="flex items-center justify-between gap-2">
+                    <label htmlFor="tpl-ctrl-color" className="text-xs text-[#9AA2AE]">Controls color</label>
+                    <input id="tpl-ctrl-color" type="color" value={template.controlColor} onChange={(e) => onChange({ controlColor: e.target.value })} className="h-7 w-9 cursor-pointer rounded border border-[#2F353F] bg-[#111315] p-0.5" />
+                  </div>
+                  <SliderRow id="tpl-ctrl-opacity" label="Controls opacity" value={template.controlOpacity} min={0.2} max={1} step={0.04} display={`${Math.round(template.controlOpacity * 100)}%`} onChange={(v) => onChange({ controlOpacity: v })} />
+                </div>
+              )}
+            </div>
+          )}
 
         </div>
       )}
@@ -1354,34 +1624,58 @@ export function ShortsTemplateInspector({
       {/* ── TAB 2: BACKGROUND (Motion Graphics Library + Media Fit/Blur) ── */}
       {subTab === 'background' && (
         <div className="p-4 space-y-3">
-          <div className="flex items-center justify-between gap-2 text-xs text-[#9AA2AE]">
-            <div className="flex items-center gap-2">
-              <span className="font-semibold text-[#E6E9ED]">Background mode</span>
-              <SectionDefaultButton onClick={() => onResetSection?.('background')} />
+          {isVhsStyle && (
+            <div className="rounded-md border border-[#5A421D] bg-[#241B0E] px-2.5 py-2 text-[10.5px] leading-relaxed text-[#F6B86B]">
+              The active <strong>{activeVideoStyle?.name}</strong> style renders its own dark film-strip backdrop directly behind the speaker clip, so background media/motion changes are only visible if you switch back to Shorts Card style.
             </div>
-            <div className="inline-flex rounded border border-[#2E343D] bg-[#121417] p-0.5">
-              {([
-                { id: 'motion', label: 'Motion' },
-                { id: 'custom', label: 'Media' },
-                { id: 'default', label: 'Default' },
-              ] as Array<{ id: BackgroundMode; label: string }>).map((opt) => (
-                <button
-                  key={opt.id}
-                  type="button"
-                  onClick={() => onChange({ bgMode: opt.id })}
-                  className={`rounded px-2 py-0.5 text-[11px] font-medium transition-colors ${
-                    template.bgMode === opt.id
-                      ? 'bg-[#E86A33]/20 text-[#F6B86B]'
-                      : 'text-[#8B939E] hover:text-[#E6E9ED]'
-                  }`}
-                >
-                  {opt.label}
-                </button>
-              ))}
+          )}
+          {/* Disable background completely (excluded from preview, render & ONE-GO Colab) */}
+          <label className="flex cursor-pointer items-center justify-between gap-2 rounded-md border border-[#2E343D] bg-[#121417] px-3 py-2 text-xs text-[#E6E9ED]">
+            <div>
+              <div className="font-semibold">Disable background</div>
+              <div className="text-[10.5px] text-[#8B939E]">
+                No background layer in preview, render, or ONE-GO Colab.
+              </div>
             </div>
-          </div>
+            <input
+              type="checkbox"
+              data-testid="disable-background-checkbox"
+              checked={template.bgMode === 'none'}
+              onChange={(e) => onChange({ bgMode: e.target.checked ? 'none' : 'motion' })}
+              className="h-4 w-4 shrink-0 accent-[#E86A33]"
+            />
+          </label>
 
-          {template.bgMode === 'motion' && (
+          {template.bgMode !== 'none' && (
+            <>
+              <div className="flex items-center justify-between gap-2 text-xs text-[#9AA2AE]">
+                <div className="flex items-center gap-2">
+                  <span className="font-semibold text-[#E6E9ED]">Background mode</span>
+                  <SectionDefaultButton onClick={() => onResetSection?.('background')} />
+                </div>
+                <div className="inline-flex rounded border border-[#2E343D] bg-[#121417] p-0.5">
+                  {([
+                    { id: 'motion', label: 'Motion' },
+                    { id: 'custom', label: 'Media' },
+                    { id: 'default', label: 'Default' },
+                  ] as Array<{ id: BackgroundMode; label: string }>).map((opt) => (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      onClick={() => onChange({ bgMode: opt.id })}
+                      className={`rounded px-2 py-0.5 text-[11px] font-medium transition-colors ${
+                        template.bgMode === opt.id
+                          ? 'bg-[#E86A33]/20 text-[#F6B86B]'
+                          : 'text-[#8B939E] hover:text-[#E6E9ED]'
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {template.bgMode === 'motion' && (
             <div className="space-y-3 rounded-md border border-[#2E343D] bg-[#121417] p-2.5">
               <div className="flex items-center justify-between gap-2">
                 <div className="text-[11px] font-medium text-[#CBD2DC]">
@@ -1535,6 +1829,8 @@ export function ShortsTemplateInspector({
                 <span>Background fit</span>
                 <FitToggle value={template.bgFit} onChange={(bgFit) => onChange({ bgFit })} />
               </div>
+            </>
+          )}
             </>
           )}
 
@@ -1956,6 +2252,22 @@ export function ShortsTemplateInspector({
               <Upload className="h-3.5 w-3.5" aria-hidden="true" />
               <span>Add style / karaoke .ass file</span>
             </button>
+
+            <label className="flex cursor-pointer items-start gap-2 rounded-md border border-[#2E343D] bg-[#121417] px-2.5 py-2 text-[11px] text-[#CBD2DC] hover:border-[#464E5B]">
+              <input
+                type="checkbox"
+                data-testid="rtl-correction-all-lines-checkbox"
+                checked={rtlCorrectionAllLines}
+                onChange={(e) => onToggleRtlCorrectionAllLines(e.target.checked)}
+                className="mt-0.5 h-3.5 w-3.5 shrink-0 accent-[#E86A33]"
+              />
+              <span className="leading-snug">
+                <span className="font-medium text-[#E6E9ED]">RTL correction all lines</span>
+                <span className="block text-[10px] text-[#8B939E]">
+                  Fixes Persian/Arabic bidi &amp; punctuation (MasafAutomation) before applying karaoke FX.
+                </span>
+              </span>
+            </label>
           </div>
 
           <div className="p-4 space-y-2.5">
@@ -2111,6 +2423,11 @@ export function ShortsTemplateInspector({
                   {finalizedSubInfo.rescaledFrom && (
                     <div className="font-mono text-[9.5px] text-[#F6B86B]">
                       Auto-matched resolution {finalizedSubInfo.rescaledFrom.x}×{finalizedSubInfo.rescaledFrom.y} → {template.width}×{template.height} before FX
+                    </div>
+                  )}
+                  {finalizedSubInfo.rtlCorrectedCount !== undefined && finalizedSubInfo.rtlCorrectedCount > 0 && (
+                    <div className="text-[#CBD2DC]">
+                      RTL correction applied to {finalizedSubInfo.rtlCorrectedCount} cue{finalizedSubInfo.rtlCorrectedCount === 1 ? '' : 's'} before FX
                     </div>
                   )}
                   {finalizedSubInfo.usedKaraokeEngine && (
@@ -2570,6 +2887,637 @@ export function ShortsTemplateInspector({
               Style cache &amp; main render encoding (preset / CRF / duration) now live inside the{' '}
               <span className="font-medium text-[#F6B86B]">Render Code Zone</span> at the bottom of the main screen.
             </p>
+          </div>
+        </div>
+      )}
+
+      {/* ── TAB 5: AI (Background Providers, Mood Finder, Smart Auto-Face & Speaker Reference) ── */}
+      {/* ── TAB 5: FACE (Dedicated Face Tracking JSON Builder, Speaker Ref & Sample Framing) ── */}
+      {subTab === 'face' && (
+        <div className="divide-y divide-[#262A30]">
+          {/* Active Face-Track JSON Status */}
+          <div className="p-4 space-y-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <h2 className="text-xs font-semibold text-[#E6E9ED]">Face Tracking JSON</h2>
+              <span
+                className={`font-mono text-[10px] ${
+                  faceTrack ? 'text-[#9CE3B8]' : 'text-[#8B939E]'
+                }`}
+              >
+                {faceTrack ? `${faceTrack.targets.length} scene(s)` : 'Not loaded'}
+              </span>
+            </div>
+            <p className="text-[10px] leading-relaxed text-[#8B939E]">
+              Build a speaker-locked <span className="font-mono text-[#CBD2DC]">&lt;video_name&gt;.json</span> right here in Studio UI, or leave empty in Colab to auto-generate and save beside your main video.
+            </p>
+
+            {faceTrack && (
+              <div className="rounded-md border border-[#2E4D3B] bg-[#14231A] p-2.5 space-y-1.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="truncate font-mono text-[10.5px] font-semibold text-[#9CE3B8]">
+                    {faceTrack.sourceName}
+                  </span>
+                  <div className="flex items-center gap-1 shrink-0">
+                    {rawFaceJsonText && onDownloadText && (
+                      <button
+                        type="button"
+                        onClick={() => onDownloadText(rawFaceJsonText, faceTrack.sourceName || 'face_track.json')}
+                        className="inline-flex h-6 items-center gap-1 rounded border border-[#3E6B50] bg-[#1A3022] px-2 text-[9.5px] font-medium text-[#B8F0CD] hover:bg-[#23402E]"
+                      >
+                        <Download className="h-3 w-3" aria-hidden="true" />
+                        <span>Save</span>
+                      </button>
+                    )}
+                    {onClearFaceTrack && (
+                      <button
+                        type="button"
+                        onClick={onClearFaceTrack}
+                        aria-label="Clear loaded face tracking JSON"
+                        className="inline-flex h-6 w-6 items-center justify-center rounded border border-[#3E6B50] bg-[#1A3022] text-[#9CE3B8] hover:text-[#F4A6A3]"
+                      >
+                        <Trash2 className="h-3 w-3" aria-hidden="true" />
+                      </button>
+                    )}
+                  </div>
+                </div>
+                {faceJsonSavedPath && (
+                  <p className="truncate font-mono text-[9.5px] text-[#7FB895]">
+                    Saved: {faceJsonSavedPath}
+                  </p>
+                )}
+              </div>
+            )}
+
+            <div className="flex gap-1.5">
+              <button
+                type="button"
+                onClick={onUploadFaceJson}
+                className="inline-flex h-8 flex-1 items-center justify-center gap-1.5 rounded border border-[#323842] bg-[#111315] px-2.5 text-[11px] font-medium text-[#E6E9ED] hover:bg-[#22262C]"
+              >
+                <FileJson className="h-3.5 w-3.5 text-[#E86A33]" aria-hidden="true" />
+                <span>Load Existing JSON</span>
+              </button>
+              {rawFaceJsonText && onDownloadText && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    onDownloadText(
+                      rawFaceJsonText,
+                      faceTrack?.sourceName ||
+                        `${(mainMediaName || 'video').replace(/\.[^.]+$/, '')}.json`,
+                    )
+                  }
+                  className="inline-flex h-8 items-center justify-center gap-1.5 rounded border border-[#323842] bg-[#111315] px-2.5 text-[11px] font-medium text-[#CBD2DC] hover:bg-[#22262C]"
+                >
+                  <Download className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>JSON</span>
+                </button>
+              )}
+            </div>
+          </div>
+
+          {/* Sample Framing Anchor (XY / Zoom / Headroom) */}
+          <div className="p-4 space-y-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <h2 className="text-xs font-semibold text-[#E6E9ED]">Sample Framing Anchor</h2>
+              <span className="font-mono text-[9.5px] text-[#F6B86B]">
+                {sampleFraming ? 'Anchor locked' : 'Live'}
+              </span>
+            </div>
+            <p className="text-[10px] leading-relaxed text-[#8B939E]">
+              Position the speaker inside the style frame using XY &amp; Zoom, then save that framing as the target pattern for face tracking.
+            </p>
+            <div className="grid grid-cols-4 gap-1.5 rounded-md border border-[#2E343D] bg-[#121417] p-2 text-center font-mono">
+              <div>
+                <div className="text-[8.5px] uppercase text-[#7E8794]">X%</div>
+                <div className="text-[11px] font-semibold text-[#E6E9ED]">
+                  {(sampleFraming ? sampleFraming.offsetX : template.videoOffsetX).toFixed(0)}
+                </div>
+              </div>
+              <div>
+                <div className="text-[8.5px] uppercase text-[#7E8794]">Y%</div>
+                <div className="text-[11px] font-semibold text-[#E6E9ED]">
+                  {(sampleFraming ? sampleFraming.offsetY : template.videoOffsetY).toFixed(0)}
+                </div>
+              </div>
+              <div>
+                <div className="text-[8.5px] uppercase text-[#7E8794]">Zoom</div>
+                <div className="text-[11px] font-semibold text-[#E6E9ED]">
+                  {(sampleFraming ? sampleFraming.zoom : template.videoZoom).toFixed(2)}x
+                </div>
+              </div>
+              <div>
+                <div className="text-[8.5px] uppercase text-[#7E8794]">Head</div>
+                <div className="text-[11px] font-semibold text-[#E6E9ED]">
+                  {(sampleFraming ? sampleFraming.headroomBias : template.faceHeadroomBias).toFixed(2)}
+                </div>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => onUseCurrentFramingAsSample?.()}
+              disabled={!onUseCurrentFramingAsSample}
+              className="inline-flex h-8 w-full items-center justify-center gap-1.5 rounded border border-[#323842] bg-[#111315] px-2.5 text-[11px] font-semibold text-[#E6E9ED] hover:border-[#E86A33]/60 hover:bg-[#1E2228] disabled:opacity-50"
+            >
+              <Check className="h-3.5 w-3.5 text-[#E86A33]" aria-hidden="true" />
+              <span>Use current XY/Zoom as face sample</span>
+            </button>
+          </div>
+
+          {/* Speaker Reference Frame Snapshot */}
+          <div className="p-4 space-y-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <h2 className="text-xs font-semibold text-[#E6E9ED]">Speaker Reference Pattern</h2>
+              <span className="font-mono text-[10px] text-[#8B939E]">
+                {template.speakerRefFrameTimeSec !== null
+                  ? `${template.speakerRefFrameTimeSec.toFixed(2)}s`
+                  : `now ${currentTime.toFixed(1)}s`}
+              </span>
+            </div>
+            <p className="text-[10px] leading-relaxed text-[#8B939E]">
+              In videos with multiple faces, scrub to a clear frame of the main speaker and click Snap. This exact image is sent first to Gemini Vision (and saved for Python/Colab) so tracking locks onto that person.
+            </p>
+            {speakerRefThumbUrl && (
+              <div className="relative overflow-hidden rounded border border-[#2E343D]">
+                <img
+                  src={speakerRefThumbUrl}
+                  alt="Snapped speaker reference frame"
+                  className="h-28 w-full object-cover"
+                />
+                <span className="absolute bottom-1 left-1 rounded bg-black/75 px-1.5 py-0.5 font-mono text-[9px] text-[#9CE3B8]">
+                  Ref @ {template.speakerRefFrameTimeSec?.toFixed(2) ?? '0.00'}s
+                </span>
+              </div>
+            )}
+            <div className="flex gap-1.5">
+              <button
+                type="button"
+                onClick={() => onSnapSpeakerFrame?.()}
+                disabled={!onSnapSpeakerFrame}
+                className="inline-flex h-8 flex-1 items-center justify-center gap-1.5 rounded border border-[#E86A33]/60 bg-[#E86A33]/12 px-2.5 text-[11px] font-semibold text-[#F6B86B] hover:bg-[#E86A33]/25 disabled:opacity-50"
+              >
+                <Camera className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>Snap current frame ({currentTime.toFixed(1)}s)</span>
+              </button>
+              {template.speakerRefFrameTimeSec !== null && (
+                <button
+                  type="button"
+                  onClick={() => onClearSpeakerFrame?.()}
+                  aria-label="Clear speaker reference frame"
+                  className="inline-flex h-8 items-center justify-center rounded border border-[#323842] bg-[#181B1F] px-2 text-[#8B939E] hover:text-[#F4A6A3]"
+                >
+                  <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                </button>
+              )}
+            </div>
+          </div>
+
+          {/* Detection Settings & Create Face Track JSON Button */}
+          <div className="p-4 space-y-3">
+            <label className="block text-xs text-[#9AA2AE]">
+              <span className="mb-1 block">Face recognition engine (Colab / Python)</span>
+              <select
+                value={template.autoFaceEngine}
+                onChange={(e) => onChange({ autoFaceEngine: e.target.value as AutoFaceEngine })}
+                className="h-8 w-full rounded-md border border-[#2F353F] bg-[#111315] px-2.5 text-xs text-[#E6E9ED] focus:border-[#E86A33] focus:outline-none"
+              >
+                <option value="python">Python OpenCV (YuNet -&gt; Haar -&gt; DNN -&gt; Gemini)</option>
+                <option value="gemini">Gemini Vision (reference-aware active speaker)</option>
+                <option value="json_only">Existing JSON only (no auto-detect)</option>
+              </select>
+              {template.autoFaceEngine === 'python' && (
+                <span className="mt-1 block text-[10px] leading-snug text-[#8B939E]">
+                  In Studio UI, this uses FFmpeg + fast Vision AI to build the exact same JSON (Colab/Windows uses OpenCV).
+                </span>
+              )}
+            </label>
+
+            <SliderRow
+              id="tpl-af-target-height"
+              label="Target face height"
+              value={template.autoFaceTargetHeight}
+              min={0.14}
+              max={0.6}
+              step={0.02}
+              display={`${Math.round(template.autoFaceTargetHeight * 100)}%`}
+              onChange={(v) => onChange({ autoFaceTargetHeight: v })}
+            />
+
+            <label className="block text-xs text-[#9AA2AE]">
+              <span className="mb-1 block">Scene change sensitivity</span>
+              <input
+                type="number"
+                min={0.08}
+                max={0.8}
+                step={0.02}
+                value={template.autoFaceSceneThreshold}
+                onChange={(e) =>
+                  onChange({
+                    autoFaceSceneThreshold: Math.max(0.08, Math.min(0.8, Number(e.target.value) || 0.3)),
+                  })
+                }
+                className="h-8 w-full rounded-md border border-[#2F353F] bg-[#111315] px-2.5 font-mono text-xs text-[#E6E9ED] focus:border-[#E86A33] focus:outline-none"
+              />
+            </label>
+
+            <label className="flex cursor-pointer items-center justify-between gap-2 text-[11px] text-[#9AA2AE]">
+              <span>Force re-detect face (overwrite JSON)</span>
+              <input
+                type="checkbox"
+                checked={template.forceRedetectFace}
+                onChange={(e) => onChange({ forceRedetectFace: e.target.checked })}
+                className="h-3.5 w-3.5 accent-[#E86A33]"
+              />
+            </label>
+
+            <button
+              type="button"
+              disabled={isCreatingFaceJson || !onCreateFaceTrackJson || !mainMediaName}
+              onClick={() => onCreateFaceTrackJson?.()}
+              className="inline-flex h-9 w-full items-center justify-center gap-2 rounded-md bg-[#E86A33] px-3 text-xs font-semibold text-[#111315] transition-colors hover:bg-[#F07A46] disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              {isCreatingFaceJson ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+              ) : (
+                <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
+              )}
+              <span>{isCreatingFaceJson ? 'Scanning video scenes…' : 'Create Face Track JSON'}</span>
+            </button>
+
+            {!mainMediaName && (
+              <p className="text-[10px] text-[#8B939E]">
+                Load a main video in the stage first to generate face-track keyframes.
+              </p>
+            )}
+
+            {faceJobPercent !== null && (isCreatingFaceJson || faceJobPercent > 0) && (
+              <div className="space-y-1">
+                <div className="flex items-center justify-between text-[10px] text-[#9AA2AE]">
+                  <span>{isCreatingFaceJson ? 'Face-track progress' : faceJobPercent >= 100 ? 'Complete' : 'Progress'}</span>
+                  <span className="font-mono text-[#F6B86B]">{Math.max(0, Math.min(100, Math.round(faceJobPercent)))}%</span>
+                </div>
+                <div className="h-1.5 w-full overflow-hidden rounded-full bg-[#262A30]">
+                  <div
+                    className="h-full bg-[#E86A33] transition-all duration-200"
+                    style={{ width: `${Math.max(2, Math.min(100, faceJobPercent))}%` }}
+                  />
+                </div>
+              </div>
+            )}
+
+            {faceJsonStatus && (
+              <p role="status" className="rounded border border-[#2E4D3B] bg-[#14231A] px-2.5 py-1.5 text-[10.5px] text-[#9CE3B8]">
+                {faceJsonStatus}
+              </p>
+            )}
+            {faceJsonError && (
+              <p role="alert" className="rounded border border-[#6E2D2C] bg-[#2B1718] px-2.5 py-1.5 text-[10.5px] text-[#F4A6A3]">
+                {faceJsonError}
+              </p>
+            )}
+
+            {faceJobLogs.length > 0 && (
+              <div className="space-y-1">
+                <div className="text-[10px] font-semibold uppercase tracking-wider text-[#8B939E]">
+                  Face-track log
+                </div>
+                <pre className="studio-scroll max-h-36 overflow-auto rounded border border-[#262A30] bg-[#0F1114] p-2 font-mono text-[9.5px] leading-relaxed text-[#B4BCC8] whitespace-pre-wrap break-words">
+                  {faceJobLogs.join('\n')}
+                </pre>
+              </div>
+            )}
+
+            {faceTrack && faceTrack.targets.length > 0 && (
+              <div className="space-y-1.5 pt-1">
+                <div className="text-[10px] font-semibold uppercase tracking-wider text-[#8B939E]">
+                  Detected scenes ({faceTrack.targets.length})
+                </div>
+                <div className="studio-scroll flex max-h-36 flex-wrap gap-1 overflow-auto pr-1">
+                  {faceTrack.targets.slice(0, 48).map((t, idx) => (
+                    <span
+                      key={`${t.sceneIndex}-${idx}`}
+                      className="inline-flex items-center gap-1 rounded border border-[#2E343D] bg-[#111315] px-1.5 py-0.5 font-mono text-[9.5px] text-[#CBD2DC]"
+                      title={`cx=${t.cx.toFixed(2)}, cy=${t.cy.toFixed(2)}`}
+                    >
+                      <span className="text-[#F6B86B]">S{idx + 1}</span>
+                      <span>
+                        {t.startTime.toFixed(1)}–{t.endTime.toFixed(1)}s
+                      </span>
+                    </span>
+                  ))}
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {subTab === 'ai' && (
+        <div className="divide-y divide-[#262A30]">
+          {/* Section 1: Stock Background Providers (Coverr replaces deactivated Pexels) */}
+          <div className="p-4 space-y-3">
+            <div className="flex items-start justify-between gap-2">
+              <div>
+                <h2 className="flex items-center gap-1.5 text-xs font-semibold text-[#E6E9ED]">
+                  <Sparkles className="h-3.5 w-3.5 text-[#E86A33]" aria-hidden="true" />
+                  <span>AI Background Finder</span>
+                </h2>
+                <p className="mt-0.5 text-[10px] leading-relaxed text-[#8B939E]">
+                  Matches your transcript mood with HD stock backgrounds from Coverr, Pixabay, Unsplash, or Wikimedia.
+                </p>
+              </div>
+            </div>
+
+            {/* Provider status grid (keys live safely in server env / Colab Secrets — never browser inputs) */}
+            {aiProviders.length > 0 && (
+              <div className="grid grid-cols-2 gap-1.5">
+                {aiProviders.map((prov) => (
+                  <button
+                    key={prov.id}
+                    type="button"
+                    onClick={() => onChange({ aiBgProvider: prov.id as AiBgProvider })}
+                    className={`rounded border px-2 py-1.5 text-left transition-colors ${
+                      template.aiBgProvider === prov.id
+                        ? 'border-[#E86A33] bg-[#E86A33]/12'
+                        : 'border-[#2E343D] bg-[#121417] hover:border-[#464E5B]'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-1">
+                      <span className="truncate text-[10.5px] font-semibold text-[#E6E9ED]">{prov.label}</span>
+                      <span
+                        className={`shrink-0 text-[9px] font-semibold ${
+                          prov.configured ? 'text-[#9CE3B8]' : 'text-[#7E8794]'
+                        }`}
+                      >
+                        {prov.configured ? 'Ready' : 'No key'}
+                      </span>
+                    </div>
+                    <div className="truncate text-[9px] text-[#7E8794]">
+                      {prov.supportsVideo ? 'Video + Photo' : 'Photos only'}
+                    </div>
+                  </button>
+                ))}
+              </div>
+            )}
+
+            <label className="block text-xs text-[#9AA2AE]">
+              <span className="mb-1 block">Active stock platform</span>
+              <select
+                value={template.aiBgProvider}
+                onChange={(e) => onChange({ aiBgProvider: e.target.value as AiBgProvider })}
+                className="h-8 w-full rounded-md border border-[#2F353F] bg-[#111315] px-2.5 text-xs text-[#E6E9ED] focus:border-[#E86A33] focus:outline-none"
+              >
+                <option value="auto">Auto (Coverr → Pixabay → Unsplash → Wikimedia)</option>
+                <option value="coverr">Coverr (recommended Pexels replacement)</option>
+                <option value="pixabay">Pixabay (videos &amp; photos)</option>
+                <option value="unsplash">Unsplash (photos)</option>
+                <option value="wikimedia">Wikimedia Commons (no key, photos)</option>
+              </select>
+            </label>
+
+            <p className="rounded border border-[#262A30] bg-[#121417] px-2.5 py-1.5 text-[10px] leading-relaxed text-[#8B939E]">
+              API keys are read server-side from environment secrets (<span className="font-mono text-[#CBD2DC]">COVERR_API_KEY</span>, <span className="font-mono text-[#CBD2DC]">PIXABAY_API_KEY</span>, <span className="font-mono text-[#CBD2DC]">UNSPLASH_ACCESS_KEY</span>) and Colab Secrets.
+            </p>
+
+            <div className="space-y-1.5 text-[11px] text-[#9AA2AE]">
+              <label className="flex cursor-pointer items-center justify-between gap-2">
+                <span>Use stock photo instead of video</span>
+                <input
+                  type="checkbox"
+                  checked={template.aiBgUseImage}
+                  onChange={(e) => onChange({ aiBgUseImage: e.target.checked })}
+                  className="h-3.5 w-3.5 accent-[#E86A33]"
+                />
+              </label>
+              <label className="flex cursor-pointer items-center justify-between gap-2">
+                <span>Apply AI recommended blur &amp; dim</span>
+                <input
+                  type="checkbox"
+                  checked={template.aiBgApplyEffects}
+                  onChange={(e) => onChange({ aiBgApplyEffects: e.target.checked })}
+                  className="h-3.5 w-3.5 accent-[#E86A33]"
+                />
+              </label>
+              <label className="flex cursor-pointer items-center justify-between gap-2">
+                <span>Enable AI auto-background in Colab export</span>
+                <input
+                  type="checkbox"
+                  checked={template.bgMode === 'ai_auto'}
+                  onChange={(e) => onChange({ bgMode: e.target.checked ? 'ai_auto' : 'custom' })}
+                  className="h-3.5 w-3.5 accent-[#E86A33]"
+                />
+              </label>
+            </div>
+
+            <label className="block text-xs text-[#9AA2AE]">
+              <span className="mb-1 block">Mood / topic hint (optional if SRT is loaded)</span>
+              <input
+                type="text"
+                value={aiTopicHint}
+                onChange={(e) => setAiTopicHint(e.target.value)}
+                placeholder="e.g. calm night reflection, spiritual speech, dark epic..."
+                className="h-8 w-full rounded-md border border-[#2F353F] bg-[#111315] px-2.5 text-xs text-[#E6E9ED] placeholder-[#5D6572] focus:border-[#E86A33] focus:outline-none"
+              />
+            </label>
+
+            <button
+              type="button"
+              disabled={aiBusyPlan || aiBusySearch}
+              onClick={() => void handleAiAnalyzeAndSearch()}
+              className="flex h-8 w-full items-center justify-center gap-1.5 rounded-md bg-[#E86A33] px-3 text-xs font-semibold text-[#111315] transition-colors hover:bg-[#F07A46] disabled:opacity-50"
+            >
+              {aiBusyPlan ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+              ) : (
+                <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
+              )}
+              <span>{aiBusyPlan ? 'Analyzing mood…' : 'Analyze Mood & Find Background'}</span>
+            </button>
+
+            <div className="flex gap-1.5">
+              <input
+                type="text"
+                value={aiSearchQuery}
+                onChange={(e) => setAiSearchQuery(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault();
+                    void handleAiSearch();
+                  }
+                }}
+                placeholder="Or search stock directly..."
+                className="h-8 flex-1 rounded-md border border-[#2F353F] bg-[#111315] px-2.5 text-xs text-[#E6E9ED] placeholder-[#5D6572] focus:border-[#E86A33] focus:outline-none"
+              />
+              <button
+                type="button"
+                disabled={aiBusySearch}
+                onClick={() => void handleAiSearch()}
+                className="inline-flex h-8 items-center gap-1 rounded-md border border-[#323842] bg-[#121417] px-2.5 text-[11px] font-medium text-[#E6E9ED] hover:border-[#E86A33] disabled:opacity-50"
+              >
+                {aiBusySearch ? <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" /> : <Search className="h-3.5 w-3.5" aria-hidden="true" />}
+                <span>Find</span>
+              </button>
+            </div>
+
+            {aiError && (
+              <div role="alert" className="rounded border border-[#6E2D2C] bg-[#2B1718] px-2.5 py-2 text-[10.5px] leading-relaxed text-[#F4A6A3]">
+                {aiError}
+              </div>
+            )}
+
+            {aiWarnings.length > 0 && (
+              <div className="rounded border border-[#4A3B24] bg-[#221B11] px-2.5 py-2 text-[10px] leading-relaxed text-[#F6B86B]">
+                {aiWarnings.join(' · ')}
+              </div>
+            )}
+
+            {aiPlan && (
+              <div className="rounded-md border border-[#2E343D] bg-[#121417] p-2.5 space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[11px] font-semibold text-[#E6E9ED]">{aiPlan.atmosphere}</span>
+                  <span className="font-mono text-[9.5px] text-[#9AA2AE]">
+                    blur {aiPlan.recommendedBlur}px · dim {Math.round(aiPlan.recommendedDim * 100)}%
+                  </span>
+                </div>
+                <p className="text-[10px] leading-relaxed text-[#9AA2AE]">{aiPlan.themeSummary}</p>
+                {aiPlan.searchQueries.length > 0 && (
+                  <div className="flex flex-wrap gap-1">
+                    {aiPlan.searchQueries.map((q) => (
+                      <button
+                        key={q}
+                        type="button"
+                        onClick={() => {
+                          setAiSearchQuery(q);
+                          void handleAiSearch(q);
+                        }}
+                        className="rounded border border-[#2E343D] bg-[#181B1F] px-1.5 py-0.5 text-[9.5px] text-[#CBD2DC] hover:border-[#E86A33] hover:text-[#F6B86B]"
+                      >
+                        {q}
+                      </button>
+                    ))}
+                  </div>
+                )}
+                {aiPlan.rationale && (
+                  <p className="text-[9.5px] leading-relaxed text-[#7E8794]">{aiPlan.rationale}</p>
+                )}
+              </div>
+            )}
+
+            {aiCandidates.length > 0 && (
+              <div className="space-y-1.5">
+                <div className="text-[10px] font-medium text-[#9AA2AE]">Results ({aiCandidates.length})</div>
+                <div className="grid grid-cols-2 gap-1.5">
+                  {aiCandidates.map((cand) => {
+                    const isApplying = aiApplyingId === cand.id;
+                    return (
+                      <div key={cand.id} className="overflow-hidden rounded border border-[#2E343D] bg-[#121417]">
+                        <div className="relative h-20 w-full bg-[#0D0F12]">
+                          {cand.kind === 'image' || !/\.(mp4|webm|mov)(\?|$)/i.test(cand.previewUrl) ? (
+                            <img
+                              src={cand.previewUrl}
+                              alt={cand.title}
+                              className="h-full w-full object-cover"
+                            />
+                          ) : (
+                            <video
+                              src={cand.previewUrl}
+                              muted
+                              playsInline
+                              preload="metadata"
+                              className="h-full w-full object-cover"
+                            />
+                          )}
+                          <span className="absolute left-1 top-1 rounded bg-black/75 px-1 py-0.5 text-[8.5px] font-semibold uppercase text-[#E6E9ED]">
+                            {cand.provider}
+                          </span>
+                        </div>
+                        <div className="p-1.5 space-y-1">
+                          <div className="truncate text-[9.5px] text-[#CBD2DC]" title={cand.title}>
+                            {cand.title}
+                          </div>
+                          <button
+                            type="button"
+                            disabled={Boolean(aiApplyingId) || !onApplyAiBackground}
+                            onClick={async () => {
+                              if (!onApplyAiBackground) return;
+                              setAiApplyingId(cand.id);
+                              setAiError(null);
+                              try {
+                                await onApplyAiBackground({
+                                  downloadUrl: cand.downloadUrl,
+                                  title: cand.title,
+                                  ext: cand.ext,
+                                  kind: cand.kind,
+                                  provider: cand.provider,
+                                  recommendedBlur: template.aiBgApplyEffects ? aiPlan?.recommendedBlur : undefined,
+                                  recommendedDim: template.aiBgApplyEffects ? aiPlan?.recommendedDim : undefined,
+                                });
+                              } catch (err) {
+                                setAiError(err instanceof Error ? err.message : 'Failed to apply background.');
+                              } finally {
+                                setAiApplyingId(null);
+                              }
+                            }}
+                            className="flex h-6 w-full items-center justify-center gap-1 rounded border border-[#E86A33]/60 bg-[#E86A33]/12 text-[9.5px] font-semibold text-[#F6B86B] hover:bg-[#E86A33]/25 disabled:opacity-50"
+                          >
+                            {isApplying ? <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" /> : null}
+                            <span>{isApplying ? 'Loading…' : 'Use background'}</span>
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+          </div>
+
+          {/* Section 2: Pointer to dedicated Face Tracking tab */}
+          <div className="p-4 space-y-2">
+            <div className="flex items-center justify-between gap-2">
+              <h2 className="text-xs font-semibold text-[#E6E9ED]">Face Tracking &amp; Speaker Ref</h2>
+              <button
+                type="button"
+                onClick={() => setSubTab('face')}
+                className="inline-flex items-center gap-1 rounded border border-[#E86A33]/60 bg-[#E86A33]/12 px-2 py-0.5 text-[10px] font-semibold text-[#F6B86B] hover:bg-[#E86A33]/25"
+              >
+                <span>Open Face tab →</span>
+              </button>
+            </div>
+            <p className="text-[10px] leading-relaxed text-[#8B939E]">
+              Snap a speaker reference frame, lock your current XY/Zoom sample, and run <span className="font-mono text-[#CBD2DC]">Create Face Track JSON</span> inside the dedicated <span className="font-semibold text-[#E6E9ED]">Face</span> tab.
+            </p>
+          </div>
+
+          {/* Section 3: AI Transcription & SRT Pipeline Summary */}
+          <div className="p-4 space-y-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <h2 className="text-xs font-semibold text-[#E6E9ED]">Subtitle AI Pipeline</h2>
+              <span className="font-mono text-[9.5px] text-[#9CE3B8]">
+                {aiGeminiConfigured === false ? 'Key missing' : aiTranscriptionModel}
+              </span>
+            </div>
+            <p className="text-[10px] leading-relaxed text-[#8B939E]">
+              Studio transcription uses the active <span className="font-mono text-[#CBD2DC]">{aiTranscriptionModel}</span> model (unchanged).
+            </p>
+            <label className="flex cursor-pointer items-center justify-between gap-2 text-[11px] text-[#9AA2AE]">
+              <span>Use existing SRT (skip AI edit)</span>
+              <input
+                type="checkbox"
+                checked={template.useExistingSrt}
+                onChange={(e) => onChange({ useExistingSrt: e.target.checked })}
+                className="h-3.5 w-3.5 accent-[#E86A33]"
+              />
+            </label>
+            <label className="flex cursor-pointer items-center justify-between gap-2 text-[11px] text-[#9AA2AE]">
+              <span>Spell-check SRT with Gemini</span>
+              <input
+                type="checkbox"
+                checked={template.spellCheckSrtWithGemini}
+                onChange={(e) => onChange({ spellCheckSrtWithGemini: e.target.checked })}
+                className="h-3.5 w-3.5 accent-[#E86A33]"
+              />
+            </label>
           </div>
         </div>
       )}

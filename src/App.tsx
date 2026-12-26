@@ -308,28 +308,106 @@ export default function App() {
     });
   }, []);
 
-  const requestServerAudioExtract = useCallback(async (file: File, previewWav: boolean) => {
-    const form = new FormData();
-    form.append('media', file);
-    const resp = await fetch(`/api/extract-audio${previewWav ? '?previewWav=1' : ''}`, {
-      method: 'POST',
-      body: form,
-    });
-    if (!resp.ok) {
-      const payload = await resp.json().catch(() => ({ error: 'FFmpeg extraction failed.' }));
-      throw new Error(payload.error || 'FFmpeg extraction failed.');
-    }
-    const codec = resp.headers.get('X-Extracted-Codec') || 'audio';
-    const method = resp.headers.get('X-FFmpeg-Method') || 'ffmpeg -vn -c:a copy';
-    const savedName = resp.headers.get('X-Saved-Audio-Name') || '';
-    const savedPath = resp.headers.get('X-Saved-Audio-Path') || '';
-    const command = resp.headers.get('X-FFmpeg-Command') || '';
-    const buf = await resp.arrayBuffer();
-    return { buf, codec, method, savedName, savedPath, command };
-  }, []);
+  const requestServerAudioExtract = useCallback(
+    async (
+      file: File | null,
+      savedPathOverride?: string,
+      filenameOverride?: string,
+      onProgress?: (pct: number, loadedMb: string, totalMb: string) => void,
+    ) => {
+      if (!file && (savedPathOverride || filenameOverride)) {
+        const ctrl = new AbortController();
+        const timer = window.setTimeout(() => ctrl.abort(), 45000);
+        try {
+          const resp = await fetch('/api/extract-audio', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              savedPath: savedPathOverride || undefined,
+              filename: filenameOverride || undefined,
+            }),
+            signal: ctrl.signal,
+          });
+          if (!resp.ok) {
+            const payload = await resp.json().catch(() => ({ error: `FFmpeg extraction failed (HTTP ${resp.status}).` }));
+            throw new Error(payload.error || `FFmpeg extraction failed (HTTP ${resp.status}).`);
+          }
+          const codec = resp.headers.get('X-Extracted-Codec') || 'audio';
+          const method = resp.headers.get('X-FFmpeg-Method') || 'ffmpeg -vn -c:a copy';
+          const savedName = resp.headers.get('X-Saved-Audio-Name') || '';
+          const savedPath = resp.headers.get('X-Saved-Audio-Path') || '';
+          const command = resp.headers.get('X-FFmpeg-Command') || '';
+          const elapsedMs = Number(resp.headers.get('X-Extract-Elapsed-Ms') || 0) || 0;
+          const buf = await resp.arrayBuffer();
+          return { buf, codec, method, savedName, savedPath, command, elapsedMs };
+        } catch (err) {
+          if (err instanceof Error && err.name === 'AbortError') {
+            throw new Error('FFmpeg audio extraction timed out after 45s. Retry or check the file format.');
+          }
+          throw err;
+        } finally {
+          window.clearTimeout(timer);
+        }
+      }
+
+      if (!file) {
+        throw new Error('No media source provided for audio extraction.');
+      }
+
+      return new Promise<{
+        buf: ArrayBuffer;
+        codec: string;
+        method: string;
+        savedName: string;
+        savedPath: string;
+        command: string;
+        elapsedMs: number;
+      }>((resolve, reject) => {
+        const xhr = new XMLHttpRequest();
+        xhr.open('POST', '/api/extract-audio');
+        xhr.responseType = 'arraybuffer';
+        xhr.timeout = 180000;
+        xhr.upload.onprogress = (ev) => {
+          if (ev.lengthComputable && ev.total > 0) {
+            const pct = Math.min(100, Math.round((ev.loaded / ev.total) * 100));
+            onProgress?.(pct, (ev.loaded / 1048576).toFixed(1), (ev.total / 1048576).toFixed(1));
+          }
+        };
+        xhr.onload = () => {
+          if (xhr.status < 200 || xhr.status >= 300) {
+            let msg = `FFmpeg extraction failed (HTTP ${xhr.status}).`;
+            try {
+              const txt = new TextDecoder().decode(xhr.response as ArrayBuffer);
+              const parsed = JSON.parse(txt) as { error?: string };
+              if (parsed.error) msg = parsed.error;
+            } catch {
+              // ignore non-json error body
+            }
+            reject(new Error(msg));
+            return;
+          }
+          resolve({
+            buf: xhr.response as ArrayBuffer,
+            codec: xhr.getResponseHeader('X-Extracted-Codec') || 'audio',
+            method: xhr.getResponseHeader('X-FFmpeg-Method') || 'ffmpeg -vn -c:a copy',
+            savedName: xhr.getResponseHeader('X-Saved-Audio-Name') || '',
+            savedPath: xhr.getResponseHeader('X-Saved-Audio-Path') || '',
+            command: xhr.getResponseHeader('X-FFmpeg-Command') || '',
+            elapsedMs: Number(xhr.getResponseHeader('X-Extract-Elapsed-Ms') || 0) || 0,
+          });
+        };
+        xhr.onerror = () => reject(new Error('Network error during audio extraction upload. Try again or pick a smaller clip.'));
+        xhr.ontimeout = () => reject(new Error('Audio extraction upload timed out after 3 minutes.'));
+        const form = new FormData();
+        form.append('media', file);
+        xhr.send(form);
+      });
+    },
+    [],
+  );
 
   const handleUploadFile = useCallback(
-    async (file: File) => {
+    async (file: File, preSavedPath?: string) => {
       stopAudioPlayback();
       setIsDecoding(true);
       setErrorMessage(null);
@@ -338,9 +416,24 @@ export default function App() {
 
       try {
         if (isLikelyVideoFile(file)) {
-          // 1. Extract audio losslessly using server-side FFmpeg (-vn -c:a copy) into ./temp_audio/
-          setStatusMessage(`Extracting audio from "${file.name}" into temp_audio/ via ffmpeg -vn -c:a copy…`);
-          const first = await requestServerAudioExtract(file, false);
+          // Extract audio strictly via FFmpeg stream copy (-vn -c:a copy) with zero re-encoding.
+          // When preSavedPath is provided (already uploaded once by the stage), send only a tiny JSON request (~<1s).
+          const startedAt = Date.now();
+          let first;
+          if (preSavedPath) {
+            setStatusMessage(`Running ffmpeg -vn -c:a copy on "${file.name}" (server copy)…`);
+            first = await requestServerAudioExtract(null, preSavedPath, file.name);
+          } else {
+            setStatusMessage(`Uploading "${file.name}" for ffmpeg -vn -c:a copy (0%)…`);
+            first = await requestServerAudioExtract(file, undefined, undefined, (pct, loaded, total) => {
+              setStatusMessage(
+                pct < 100
+                  ? `Uploading "${file.name}" for audio extract: ${pct}% (${loaded}/${total} MB)…`
+                  : `Upload done — running ffmpeg -vn -c:a copy on "${file.name}"…`,
+              );
+            });
+          }
+          const secLabel = `${((first.elapsedMs || Date.now() - startedAt) / 1000).toFixed(2)}s`;
           if (first.savedName && first.savedPath) {
             setExtractedAudioInfo({
               savedName: first.savedName,
@@ -349,39 +442,31 @@ export default function App() {
               codec: first.codec,
             });
           }
-          let decodedMeta: { duration: number; defaultEnd: number };
-          let usedMethod = first.method;
           try {
-            decodedMeta = await decodeArrayBufferToPcm(first.buf, {
+            const decodedMeta = await decodeArrayBufferToPcm(first.buf, {
               name: first.savedName || file.name,
               extractedCodec: first.codec,
               sourceMethod: 'ffmpeg-copy',
             });
-          } catch {
-            // Browser cannot natively decode codecs like AC3/EAC3/DTS/MKA — retry with temp WAV decode after -c:a copy
+            const rangeNote =
+              decodedMeta.duration > 20
+                ? ` Export range set to 0–${decodedMeta.defaultEnd}s of ${decodedMeta.duration.toFixed(1)}s.`
+                : '';
+            const pathNote = first.savedPath ? ` Saved: ${first.savedPath}.` : '';
             setStatusMessage(
-              `Browser cannot decode "${first.codec}" directly — decoding temp WAV from FFmpeg copy…`,
+              `Extracted "${first.codec}" from "${file.name}" via ${first.method} in ${secLabel}.${pathNote}${rangeNote}`,
             );
-            const fallback = await requestServerAudioExtract(file, true);
-            usedMethod = fallback.method;
-            decodedMeta = await decodeArrayBufferToPcm(fallback.buf, {
-              name: first.savedName || file.name,
-              extractedCodec: fallback.codec,
-              sourceMethod: 'ffmpeg-copy',
-            });
+          } catch {
+            // Keep the pure stream-copied file in temp_audio/ without re-encoding.
+            const pathNote = first.savedPath ? ` Saved to ${first.savedPath}.` : '';
+            setStatusMessage(
+              `Extracted "${first.codec}" via ${first.method} in ${secLabel} (no re-encoding).${pathNote} Browser cannot preview "${first.codec}" natively.`,
+            );
           }
-          const rangeNote =
-            decodedMeta.duration > 20
-              ? ` Export range set to 0–${decodedMeta.defaultEnd}s of ${decodedMeta.duration.toFixed(1)}s.`
-              : '';
-          const pathNote = first.savedPath ? ` Saved & auto-selected: ${first.savedPath}.` : '';
-          setStatusMessage(
-            `Extracted "${first.codec}" from "${file.name}" via ${usedMethod}.${pathNote}${rangeNote}`,
-          );
           return;
         }
 
-        // Standard audio file: decode directly in browser first, fall back to FFmpeg if browser rejects it
+        // Standard audio file: decode directly in browser first, fall back to FFmpeg -c:a copy if browser rejects it
         const arrayBuf = await file.arrayBuffer();
         try {
           const decodedMeta = await decodeArrayBufferToPcm(arrayBuf, {
@@ -394,20 +479,35 @@ export default function App() {
               : '';
           setStatusMessage(`Loaded "${file.name}" (${decodedMeta.duration.toFixed(1)}s).${rangeNote}`);
         } catch {
-          setStatusMessage(`Browser could not decode "${file.name}" — trying FFmpeg extraction…`);
-          const extracted = await requestServerAudioExtract(file, true);
-          const decodedMeta = await decodeArrayBufferToPcm(extracted.buf, {
-            name: file.name,
-            extractedCodec: extracted.codec,
-            sourceMethod: 'ffmpeg-copy',
-          });
-          const rangeNote =
-            decodedMeta.duration > 20
-              ? ` Export range set to 0–${decodedMeta.defaultEnd}s of ${decodedMeta.duration.toFixed(1)}s.`
-              : '';
-          setStatusMessage(
-            `Extracted "${extracted.codec}" from "${file.name}" via ${extracted.method}.${rangeNote}`,
-          );
+          setStatusMessage(`Browser could not decode "${file.name}" — trying ffmpeg -c:a copy…`);
+          const extracted = await requestServerAudioExtract(file);
+          if (extracted.savedName && extracted.savedPath) {
+            setExtractedAudioInfo({
+              savedName: extracted.savedName,
+              savedPath: extracted.savedPath,
+              command: extracted.command,
+              codec: extracted.codec,
+            });
+          }
+          try {
+            const decodedMeta = await decodeArrayBufferToPcm(extracted.buf, {
+              name: file.name,
+              extractedCodec: extracted.codec,
+              sourceMethod: 'ffmpeg-copy',
+            });
+            const rangeNote =
+              decodedMeta.duration > 20
+                ? ` Export range set to 0–${decodedMeta.defaultEnd}s of ${decodedMeta.duration.toFixed(1)}s.`
+                : '';
+            setStatusMessage(
+              `Extracted "${extracted.codec}" from "${file.name}" via ${extracted.method}.${rangeNote}`,
+            );
+          } catch {
+            const pathNote = extracted.savedPath ? ` Saved to ${extracted.savedPath}.` : '';
+            setStatusMessage(
+              `Extracted "${extracted.codec}" via ${extracted.method} (no re-encoding).${pathNote} Browser cannot preview "${extracted.codec}" natively.`,
+            );
+          }
         }
       } catch (err) {
         setStatusMessage(null);
@@ -552,6 +652,15 @@ export default function App() {
     [buildShortsEqAss, pcm.summary.name, activeTemplate],
   );
 
+  const getShortsEqAssText = useCallback(
+    (durationSec?: number) => buildShortsEqAss(template, durationSec).fullAss,
+    [buildShortsEqAss, template],
+  );
+  const getYoutubeEqAssText = useCallback(
+    (durationSec?: number) => buildShortsEqAss(youtubeTemplate, durationSec).fullAss,
+    [buildShortsEqAss, youtubeTemplate],
+  );
+
   return (
     <div className="min-h-screen bg-[#111315] text-[#E6E9ED]">
       <Header
@@ -581,7 +690,7 @@ export default function App() {
             onResetTemplate={() => setTemplate(DEFAULT_SHORTS_TEMPLATE)}
             onExtractAudioFromVideo={handleUploadFile}
             onDownloadShortsEqAss={() => handleDownloadShortsEqAss(template)}
-            getShortsEqAssText={(durationSec?: number) => buildShortsEqAss(template, durationSec).fullAss}
+            getShortsEqAssText={getShortsEqAssText}
             onOpenColabTab={() => setActiveTab('colab')}
           />
         )}
@@ -605,7 +714,7 @@ export default function App() {
             onResetTemplate={() => setYoutubeTemplate(DEFAULT_YOUTUBE_TEMPLATE)}
             onExtractAudioFromVideo={handleUploadFile}
             onDownloadShortsEqAss={() => handleDownloadShortsEqAss(youtubeTemplate)}
-            getShortsEqAssText={(durationSec?: number) => buildShortsEqAss(youtubeTemplate, durationSec).fullAss}
+            getShortsEqAssText={getYoutubeEqAssText}
             onOpenColabTab={() => setActiveTab('colab')}
           />
         )}

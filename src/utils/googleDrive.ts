@@ -211,3 +211,50 @@ export async function downloadDriveFileAsBlobFile(
   const blob = await resp.blob();
   return new File([blob], item.name, { type: item.mimeType || blob.type || 'application/octet-stream' });
 }
+
+/**
+ * Walks parent folder metadata from a Google Drive file ID up to My Drive
+ * so generated ONE-GO Colab cells receive the exact `/content/drive/MyDrive/...` path.
+ */
+export async function resolveDriveFileColabPath(
+  accessToken: string,
+  fileId: string,
+  fileName: string,
+): Promise<string> {
+  const parts: string[] = [fileName];
+  let currentId: string | null = fileId;
+  const visited = new Set<string>();
+  try {
+    for (let depth = 0; depth < 12 && currentId; depth++) {
+      if (visited.has(currentId)) break;
+      visited.add(currentId);
+      const params = new URLSearchParams({
+        fields: 'id,name,parents',
+        supportsAllDrives: 'true',
+      });
+      const resp = await fetch(
+        `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(currentId)}?${params.toString()}`,
+        { headers: { Authorization: `Bearer ${accessToken}` } },
+      );
+      if (!resp.ok) break;
+      const data = (await resp.json()) as { id?: string; name?: string; parents?: string[] };
+      const parentId = Array.isArray(data.parents) && data.parents.length > 0 ? data.parents[0] : null;
+      if (!parentId) break;
+      // Fetch parent name
+      const pResp = await fetch(
+        `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(parentId)}?fields=id,name,parents&supportsAllDrives=true`,
+        { headers: { Authorization: `Bearer ${accessToken}` } },
+      );
+      if (!pResp.ok) break;
+      const pData = (await pResp.json()) as { id?: string; name?: string; parents?: string[] };
+      if (!pData.name || pData.name === 'My Drive' || !Array.isArray(pData.parents) || pData.parents.length === 0) {
+        break;
+      }
+      parts.unshift(pData.name);
+      currentId = pData.id || null;
+    }
+  } catch {
+    // Fall back gracefully to MyDrive root + filename
+  }
+  return `/content/drive/MyDrive/${parts.join('/')}`;
+}

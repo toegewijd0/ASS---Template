@@ -49,6 +49,8 @@ export interface ShortsExportMeta {
   includeColabFramingParams?: boolean;
   /** When true, emit section "Audio" #@param controls in the generated Colab cell (default false = hidden). */
   includeColabAudioParams?: boolean;
+  /** When true, run MasafAutomation "RTL correction - All lines" on generated subtitle cues before karaoke FX. */
+  rtlCorrectionAllLines?: boolean;
   /** Active subtitle style template synced from the Subs & EQ tab into the Colab cell. */
   activeSubtitleStyle?: {
     id: string;
@@ -59,6 +61,39 @@ export interface ShortsExportMeta {
     playResY?: number;
     hasKaraokeTemplate?: boolean;
     requiredFonts?: string[];
+  };
+  /** Update #5: skip transcription / SRT editing and reuse existing subtitle.srt. */
+  useExistingSrt?: boolean;
+  /** Update #5: run Gemini spell-check pass on generated SRT cues. */
+  spellCheckSrtWithGemini?: boolean;
+  /** Update #5: stock background provider ('auto' | 'coverr' | 'pixabay' | 'unsplash' | 'wikimedia'). */
+  aiBgProvider?: 'auto' | 'coverr' | 'pixabay' | 'unsplash' | 'wikimedia';
+  /** Update #5: auto-face detector engine when no JSON exists yet. */
+  autoFaceEngine?: 'python' | 'gemini' | 'json_only';
+  /** Update #5: optional snapped frame timestamp (seconds) for speaker-specific face recognition. */
+  speakerRefFrameTimeSec?: number | null;
+  /** Update #6: resolved Google Drive Colab paths & file IDs for zero-edit ONE-GO runs. */
+  mainDriveColabPath?: string;
+  mainDriveFileId?: string;
+  bgDriveColabPath?: string;
+  bgDriveFileId?: string;
+  /** Update #6: selected AI stock footage direct download URL (never embeds secret API keys). */
+  aiBgDirectUrl?: string;
+  aiBgSelectedProvider?: string;
+  aiBgSelectedKind?: 'video' | 'image';
+  aiBgSelectedTitle?: string;
+  /** Update #6: embedded project assets for zero-edit self-extracting ONE-GO Colab bundle. */
+  embeddedEqAssText?: string;
+  embeddedSubtitleAssText?: string;
+  embeddedMergedAssText?: string;
+  embeddedFaceJsonText?: string;
+  embeddedOverlayPngDataUrl?: string;
+  /** Update #6: optional sample XY/Zoom framing anchor used when generating face-track JSON. */
+  sampleFraming?: {
+    offsetX: number;
+    offsetY: number;
+    zoom: number;
+    headroomBias: number;
   };
 }
 

@@ -28,6 +28,7 @@ export interface MediaSourceHandle {
   name: string;
   file?: File;
   fallbackImageUrl?: string;
+  streamPath?: string;
 }
 
 export interface MediaDimensions {
@@ -41,6 +42,7 @@ export interface ShortsTemplateCanvasHandle {
   renderPngDataUrl: (mode: 'preview' | 'overlay') => string | null;
   renderPngBlob: (mode: 'preview' | 'overlay') => Promise<Blob | null>;
   renderBgFrameBlob: () => Promise<Blob | null>;
+  captureMainFrameDataUrl: () => string | null;
 }
 
 interface ShortsTemplateCanvasProps {
@@ -282,6 +284,11 @@ function drawActiveBackdrop(
   audioEnergy: number,
 ) {
   const { width, height } = tpl;
+  if (tpl.bgMode === 'none') {
+    ctx.fillStyle = '#000000';
+    ctx.fillRect(0, 0, width, height);
+    return;
+  }
   if (tpl.bgMode === 'custom' && hasBgDrawable && bgEl) {
     drawFittedMedia(ctx, bgEl, bgSrcW, bgSrcH, 0, 0, width, height, tpl.bgFit);
   } else if (tpl.bgMode === 'motion') {
@@ -329,17 +336,22 @@ function renderShortsScene(
   const bgSrcH = bgEl instanceof HTMLVideoElement ? bgEl.videoHeight : bgEl?.naturalHeight ?? 0;
 
   if (mode === 'preview') {
-    // 1. Background: motion graphics, custom image/video, or default atmospheric backdrop
-    ctx.save();
-    if (tpl.bgMode === 'custom' && tpl.bgBlur > 0) {
-      ctx.filter = `blur(${tpl.bgBlur}px)`;
-    }
-    drawActiveBackdrop(ctx, tpl, bgEl, hasBgDrawable, bgSrcW, bgSrcH, motionTimeSec, audioEnergy);
-    ctx.restore();
-
-    if (tpl.bgDim > 0) {
-      ctx.fillStyle = `rgba(0, 0, 0, ${Math.min(0.85, tpl.bgDim)})`;
+    // 1. Background: motion graphics, custom image/video, default backdrop, or disabled (solid black)
+    if (tpl.bgMode === 'none') {
+      ctx.fillStyle = '#000000';
       ctx.fillRect(0, 0, width, height);
+    } else {
+      ctx.save();
+      if (tpl.bgMode === 'custom' && tpl.bgBlur > 0) {
+        ctx.filter = `blur(${tpl.bgBlur}px)`;
+      }
+      drawActiveBackdrop(ctx, tpl, bgEl, hasBgDrawable, bgSrcW, bgSrcH, motionTimeSec, audioEnergy);
+      ctx.restore();
+
+      if (tpl.bgDim > 0) {
+        ctx.fillStyle = `rgba(0, 0, 0, ${Math.min(0.85, tpl.bgDim)})`;
+        ctx.fillRect(0, 0, width, height);
+      }
     }
   }
 
@@ -348,7 +360,7 @@ function renderShortsScene(
   drawRoundedRectPath(ctx, layout.card.x, layout.card.y, layout.card.w, layout.card.h, tpl.cardRadius);
   ctx.clip();
 
-  if (mode === 'preview' && tpl.cardBlur > 0) {
+  if (mode === 'preview' && tpl.cardBlur > 0 && tpl.bgMode !== 'none') {
     if (tpl.bgMode === 'motion') {
       // Motion backgrounds are already smooth atmospheric gradients; use a subtle frosted highlight instead of blurring twice per frame
       const frost = ctx.createLinearGradient(
@@ -803,8 +815,8 @@ export const ShortsTemplateCanvas = forwardRef<ShortsTemplateCanvasHandle, Short
       vid.muted = true;
       vid.loop = true;
       vid.playsInline = true;
-      vid.preload = 'auto';
-      if (!activeUrl.startsWith('blob:')) {
+      vid.preload = activeUrl.startsWith('/api/media-stream') ? 'metadata' : 'auto';
+      if (!activeUrl.startsWith('blob:') && !activeUrl.startsWith('/api/media-stream')) {
         vid.crossOrigin = 'anonymous';
       }
 
@@ -1099,6 +1111,26 @@ export const ShortsTemplateCanvas = forwardRef<ShortsTemplateCanvasHandle, Short
         return new Promise<Blob | null>((resolve) => {
           off.toBlob((blob) => resolve(blob), 'image/png');
         });
+      },
+      captureMainFrameDataUrl() {
+        const el = mainElRef.current;
+        if (!el) return null;
+        const srcW = el instanceof HTMLVideoElement ? el.videoWidth : el.naturalWidth;
+        const srcH = el instanceof HTMLVideoElement ? el.videoHeight : el.naturalHeight;
+        if (!srcW || !srcH) return null;
+        const maxW = 480;
+        const scale = Math.min(1, maxW / srcW);
+        const off = document.createElement('canvas');
+        off.width = Math.max(1, Math.round(srcW * scale));
+        off.height = Math.max(1, Math.round(srcH * scale));
+        const ctx = off.getContext('2d');
+        if (!ctx) return null;
+        try {
+          ctx.drawImage(el, 0, 0, off.width, off.height);
+          return off.toDataURL('image/jpeg', 0.86);
+        } catch {
+          return null;
+        }
       },
     }));
 

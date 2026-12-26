@@ -2,7 +2,9 @@ import type { VideoFrameMode } from '../utils/faceFraming';
 import type { MotionBgStyle } from '../utils/motionBackgrounds';
 
 export type MediaFitMode = 'cover' | 'contain';
-export type BackgroundMode = 'default' | 'motion' | 'custom';
+export type BackgroundMode = 'default' | 'motion' | 'custom' | 'ai_auto' | 'none';
+export type AiBgProvider = 'auto' | 'coverr' | 'pixabay' | 'unsplash' | 'wikimedia';
+export type AutoFaceEngine = 'python' | 'gemini' | 'json_only';
 export type X264Preset =
   | 'ultrafast'
   | 'superfast'
@@ -141,6 +143,18 @@ export interface ShortsTemplateConfig {
   bgMusicFadeInSec: number; // seconds
   bgMusicFadeOutSec: number; // seconds
   bgMusicLoop: boolean; // loop the track to fill the main video duration
+  // Update #5 AI background, smart auto-face & speaker reference controls
+  aiBgProvider: AiBgProvider;
+  aiBgUseImage: boolean;
+  aiBgApplyEffects: boolean;
+  aiBgForceRefresh: boolean;
+  useExistingSrt: boolean;
+  spellCheckSrtWithGemini: boolean;
+  autoFaceEngine: AutoFaceEngine;
+  forceRedetectFace: boolean;
+  autoFaceSceneThreshold: number;
+  autoFaceTargetHeight: number;
+  speakerRefFrameTimeSec: number | null;
 }
 
 export const DEFAULT_SHORTS_TEMPLATE: ShortsTemplateConfig = {
@@ -225,6 +239,17 @@ export const DEFAULT_SHORTS_TEMPLATE: ShortsTemplateConfig = {
   bgMusicFadeInSec: 0.5,
   bgMusicFadeOutSec: 2,
   bgMusicLoop: true,
+  aiBgProvider: 'coverr',
+  aiBgUseImage: false,
+  aiBgApplyEffects: true,
+  aiBgForceRefresh: false,
+  useExistingSrt: false,
+  spellCheckSrtWithGemini: true,
+  autoFaceEngine: 'python',
+  forceRedetectFace: false,
+  autoFaceSceneThreshold: 0.30,
+  autoFaceTargetHeight: 0.32,
+  speakerRefFrameTimeSec: null,
 };
 
 /**

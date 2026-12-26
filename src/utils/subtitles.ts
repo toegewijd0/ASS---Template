@@ -4,6 +4,7 @@ import {
   parseAssDocument,
   rescaleStyleDef,
 } from './assKaraokeEngine';
+import { rtlCorrectTextIfAllowed } from './assRtlCorrection';
 
 export interface SubtitleStyleTemplate {
   id: string;
@@ -146,6 +147,15 @@ function srtInlineToAss(text: string): string {
  * Parses an uploaded `.ass` style or Aegisub Karaoke Templater file, keeping
  * ALL styles, PlayRes dimensions, required font names, and `code`/`template` lines.
  */
+export function slugifyStyleId(name: string): string {
+  const slug = name
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/g, '_')
+    .replace(/^_+|_+$/g, '')
+    .slice(0, 48);
+  return `style_${slug || 'custom_style'}`;
+}
+
 export function parseAssStyleTemplate(assContent: string, fallbackName: string): SubtitleStyleTemplate {
   const normalized = assContent.replace(/^\uFEFF/, '');
   const parsed = parseAssDocument(normalized);
@@ -161,7 +171,7 @@ export function parseAssStyleTemplate(assContent: string, fallbackName: string):
     primaryStyleName;
 
   return {
-    id: `custom-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+    id: slugifyStyleId(cleanName),
     name: cleanName,
     styleName: primaryStyleName,
     styleLines: parsed.styles.map((s) => s.raw),
@@ -190,17 +200,20 @@ export function buildSubtitleAssFromSrt(params: {
   playResY: number;
   layer?: number;
   timeOffsetSec?: number;
+  rtlCorrectionAllLines?: boolean;
 }): {
   fullAss: string;
   cueCount: number;
   appliedFxCount: number;
   usedKaraokeEngine: boolean;
+  rtlCorrectedCount: number;
   requiredFonts: string[];
   rescaledFrom?: { x: number; y: number };
 } {
   const { srtText, styleTemplate, playResX, playResY } = params;
   const layer = params.layer ?? 10;
   const offset = params.timeOffsetSec ?? 0;
+  const runRtl = Boolean(params.rtlCorrectionAllLines);
   const cues = parseSrtText(srtText);
 
   if (cues.length === 0) {
@@ -209,19 +222,31 @@ export function buildSubtitleAssFromSrt(params: {
       cueCount: 0,
       appliedFxCount: 0,
       usedKaraokeEngine: false,
+      rtlCorrectedCount: 0,
       requiredFonts: styleTemplate.requiredFonts ?? [],
     };
   }
 
-  // If the uploaded template includes Aegisub Karaoke Templater lines, execute the full FX engine!
+  // Phase 1 (optional): MasafAutomation "RTL correction - All lines" on generated subtitle cues
+  // BEFORE karaoke templating runs.
+  let rtlCorrectedCount = 0;
+  const preparedCues = cues.map((c) => {
+    const assText = srtInlineToAss(c.text);
+    if (!runRtl) return { ...c, text: assText };
+    const fixed = rtlCorrectTextIfAllowed(assText);
+    if (fixed !== assText) rtlCorrectedCount++;
+    return { ...c, text: fixed };
+  });
+
+  // Phase 2: If the uploaded template includes Aegisub Karaoke Templater lines, execute the full FX engine!
   if (styleTemplate.rawAss && styleTemplate.hasKaraokeTemplate) {
     const result = applyKaraokeTemplateToCues({
       rawAssTemplate: styleTemplate.rawAss,
       primaryStyleName: styleTemplate.styleName,
-      cues: cues.map((c) => ({
+      cues: preparedCues.map((c) => ({
         startSec: c.startSec,
         endSec: c.endSec,
-        text: srtInlineToAss(c.text),
+        text: c.text,
       })),
       targetPlayResX: playResX,
       targetPlayResY: playResY,
@@ -233,6 +258,7 @@ export function buildSubtitleAssFromSrt(params: {
       cueCount: cues.length,
       appliedFxCount: result.appliedFxCount,
       usedKaraokeEngine: true,
+      rtlCorrectedCount,
       requiredFonts: extractRequiredFontsFromAss(result.fullAss),
       rescaledFrom: result.rescaledFrom,
     };
@@ -271,11 +297,10 @@ export function buildSubtitleAssFromSrt(params: {
     'Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text',
   ];
 
-  const dialogues = cues.map((cue) => {
+  const dialogues = preparedCues.map((cue) => {
     const start = fmtAssTime(Math.max(0, cue.startSec + offset));
     const end = fmtAssTime(Math.max(0.05, cue.endSec + offset));
-    const txt = srtInlineToAss(cue.text);
-    return `Dialogue: ${layer},${start},${end},${styleTemplate.styleName},,0,0,0,,${txt}`;
+    return `Dialogue: ${layer},${start},${end},${styleTemplate.styleName},,0,0,0,,${cue.text}`;
   });
 
   const fullAss = `${header.join('\n')}\n${dialogues.join('\n')}${dialogues.length ? '\n' : ''}`;
@@ -284,6 +309,7 @@ export function buildSubtitleAssFromSrt(params: {
     cueCount: cues.length,
     appliedFxCount: dialogues.length,
     usedKaraokeEngine: false,
+    rtlCorrectedCount,
     requiredFonts: extractRequiredFontsFromAss(fullAss),
     rescaledFrom: needsRescale ? { x: srcX, y: srcY } : undefined,
   };

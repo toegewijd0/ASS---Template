@@ -12,6 +12,11 @@ import { unzipSync, strFromU8 } from 'fflate';
 import multer from 'multer';
 import { createServer as createViteServer } from 'vite';
 import { normalizeGeminiSegmentsToSrt } from './src/utils/geminiSrtHelpers.ts';
+import {
+  parseAssStyleTemplate,
+  slugifyStyleId,
+  type SubtitleStyleTemplate,
+} from './src/utils/subtitles.ts';
 
 // Shared server-side Gemini client (never exposed to browser)
 const geminiAi = new GoogleGenAI({
@@ -25,7 +30,7 @@ const geminiAi = new GoogleGenAI({
 
 const PORT = 3000;
 const MAX_UPLOAD_BYTES = 500 * 1024 * 1024; // 500 MB for local PC videos
-const MAX_REMOTE_BYTES = 100 * 1024 * 1024; // 100 MB
+const MAX_REMOTE_BYTES = 350 * 1024 * 1024; // 350 MB (stored on server disk only, never dumped to browser)
 const WORK_DIR = path.join(os.tmpdir(), 'ass-eq-studio');
 const EXTRACTED_DIR = path.resolve(process.cwd(), 'temp_audio');
 const FONTS_DIR = path.resolve(process.cwd(), 'fonts');
@@ -364,133 +369,87 @@ async function detectFirstAudioStream(inputPath: string): Promise<DetectedAudioS
 }
 
 /**
- * Extracts the primary audio track using FFmpeg stream copy (-c:a copy) with zero re-encoding.
- * When `decodePreviewWav` is true, also converts the stream-copied temp file to PCM WAV so
- * browsers can run Web Audio FFT even for codecs like AC3/EAC3/DTS/MKA.
+ * Extracts the primary audio track using strictly FFmpeg stream copy (-c:a copy) with zero re-encoding.
+ * If the codec cannot be muxed into its default container, retries pure -c:a copy into .mka (Matroska audio),
+ * which accepts virtually every audio codec without encoding.
  */
 async function extractAudioStreamCopy(
   inputPath: string,
-  decodePreviewWav = false,
 ): Promise<{
   outputPath: string;
   codec: string;
   mime: string;
   ext: string;
   method: string;
+  streamSpec: string;
 }> {
   const detected = await detectFirstAudioStream(inputPath);
   const { streamSpec, codec } = detected;
 
   const target = codecToContainer(codec);
-  let copiedPath = safeTempPath(target.ext);
-  let usedExt = target.ext;
-  let usedMime = target.mime;
+  const primaryPath = safeTempPath(target.ext);
 
-  const extraMuxFlags = target.ext === '.m4a' ? ['-movflags', '+faststart'] : [];
-  let result = await runCommand(
+  const primaryRes = await runCommand(
     'ffmpeg',
     [
       '-y',
-      '-analyzeduration', '100M',
-      '-probesize', '100M',
+      '-hide_banner',
+      '-loglevel', 'error',
       '-i', inputPath,
       '-vn',
       '-map', streamSpec,
       '-c:a', 'copy',
-      ...extraMuxFlags,
-      copiedPath,
+      primaryPath,
     ],
     90000,
   );
 
-  // If natural container rejects -c:a copy, retry Matroska audio (.mka) with -c:a copy
-  if (result.code !== 0 && target.ext !== '.mka') {
-    await unlinkSafe(copiedPath);
-    copiedPath = safeTempPath('.mka');
-    usedExt = '.mka';
-    usedMime = 'audio/x-matroska';
-    result = await runCommand(
+  if (primaryRes.code === 0 && fs.existsSync(primaryPath) && fs.statSync(primaryPath).size > 0) {
+    return {
+      outputPath: primaryPath,
+      codec,
+      mime: target.mime,
+      ext: target.ext,
+      method: 'ffmpeg -vn -c:a copy',
+      streamSpec,
+    };
+  }
+  await unlinkSafe(primaryPath);
+
+  // If the native extension rejected pure stream copy, retry pure -c:a copy inside Matroska audio (.mka) — still zero encoding.
+  if (target.ext !== '.mka') {
+    const mkaPath = safeTempPath('.mka');
+    const mkaRes = await runCommand(
       'ffmpeg',
       [
         '-y',
-        '-analyzeduration', '100M',
-        '-probesize', '100M',
+        '-hide_banner',
+        '-loglevel', 'error',
         '-i', inputPath,
         '-vn',
         '-map', streamSpec,
         '-c:a', 'copy',
-        copiedPath,
+        mkaPath,
       ],
       90000,
     );
-  }
-
-  // Fallback for raw stream-copy incompatibility when user wants analysis
-  if (result.code !== 0) {
-    await unlinkSafe(copiedPath);
-    if (!decodePreviewWav) {
-      const wavPath = safeTempPath('.wav');
-      const wavRes = await runCommand(
-        'ffmpeg',
-        ['-y', '-i', inputPath, '-vn', '-map', streamSpec, '-ac', '2', '-ar', '44100', '-f', 'wav', wavPath],
-        90000,
-      );
-      if (wavRes.code !== 0) {
-        await unlinkSafe(wavPath);
-        const detail = result.stderr.trim().split(/\r?\n/).slice(-1)[0] || '';
-        throw new Error(`FFmpeg failed to extract "${codec}" audio. ${detail.slice(0, 140)}`);
-      }
+    if (mkaRes.code === 0 && fs.existsSync(mkaPath) && fs.statSync(mkaPath).size > 0) {
       return {
-        outputPath: wavPath,
+        outputPath: mkaPath,
         codec,
-        mime: 'audio/wav',
-        ext: '.wav',
-        method: 'ffmpeg -vn -f wav (fallback after -c:a copy mismatch)',
+        mime: 'audio/x-matroska',
+        ext: '.mka',
+        method: 'ffmpeg -vn -c:a copy (mka)',
+        streamSpec,
       };
     }
-    throw new Error(`FFmpeg stream copy failed for codec "${codec}".`);
+    await unlinkSafe(mkaPath);
+    const detail = (primaryRes.stderr || mkaRes.stderr).trim().split(/\r?\n/).slice(-1)[0] || '';
+    throw new Error(`FFmpeg -c:a copy failed for "${codec}" audio. ${detail.slice(0, 160)}`);
   }
 
-  if (decodePreviewWav) {
-    const wavPath = safeTempPath('.wav');
-    try {
-      const wavRes = await runCommand(
-        'ffmpeg',
-        ['-y', '-i', copiedPath, '-ac', '2', '-ar', '44100', '-f', 'wav', wavPath],
-        90000,
-      );
-      if (wavRes.code !== 0) {
-        await unlinkSafe(wavPath);
-        return {
-          outputPath: copiedPath,
-          codec,
-          mime: usedMime,
-          ext: usedExt,
-          method: 'ffmpeg -vn -c:a copy',
-        };
-      }
-      await unlinkSafe(copiedPath);
-      return {
-        outputPath: wavPath,
-        codec,
-        mime: 'audio/wav',
-        ext: '.wav',
-        method: 'ffmpeg -vn -c:a copy -> temp wav',
-      };
-    } catch (err) {
-      await unlinkSafe(wavPath);
-      await unlinkSafe(copiedPath);
-      throw err;
-    }
-  }
-
-  return {
-    outputPath: copiedPath,
-    codec,
-    mime: usedMime,
-    ext: usedExt,
-    method: 'ffmpeg -vn -c:a copy',
-  };
+  const detail = primaryRes.stderr.trim().split(/\r?\n/).slice(-1)[0] || '';
+  throw new Error(`FFmpeg -c:a copy failed for "${codec}" audio. ${detail.slice(0, 160)}`);
 }
 
 function isBlockedIp(ip: string): boolean {
@@ -590,6 +549,19 @@ function extractDriveConfirmUrlFromHtml(html: string, baseUrl: string): string |
       return null;
     }
   }
+  const altForm = html.match(/<form[^>]*action=["'](https:\/\/drive\.usercontent\.google\.com\/download[^"']*)["'][^>]*>([\s\S]*?)<\/form>/i);
+  if (altForm) {
+    try {
+      const target = new URL(altForm[1].replace(/&amp;/g, '&'), baseUrl);
+      const inputs = altForm[2].matchAll(/<input[^>]*name=["']([^"']+)["'][^>]*value=["']([^"']*)["'][^>]*>/gi);
+      for (const inp of inputs) {
+        target.searchParams.set(inp[1], inp[2]);
+      }
+      return target.toString();
+    } catch {
+      return null;
+    }
+  }
   const hrefMatch = html.match(/href=["'](\/uc\?export=download[^"']*confirm=[^"']+)["']/i);
   if (hrefMatch) {
     try {
@@ -598,22 +570,62 @@ function extractDriveConfirmUrlFromHtml(html: string, baseUrl: string): string |
       return null;
     }
   }
+  const uuidMatch = html.match(/name=["']uuid["'][^>]*value=["']([^"']+)["']/i);
+  const idMatch = baseUrl.match(/[?&]id=([a-zA-Z0-9_-]+)/);
+  if (uuidMatch?.[1] && idMatch?.[1]) {
+    return `https://drive.usercontent.google.com/download?id=${encodeURIComponent(idMatch[1])}&export=download&confirm=t&uuid=${encodeURIComponent(uuidMatch[1])}`;
+  }
   return null;
 }
 
-async function fetchExternalWithSafeRedirects(startUrl: string, maxRedirects = 6): Promise<Response> {
+function mergeResponseCookies(jar: Map<string, string>, headers: Headers): void {
+  const anyHeaders = headers as Headers & { getSetCookie?: () => string[] };
+  const rawList: string[] =
+    typeof anyHeaders.getSetCookie === 'function'
+      ? anyHeaders.getSetCookie()
+      : (() => {
+          const single = headers.get('set-cookie');
+          return single ? [single] : [];
+        })();
+  for (const raw of rawList) {
+    const pair = String(raw || '').split(';')[0]?.trim();
+    if (!pair) continue;
+    const eqIdx = pair.indexOf('=');
+    if (eqIdx <= 0) continue;
+    const name = pair.slice(0, eqIdx).trim();
+    const val = pair.slice(eqIdx + 1).trim();
+    if (name) jar.set(name, val);
+  }
+}
+
+function formatCookieHeader(jar: Map<string, string>): string | undefined {
+  if (jar.size === 0) return undefined;
+  return Array.from(jar.entries())
+    .map(([k, v]) => `${k}=${v}`)
+    .join('; ');
+}
+
+async function fetchExternalWithSafeRedirects(startUrl: string, maxRedirects = 8): Promise<Response> {
   let current = startUrl;
   let followedConfirm = false;
+  let triedLegacyUc = false;
+  const cookieJar = new Map<string, string>();
   for (let i = 0; i <= maxRedirects; i++) {
     await assertSafeExternalUrl(current);
+    const cookieHeader = formatCookieHeader(cookieJar);
+    const reqHeaders: Record<string, string> = {
+      'User-Agent':
+        'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+      Accept: '*/*',
+    };
+    if (cookieHeader) reqHeaders.Cookie = cookieHeader;
     const res = await fetch(current, {
       method: 'GET',
       redirect: 'manual',
-      signal: AbortSignal.timeout(45000),
-      headers: {
-        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
-      },
+      signal: AbortSignal.timeout(120000),
+      headers: reqHeaders,
     });
+    mergeResponseCookies(cookieJar, res.headers);
     if (res.status >= 300 && res.status < 400) {
       const location = res.headers.get('location');
       if (!location) throw new Error('Redirect response missing target URL.');
@@ -621,19 +633,121 @@ async function fetchExternalWithSafeRedirects(startUrl: string, maxRedirects = 6
       continue;
     }
     const ct = (res.headers.get('content-type') || '').toLowerCase();
-    if (!followedConfirm && ct.includes('text/html') && current.includes('google.com')) {
+    if (ct.includes('text/html') && current.includes('google.com')) {
       const html = await res.text();
-      const confirmUrl = extractDriveConfirmUrlFromHtml(html, current);
-      if (confirmUrl) {
-        followedConfirm = true;
-        current = confirmUrl;
-        continue;
+      if (!followedConfirm) {
+        const confirmUrl = extractDriveConfirmUrlFromHtml(html, current);
+        if (confirmUrl) {
+          followedConfirm = true;
+          current = confirmUrl;
+          continue;
+        }
+      }
+      if (!triedLegacyUc) {
+        const idMatch = current.match(/[?&]id=([a-zA-Z0-9_-]+)/);
+        if (idMatch?.[1]) {
+          triedLegacyUc = true;
+          current = `https://drive.google.com/uc?export=download&confirm=t&id=${encodeURIComponent(idMatch[1])}`;
+          continue;
+        }
       }
       return new Response(html, { status: res.status, statusText: res.statusText, headers: res.headers });
     }
     return res;
   }
   throw new Error('Too many redirects while fetching the media URL.');
+}
+
+const REMOTE_MIME_BY_EXT: Record<string, string> = {
+  '.mp4': 'video/mp4',
+  '.m4v': 'video/mp4',
+  '.mov': 'video/quicktime',
+  '.webm': 'video/webm',
+  '.mkv': 'video/x-matroska',
+  '.avi': 'video/x-msvideo',
+  '.flv': 'video/x-flv',
+  '.wmv': 'video/x-ms-wmv',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.gif': 'image/gif',
+  '.bmp': 'image/bmp',
+  '.m4a': 'audio/mp4',
+  '.mp3': 'audio/mpeg',
+  '.wav': 'audio/wav',
+};
+
+function detectMediaTypeFromHeaderBytes(buf: Buffer): { ext: string; mime: string } | null {
+  if (buf.length < 12) return null;
+  if (buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) return { ext: '.png', mime: 'image/png' };
+  if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return { ext: '.jpg', mime: 'image/jpeg' };
+  if (buf.subarray(0, 3).toString('ascii') === 'GIF') return { ext: '.gif', mime: 'image/gif' };
+  if (buf.subarray(0, 4).toString('ascii') === 'RIFF' && buf.subarray(8, 12).toString('ascii') === 'WEBP') {
+    return { ext: '.webp', mime: 'image/webp' };
+  }
+  if (buf.subarray(4, 8).toString('ascii') === 'ftyp') {
+    const brand = buf.subarray(8, 12).toString('ascii');
+    if (brand.startsWith('qt')) return { ext: '.mov', mime: 'video/quicktime' };
+    return { ext: '.mp4', mime: 'video/mp4' };
+  }
+  if (buf[0] === 0x1a && buf[1] === 0x45 && buf[2] === 0xdf && buf[3] === 0xa3) {
+    const ascii = buf.toString('ascii');
+    if (ascii.includes('webm')) return { ext: '.webm', mime: 'video/webm' };
+    return { ext: '.mkv', mime: 'video/x-matroska' };
+  }
+  if (buf.subarray(0, 4).toString('ascii') === 'RIFF' && buf.subarray(8, 12).toString('ascii') === 'AVI ') {
+    return { ext: '.avi', mime: 'video/x-msvideo' };
+  }
+  return null;
+}
+
+function resolveSafeMediaFilePath(rawPath: string): string | null {
+  const cleaned = String(rawPath || '').trim().replace(/\\/g, '/');
+  if (!cleaned || cleaned.includes('\0') || cleaned.includes('..')) return null;
+  const abs = path.isAbsolute(cleaned) ? path.resolve(cleaned) : path.resolve(process.cwd(), cleaned);
+  if (
+    abs.startsWith(EXTRACTED_DIR + path.sep) ||
+    abs.startsWith(PROJECTS_DIR + path.sep)
+  ) {
+    return abs;
+  }
+  return null;
+}
+
+async function probeMediaMetaWithFfprobe(
+  filePath: string,
+): Promise<{ width: number; height: number; duration: number }> {
+  if (!serverCaps.ffprobe) return { width: 0, height: 0, duration: 0 };
+  try {
+    const res = await runCommand(
+      'ffprobe',
+      [
+        '-v',
+        'error',
+        '-select_streams',
+        'v:0',
+        '-show_entries',
+        'stream=width,height:format=duration',
+        '-of',
+        'json',
+        filePath,
+      ],
+      15000,
+    );
+    if (res.code !== 0) return { width: 0, height: 0, duration: 0 };
+    const parsed = JSON.parse(res.stdout || '{}') as {
+      streams?: Array<{ width?: number; height?: number }>;
+      format?: { duration?: string | number };
+    };
+    const s0 = Array.isArray(parsed.streams) ? parsed.streams[0] : undefined;
+    const width = Number(s0?.width || 0) || 0;
+    const height = Number(s0?.height || 0) || 0;
+    const duration = Number(parsed.format?.duration || 0) || 0;
+    return { width, height, duration };
+  } catch {
+    return { width: 0, height: 0, duration: 0 };
+  }
 }
 
 async function startServer() {
@@ -959,35 +1073,166 @@ async function startServer() {
     res.json({ ok: true, ...(await buildFontsList()) });
   });
 
-  // ── Persistent Saved Subtitle Style Templates (./styles/ folder) ──
+  // ── Persistent Saved Subtitle Style Templates (./styles/ root style bank) ──
   const STYLES_INDEX_PATH = path.join(STYLES_DIR, 'saved_styles.json');
 
-  app.get('/api/subtitle-styles', async (_req, res) => {
+  const safeStyleId = (raw: string): string => {
+    const cleaned = String(raw || '')
+      .trim()
+      .replace(/[^a-zA-Z0-9_-]/g, '_')
+      .replace(/_{2,}/g, '_')
+      .replace(/^_+|_+$/g, '')
+      .slice(0, 64);
+    return cleaned || 'style_custom';
+  };
+
+  const resolveStyleAssPath = (id: string): string | null => {
+    const filename = `${safeStyleId(id)}.ass`;
+    const target = path.resolve(STYLES_DIR, filename);
+    if (!target.startsWith(STYLES_DIR + path.sep)) return null;
+    return target;
+  };
+
+  const readRootSubtitleStyles = async (): Promise<SubtitleStyleTemplate[]> => {
+    let list: SubtitleStyleTemplate[] = [];
     try {
       const raw = await fsp.readFile(STYLES_INDEX_PATH, 'utf8').catch(() => '[]');
       const parsed = JSON.parse(raw);
-      res.json({ styles: Array.isArray(parsed) ? parsed : [] });
+      if (Array.isArray(parsed)) {
+        list = parsed.filter(
+          (s): s is SubtitleStyleTemplate =>
+            Boolean(s && typeof s === 'object' && typeof s.id === 'string' && typeof s.styleName === 'string'),
+        );
+      }
     } catch {
-      res.json({ styles: [] });
+      list = [];
+    }
+
+    // Deduplicate existing entries by id while preserving order
+    const byId = new Map<string, SubtitleStyleTemplate>();
+    const knownAssBodies = new Set<string>();
+    let dirty = false;
+    for (const s of list) {
+      const norm: SubtitleStyleTemplate = { ...s, isBuiltIn: false };
+      if (!byId.has(norm.id)) {
+        byId.set(norm.id, norm);
+        if (typeof norm.rawAss === 'string' && norm.rawAss.trim()) {
+          knownAssBodies.add(norm.rawAss.replace(/\r\n/g, '\n').trim());
+        }
+      } else {
+        dirty = true;
+      }
+    }
+
+    // Discover any *.ass files placed directly in ./styles/ (e.g. from GitHub pull or Colab upload)
+    try {
+      const entries = await fsp.readdir(STYLES_DIR, { withFileTypes: true });
+      for (const entry of entries) {
+        if (!entry.isFile() || !entry.name.toLowerCase().endsWith('.ass')) continue;
+        const fullPath = path.resolve(STYLES_DIR, entry.name);
+        if (!fullPath.startsWith(STYLES_DIR + path.sep)) continue;
+        const rawAss = await fsp.readFile(fullPath, 'utf8').catch(() => '');
+        const normBody = rawAss.replace(/^\uFEFF/, '').replace(/\r\n/g, '\n').trim();
+        if (!normBody || knownAssBodies.has(normBody)) continue;
+        const stem = path.basename(entry.name, path.extname(entry.name));
+        const candidateId = safeStyleId(stem.startsWith('style_') ? stem : slugifyStyleId(stem));
+        if (byId.has(candidateId)) continue;
+        try {
+          const parsedTpl = parseAssStyleTemplate(rawAss, entry.name);
+          const finalTpl: SubtitleStyleTemplate = {
+            ...parsedTpl,
+            id: candidateId,
+            isBuiltIn: false,
+          };
+          byId.set(finalTpl.id, finalTpl);
+          knownAssBodies.add(normBody);
+          dirty = true;
+        } catch {
+          // Skip invalid or non-style .ass files safely
+        }
+      }
+    } catch {
+      // ignore readdir failure
+    }
+
+    const result = Array.from(byId.values());
+    if (dirty) {
+      await fsp.mkdir(STYLES_DIR, { recursive: true });
+      await fsp.writeFile(STYLES_INDEX_PATH, JSON.stringify(result, null, 2), 'utf8').catch(() => undefined);
+    }
+    return result;
+  };
+
+  app.get('/api/subtitle-styles', async (_req, res) => {
+    try {
+      const styles = await readRootSubtitleStyles();
+      res.json({ styles, stylesDir: STYLES_DIR });
+    } catch {
+      res.json({ styles: [], stylesDir: STYLES_DIR });
     }
   });
 
   app.post('/api/subtitle-styles', express.json({ limit: '5mb' }), async (req, res) => {
     try {
-      const style = req.body?.style;
-      if (!style || typeof style !== 'object' || typeof style.id !== 'string' || typeof style.styleName !== 'string') {
+      const rawStyle = req.body?.style as Partial<SubtitleStyleTemplate> | undefined;
+      if (!rawStyle || typeof rawStyle !== 'object') {
         res.status(400).json({ error: 'Invalid subtitle style payload.' });
         return;
       }
-      const raw = await fsp.readFile(STYLES_INDEX_PATH, 'utf8').catch(() => '[]');
-      const list = Array.isArray(JSON.parse(raw)) ? (JSON.parse(raw) as Array<{ id: string }>) : [];
-      const next = [...list.filter((s) => s.id !== style.id), style];
-      await fsp.writeFile(STYLES_INDEX_PATH, JSON.stringify(next, null, 2), 'utf8');
-      if (typeof style.rawAss === 'string' && style.rawAss.trim()) {
-        const assFile = `${style.id.replace(/[^a-zA-Z0-9_-]/g, '_')}.ass`;
-        await fsp.writeFile(path.join(STYLES_DIR, assFile), style.rawAss, 'utf8');
+      // If rawAss is provided, re-validate/normalize metadata with the canonical parser
+      let style: SubtitleStyleTemplate;
+      if (typeof rawStyle.rawAss === 'string' && rawStyle.rawAss.trim()) {
+        const parsed = parseAssStyleTemplate(rawStyle.rawAss, String(rawStyle.name || rawStyle.styleName || 'custom_style.ass'));
+        const canonicalId = safeStyleId(
+          typeof rawStyle.id === 'string' && rawStyle.id.startsWith('style_')
+            ? rawStyle.id
+            : parsed.id,
+        );
+        style = {
+          ...parsed,
+          ...rawStyle,
+          id: canonicalId,
+          name: String(rawStyle.name || parsed.name).trim() || parsed.name,
+          styleName: parsed.styleName,
+          styleLines: parsed.styleLines,
+          rawAss: parsed.rawAss,
+          isBuiltIn: false,
+        };
+      } else if (typeof rawStyle.id === 'string' && typeof rawStyle.styleName === 'string' && Array.isArray(rawStyle.styleLines)) {
+        style = {
+          ...(rawStyle as SubtitleStyleTemplate),
+          id: safeStyleId(rawStyle.id.startsWith('style_') ? rawStyle.id : slugifyStyleId(rawStyle.name || rawStyle.styleName)),
+          isBuiltIn: false,
+        };
+      } else {
+        res.status(400).json({ error: 'Invalid subtitle style payload.' });
+        return;
       }
-      res.json({ ok: true, styles: next });
+
+      const list = await readRootSubtitleStyles();
+      const lowerName = style.name.trim().toLowerCase();
+      const lowerStyleName = style.styleName.trim().toLowerCase();
+      const next = [
+        ...list.filter(
+          (s) =>
+            s.id !== style.id &&
+            !(s.name.trim().toLowerCase() === lowerName && s.styleName.trim().toLowerCase() === lowerStyleName),
+        ),
+        style,
+      ];
+      await fsp.mkdir(STYLES_DIR, { recursive: true });
+      await fsp.writeFile(STYLES_INDEX_PATH, JSON.stringify(next, null, 2), 'utf8');
+      let savedAssPath: string | null = null;
+      if (typeof style.rawAss === 'string' && style.rawAss.trim()) {
+        const target = resolveStyleAssPath(style.id);
+        if (!target) {
+          res.status(400).json({ error: 'Invalid style filename.' });
+          return;
+        }
+        await fsp.writeFile(target, style.rawAss, 'utf8');
+        savedAssPath = `styles/${path.basename(target)}`;
+      }
+      res.json({ ok: true, style, styles: next, savedAssPath });
     } catch (err) {
       res.status(500).json({ error: err instanceof Error ? err.message : 'Could not save subtitle style.' });
     }
@@ -996,12 +1241,12 @@ async function startServer() {
   app.delete('/api/subtitle-styles/:id', async (req, res) => {
     try {
       const id = String(req.params.id || '').trim();
-      const raw = await fsp.readFile(STYLES_INDEX_PATH, 'utf8').catch(() => '[]');
-      const list = Array.isArray(JSON.parse(raw)) ? (JSON.parse(raw) as Array<{ id: string }>) : [];
-      const next = list.filter((s) => s.id !== id);
+      const list = await readRootSubtitleStyles();
+      const next = list.filter((s) => s.id !== id && safeStyleId(s.id) !== safeStyleId(id));
+      await fsp.mkdir(STYLES_DIR, { recursive: true });
       await fsp.writeFile(STYLES_INDEX_PATH, JSON.stringify(next, null, 2), 'utf8');
-      const assFile = path.join(STYLES_DIR, `${id.replace(/[^a-zA-Z0-9_-]/g, '_')}.ass`);
-      if (assFile.startsWith(STYLES_DIR + path.sep)) {
+      const assFile = resolveStyleAssPath(id);
+      if (assFile) {
         await fsp.unlink(assFile).catch(() => undefined);
       }
       res.json({ ok: true, styles: next });
@@ -1234,33 +1479,83 @@ async function startServer() {
     }
   });
 
-  // Extract audio from uploaded video (or audio container) using FFmpeg -c:a copy
+  // Extract audio from uploaded video (or saved temp_audio/ or temp_projects/ file) using strictly FFmpeg -vn -c:a copy (zero re-encoding).
   app.post('/api/extract-audio', upload.single('media'), async (req, res) => {
-    const inputPath = req.file?.path;
+    const uploadedPath = req.file?.path;
     let outputPath: string | null = null;
     try {
-      if (!req.file || !inputPath) {
-        res.status(400).json({ error: 'No media file uploaded.' });
+      let inputPath: string | undefined = uploadedPath;
+      let originalName = req.file?.originalname || '';
+      const rawSavedPath = typeof req.body?.savedPath === 'string' ? req.body.savedPath.trim() : '';
+      const rawFilename = typeof req.body?.filename === 'string' ? req.body.filename.trim() : '';
+      const rawProjectId = typeof req.body?.projectId === 'string' ? req.body.projectId.trim() : '';
+      const reqStartMs = Date.now();
+
+      if (!inputPath && rawSavedPath) {
+        const cleanRel = rawSavedPath.replace(/\\/g, '/').replace(/^\/+/, '');
+        if (cleanRel.startsWith('temp_projects/')) {
+          const parts = cleanRel.split('/');
+          if (parts.length >= 3) {
+            const pDir = path.resolve(PROJECTS_DIR, path.basename(parts[1]));
+            const resolved = path.resolve(pDir, path.basename(parts.slice(2).join('/')));
+            if (resolved.startsWith(PROJECTS_DIR + path.sep) && fs.existsSync(resolved)) {
+              inputPath = resolved;
+              originalName = path.basename(resolved);
+            }
+          }
+        } else {
+          const cleanName = path.basename(cleanRel);
+          const resolved = path.resolve(EXTRACTED_DIR, cleanName);
+          if (resolved.startsWith(EXTRACTED_DIR + path.sep) && fs.existsSync(resolved)) {
+            inputPath = resolved;
+            originalName = cleanName;
+          }
+        }
+      }
+
+      if (!inputPath && rawFilename) {
+        const safeBase = path.basename(rawFilename).replace(/[^a-zA-Z0-9_.\- ]+/g, '_').replace(/\s+/g, '_');
+        if (rawProjectId) {
+          const pDir = path.resolve(PROJECTS_DIR, path.basename(rawProjectId));
+          const pCand = path.resolve(pDir, safeBase);
+          if (pCand.startsWith(PROJECTS_DIR + path.sep) && fs.existsSync(pCand)) {
+            inputPath = pCand;
+            originalName = safeBase;
+          }
+        }
+        if (!inputPath) {
+          const eCand = path.resolve(EXTRACTED_DIR, safeBase);
+          if (eCand.startsWith(EXTRACTED_DIR + path.sep) && fs.existsSync(eCand)) {
+            inputPath = eCand;
+            originalName = safeBase;
+          }
+        }
+      }
+
+      if (!inputPath) {
+        res.status(400).json({ error: 'No media file found on server. Upload the video first.' });
         return;
       }
 
-      const previewWav = req.query.previewWav === '1' || req.query.previewWav === 'true';
-      const extracted = await extractAudioStreamCopy(inputPath, previewWav);
+      const extracted = await extractAudioStreamCopy(inputPath);
+      const elapsedMs = Date.now() - reqStartMs;
+      console.log(`[ASS EQ Studio] Audio extracted in ${elapsedMs}ms (${extracted.codec} -> ${extracted.ext}, ${extracted.method})`);
       outputPath = extracted.outputPath;
-      const baseName = path.basename(req.file.originalname || 'media', path.extname(req.file.originalname || ''));
+      const baseName = path.basename(originalName || 'media', path.extname(originalName || ''));
 
       res.setHeader('Content-Type', extracted.mime);
       res.setHeader('X-Extracted-Codec', extracted.codec);
       res.setHeader('X-Extracted-Ext', extracted.ext);
       res.setHeader('X-FFmpeg-Method', extracted.method);
+      res.setHeader('X-Extract-Elapsed-Ms', String(elapsedMs));
 
-      // Also save a persistent copy inside ./temp_audio/ so the user can see and reuse the extracted audio on PC
-      const savedName = safeExtractedFilename(req.file.originalname || 'video', extracted.ext);
+      // Save a persistent stream-copied file inside ./temp_audio/ for reuse on PC & AI transcription
+      const savedName = safeExtractedFilename(originalName || 'video', extracted.ext);
       const savedPath = path.join(EXTRACTED_DIR, savedName);
       if (savedPath.startsWith(EXTRACTED_DIR + path.sep)) {
         try {
           await fsp.copyFile(extracted.outputPath, savedPath);
-          const cmdPreview = `ffmpeg -y -i "${req.file.originalname || 'input.mp4'}" -vn -map 0:a:0 -c:a copy "${path.join('temp_audio', savedName)}"`;
+          const cmdPreview = `ffmpeg -y -i "${originalName || 'input.mp4'}" -vn -map ${extracted.streamSpec} -c:a copy "${path.join('temp_audio', savedName)}"`;
           console.log(`[ASS EQ Studio] ${cmdPreview}`);
           res.setHeader('X-Saved-Audio-Name', savedName);
           res.setHeader('X-Saved-Audio-Path', path.join('temp_audio', savedName));
@@ -1286,7 +1581,7 @@ async function startServer() {
         res.status(422).json({ error: msg });
       }
     } finally {
-      await unlinkSafe(inputPath);
+      await unlinkSafe(uploadedPath);
       await unlinkSafe(outputPath);
     }
   });
@@ -1846,10 +2141,13 @@ async function startServer() {
     }
   });
 
-  // Fetch full video or image file from a direct URL or public Google Drive link into temp_audio/
+  // Fetch full video or image file from a direct URL or public Google Drive link into server disk only.
+  // When metaOnly=1 (default for preview), returns tiny JSON metadata so the browser never downloads the full video.
   app.post('/api/fetch-media-url', async (req, res) => {
     const rawUrl = typeof req.body?.url === 'string' ? req.body.url.trim() : '';
     const slot = req.body?.slot === 'bg' ? 'bg' : 'main';
+    const metaOnly = req.query.metaOnly === '1' || req.body?.metaOnly === true;
+    const rawProjectId = typeof req.body?.projectId === 'string' ? req.body.projectId.trim() : '';
     if (!rawUrl) {
       res.status(400).json({ error: 'Please paste a video or image URL (or Google Drive share link).' });
       return;
@@ -1873,60 +2171,6 @@ async function startServer() {
       return;
     }
 
-    const detectMediaTypeFromHeaderBytes = (buf: Buffer): { ext: string; mime: string } | null => {
-      if (buf.length < 12) return null;
-      // PNG
-      if (buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) {
-        return { ext: '.png', mime: 'image/png' };
-      }
-      // JPEG
-      if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) {
-        return { ext: '.jpg', mime: 'image/jpeg' };
-      }
-      // GIF
-      if (buf.subarray(0, 3).toString('ascii') === 'GIF') {
-        return { ext: '.gif', mime: 'image/gif' };
-      }
-      // WebP
-      if (buf.subarray(0, 4).toString('ascii') === 'RIFF' && buf.subarray(8, 12).toString('ascii') === 'WEBP') {
-        return { ext: '.webp', mime: 'image/webp' };
-      }
-      // MP4 / MOV / M4V (ftyp box)
-      if (buf.subarray(4, 8).toString('ascii') === 'ftyp') {
-        const brand = buf.subarray(8, 12).toString('ascii');
-        if (brand.startsWith('qt')) return { ext: '.mov', mime: 'video/quicktime' };
-        return { ext: '.mp4', mime: 'video/mp4' };
-      }
-      // Matroska / WebM
-      if (buf[0] === 0x1a && buf[1] === 0x45 && buf[2] === 0xdf && buf[3] === 0xa3) {
-        const ascii = buf.toString('ascii');
-        if (ascii.includes('webm')) return { ext: '.webm', mime: 'video/webm' };
-        return { ext: '.mkv', mime: 'video/x-matroska' };
-      }
-      // AVI
-      if (buf.subarray(0, 4).toString('ascii') === 'RIFF' && buf.subarray(8, 12).toString('ascii') === 'AVI ') {
-        return { ext: '.avi', mime: 'video/x-msvideo' };
-      }
-      return null;
-    };
-
-    const mimeByExt: Record<string, string> = {
-      '.mp4': 'video/mp4',
-      '.m4v': 'video/mp4',
-      '.mov': 'video/quicktime',
-      '.webm': 'video/webm',
-      '.mkv': 'video/x-matroska',
-      '.avi': 'video/x-msvideo',
-      '.flv': 'video/x-flv',
-      '.wmv': 'video/x-ms-wmv',
-      '.png': 'image/png',
-      '.jpg': 'image/jpeg',
-      '.jpeg': 'image/jpeg',
-      '.webp': 'image/webp',
-      '.gif': 'image/gif',
-      '.bmp': 'image/bmp',
-    };
-
     const extractFilenameFromDisposition = (disp: string): string | null => {
       if (!disp) return null;
       const utf8Match = disp.match(/filename\*\s*=\s*UTF-8''([^;\r\n]+)/i);
@@ -1941,6 +2185,7 @@ async function startServer() {
       return basicMatch?.[1]?.trim() || null;
     };
 
+    const maxMbLabel = Math.round(MAX_REMOTE_BYTES / (1024 * 1024));
     let tempDownloadPath: string | null = null;
     try {
       const remoteRes = await fetchExternalWithSafeRedirects(normalized.url);
@@ -1954,7 +2199,7 @@ async function startServer() {
         res.status(422).json({
           error:
             normalized.source === 'gdrive'
-              ? 'Google Drive returned a web page instead of the file. Make sure sharing is set to "Anyone with the link" (Viewer).'
+              ? 'Google Drive returned a web page instead of the file. Make sure sharing is set to "Anyone with the link" (Viewer), or use the Google Drive picker button while signed in.'
               : 'That URL returned a web page instead of a direct video or image file.',
         });
         return;
@@ -1962,7 +2207,7 @@ async function startServer() {
 
       const contentLength = Number(remoteRes.headers.get('content-length') || '0');
       if (contentLength > MAX_REMOTE_BYTES) {
-        res.status(413).json({ error: 'Remote file exceeds the 100 MB limit.' });
+        res.status(413).json({ error: `Remote file exceeds the ${maxMbLabel} MB server limit.` });
         return;
       }
       if (!remoteRes.body) {
@@ -1984,7 +2229,7 @@ async function startServer() {
           if (bytesRead > MAX_REMOTE_BYTES) {
             reader.cancel().catch(() => undefined);
             writeStream.destroy();
-            res.status(413).json({ error: 'Remote file exceeds the 100 MB limit.' });
+            res.status(413).json({ error: `Remote file exceeds the ${maxMbLabel} MB server limit.` });
             return;
           }
           if (headerProbe.length < 64) {
@@ -2003,13 +2248,12 @@ async function startServer() {
         return;
       }
 
-      // Guard against HTML error pages served with wrong content-type
       const probeText = headerProbe.toString('utf8').trimStart().toLowerCase();
       if (probeText.startsWith('<!doctype html') || probeText.startsWith('<html')) {
         res.status(422).json({
           error:
             normalized.source === 'gdrive'
-              ? 'Google Drive returned a sign-in or warning page. Confirm the file is shared as "Anyone with the link" (Viewer).'
+              ? 'Google Drive returned a sign-in or quota page instead of the video. Confirm "Anyone with the link" (Viewer) is enabled or use the Google Drive picker button.'
               : 'That URL returned an HTML page instead of a video or image.',
         });
         return;
@@ -2038,13 +2282,13 @@ async function startServer() {
       }
 
       let ext = path.extname(safeName).toLowerCase();
-      if (!mimeByExt[ext] && magic?.ext) {
+      if (!REMOTE_MIME_BY_EXT[ext] && magic?.ext) {
         safeName = `${safeName.replace(/\.+$/, '')}${magic.ext}`.slice(0, 96);
         ext = magic.ext;
       }
 
       let resolvedMime = rawCt && (rawCt.startsWith('video/') || rawCt.startsWith('image/')) ? rawCt : '';
-      if (!resolvedMime) resolvedMime = magic?.mime || mimeByExt[ext] || '';
+      if (!resolvedMime) resolvedMime = magic?.mime || REMOTE_MIME_BY_EXT[ext] || '';
       if (!resolvedMime || (!resolvedMime.startsWith('video/') && !resolvedMime.startsWith('image/'))) {
         res.status(422).json({
           error: `Unsupported remote file type (${rawCt || 'unknown'}). Provide a direct video (MP4/MOV/WebM/MKV) or image (PNG/JPG/WebP/GIF) URL.`,
@@ -2052,15 +2296,34 @@ async function startServer() {
         return;
       }
 
-      const targetPath = path.resolve(EXTRACTED_DIR, safeName);
-      if (!targetPath.startsWith(EXTRACTED_DIR + path.sep)) {
+      const projDir = rawProjectId ? resolveProjectDir(rawProjectId) : null;
+      const destDir = projDir || EXTRACTED_DIR;
+      await fsp.mkdir(destDir, { recursive: true });
+      const targetPath = path.resolve(destDir, safeName);
+      if (!targetPath.startsWith(destDir + path.sep)) {
         res.status(400).json({ error: 'Invalid target filename.' });
         return;
       }
       await fsp.copyFile(tempDownloadPath, targetPath);
+      const savedRelPath = path.relative(process.cwd(), targetPath).replace(/\\/g, '/');
+
+      if (metaOnly) {
+        const meta = await probeMediaMetaWithFfprobe(targetPath);
+        res.json({
+          ok: true,
+          savedPath: savedRelPath,
+          filename: safeName,
+          mime: resolvedMime,
+          width: meta.width,
+          height: meta.height,
+          duration: meta.duration,
+          sizeBytes: bytesRead,
+        });
+        return;
+      }
 
       res.setHeader('Content-Type', resolvedMime);
-      res.setHeader('X-Saved-Media-Path', `temp_audio/${safeName}`);
+      res.setHeader('X-Saved-Media-Path', savedRelPath);
       res.setHeader('X-Media-Filename', safeName);
       res.setHeader('X-Media-Mime', resolvedMime);
       res.setHeader('Content-Length', String(bytesRead));
@@ -2084,6 +2347,380 @@ async function startServer() {
       }
     } finally {
       await unlinkSafe(tempDownloadPath);
+    }
+  });
+
+  // Server-only Google Drive media import using client-supplied OAuth Bearer token (never stored on server).
+  // Downloads straight from Google Drive v3 API to server disk so the browser never downloads the full video.
+  app.post('/api/import-drive-media', async (req, res) => {
+    const authHeader = String(req.headers.authorization || '').trim();
+    if (!/^Bearer\s+.+/i.test(authHeader)) {
+      res.status(401).json({ error: 'Missing Google Drive authorization token. Please sign in to Google Drive again.' });
+      return;
+    }
+    const fileId = typeof req.body?.fileId === 'string' ? req.body.fileId.trim() : '';
+    const rawName = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
+    const rawMime = typeof req.body?.mimeType === 'string' ? req.body.mimeType.trim().toLowerCase() : '';
+    const slot = req.body?.slot === 'bg' ? 'bg' : 'main';
+    const rawProjectId = typeof req.body?.projectId === 'string' ? req.body.projectId.trim() : '';
+    if (!fileId || !/^[a-zA-Z0-9_-]{8,128}$/.test(fileId)) {
+      res.status(400).json({ error: 'Invalid Google Drive file ID.' });
+      return;
+    }
+
+    const maxMbLabel = Math.round(MAX_REMOTE_BYTES / (1024 * 1024));
+    let tempDownloadPath: string | null = null;
+    try {
+      const driveUrl = `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?alt=media&supportsAllDrives=true`;
+      const driveRes = await fetch(driveUrl, {
+        method: 'GET',
+        headers: { Authorization: authHeader },
+        signal: AbortSignal.timeout(180000),
+      });
+      if (driveRes.status === 401) {
+        res.status(401).json({ error: 'Google Drive session expired. Please reconnect Google Drive.' });
+        return;
+      }
+      if (driveRes.status === 403) {
+        res.status(403).json({ error: 'Google Drive denied access to this file. Check permissions or download quota.' });
+        return;
+      }
+      if (driveRes.status === 404) {
+        res.status(404).json({ error: 'Google Drive file was not found.' });
+        return;
+      }
+      if (!driveRes.ok) {
+        res.status(502).json({ error: `Google Drive returned HTTP ${driveRes.status}.` });
+        return;
+      }
+
+      const contentLength = Number(driveRes.headers.get('content-length') || '0');
+      if (contentLength > MAX_REMOTE_BYTES) {
+        res.status(413).json({ error: `Drive file exceeds the ${maxMbLabel} MB server limit.` });
+        return;
+      }
+      if (!driveRes.body) {
+        res.status(502).json({ error: 'Empty response from Google Drive.' });
+        return;
+      }
+
+      tempDownloadPath = safeTempPath('.drive_dl');
+      const writeStream = fs.createWriteStream(tempDownloadPath);
+      let bytesRead = 0;
+      let headerProbe = Buffer.alloc(0);
+
+      const reader = driveRes.body.getReader();
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        if (value) {
+          bytesRead += value.byteLength;
+          if (bytesRead > MAX_REMOTE_BYTES) {
+            reader.cancel().catch(() => undefined);
+            writeStream.destroy();
+            res.status(413).json({ error: `Drive file exceeds the ${maxMbLabel} MB server limit.` });
+            return;
+          }
+          if (headerProbe.length < 64) {
+            headerProbe = Buffer.concat([headerProbe, Buffer.from(value.subarray(0, 64 - headerProbe.length))]);
+          }
+          writeStream.write(value);
+        }
+      }
+      await new Promise<void>((resolve, reject) => {
+        writeStream.end(() => resolve());
+        writeStream.on('error', reject);
+      });
+
+      if (bytesRead === 0) {
+        res.status(422).json({ error: 'Downloaded Drive file was empty.' });
+        return;
+      }
+
+      const probeText = headerProbe.toString('utf8').trimStart().toLowerCase();
+      if (probeText.startsWith('<!doctype html') || probeText.startsWith('<html')) {
+        res.status(422).json({ error: 'Google Drive returned an HTML page instead of media bytes.' });
+        return;
+      }
+
+      const magic = detectMediaTypeFromHeaderBytes(headerProbe);
+      let safeName = path
+        .basename(rawName || `${slot}_drive_media${magic?.ext || '.mp4'}`)
+        .replace(/[^a-zA-Z0-9_.\- ]+/g, '_')
+        .replace(/\s+/g, '_')
+        .slice(0, 96);
+      if (!safeName || safeName === '.' || safeName === '..') {
+        safeName = `${slot}_drive_media${magic?.ext || '.mp4'}`;
+      }
+      let ext = path.extname(safeName).toLowerCase();
+      if (!REMOTE_MIME_BY_EXT[ext] && magic?.ext) {
+        safeName = `${safeName.replace(/\.+$/, '')}${magic.ext}`.slice(0, 96);
+        ext = magic.ext;
+      }
+
+      const headerCt = (driveRes.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
+      const resolvedMime =
+        (rawMime && (rawMime.startsWith('video/') || rawMime.startsWith('image/')) ? rawMime : '') ||
+        (headerCt && (headerCt.startsWith('video/') || headerCt.startsWith('image/')) ? headerCt : '') ||
+        magic?.mime ||
+        REMOTE_MIME_BY_EXT[ext] ||
+        'video/mp4';
+
+      const projDir = rawProjectId ? resolveProjectDir(rawProjectId) : null;
+      const destDir = projDir || EXTRACTED_DIR;
+      await fsp.mkdir(destDir, { recursive: true });
+      const targetPath = path.resolve(destDir, safeName);
+      if (!targetPath.startsWith(destDir + path.sep)) {
+        res.status(400).json({ error: 'Invalid target filename.' });
+        return;
+      }
+      await fsp.copyFile(tempDownloadPath, targetPath);
+      const savedRelPath = path.relative(process.cwd(), targetPath).replace(/\\/g, '/');
+      const meta = await probeMediaMetaWithFfprobe(targetPath);
+
+      res.json({
+        ok: true,
+        savedPath: savedRelPath,
+        filename: safeName,
+        mime: resolvedMime,
+        width: meta.width,
+        height: meta.height,
+        duration: meta.duration,
+        sizeBytes: bytesRead,
+      });
+    } catch (err) {
+      if (!res.headersSent) {
+        res.status(502).json({
+          error: err instanceof Error ? err.message : 'Failed to import media from Google Drive.',
+        });
+      }
+    } finally {
+      await unlinkSafe(tempDownloadPath);
+    }
+  });
+
+  // Chunked HTTP 206 Range streaming for server-saved media so the browser never downloads the full video upfront.
+  // Caps open-ended single-range reads (e.g. `bytes=0-`) to 2 MB chunks for lightweight preview buffering.
+  const MAX_OPEN_RANGE_CHUNK = 2 * 1024 * 1024;
+  app.get('/api/media-stream', async (req, res) => {
+    const rawPath = typeof req.query.path === 'string' ? req.query.path : '';
+    const resolved = resolveSafeMediaFilePath(rawPath);
+    if (!resolved) {
+      res.status(400).json({ error: 'Invalid media path.' });
+      return;
+    }
+    let stat: fs.Stats;
+    try {
+      stat = await fsp.stat(resolved);
+      if (!stat.isFile()) {
+        res.status(404).json({ error: 'Media file not found.' });
+        return;
+      }
+    } catch {
+      res.status(404).json({ error: 'Media file not found.' });
+      return;
+    }
+
+    const total = stat.size;
+    const ext = path.extname(resolved).toLowerCase();
+    const contentType = REMOTE_MIME_BY_EXT[ext] || 'application/octet-stream';
+    res.setHeader('Accept-Ranges', 'bytes');
+    res.setHeader('Content-Type', contentType);
+    res.setHeader('Cache-Control', 'private, max-age=300');
+
+    const rangeHeader = String(req.headers.range || '').trim();
+    if (!rangeHeader) {
+      // Even without a Range header, serve images normally; for video return first chunk or full file if small.
+      if (contentType.startsWith('image/') || total <= MAX_OPEN_RANGE_CHUNK) {
+        res.setHeader('Content-Length', String(total));
+        fs.createReadStream(resolved).pipe(res);
+        return;
+      }
+      const end = Math.min(total - 1, MAX_OPEN_RANGE_CHUNK - 1);
+      res.status(206);
+      res.setHeader('Content-Range', `bytes 0-${end}/${total}`);
+      res.setHeader('Content-Length', String(end + 1));
+      fs.createReadStream(resolved, { start: 0, end }).pipe(res);
+      return;
+    }
+
+    const m = rangeHeader.match(/^bytes=(\d*)-(\d*)$/);
+    if (!m) {
+      res.status(416).setHeader('Content-Range', `bytes */${total}`).end();
+      return;
+    }
+    let start = m[1] ? Number(m[1]) : 0;
+    let end = m[2] ? Number(m[2]) : total - 1;
+    if (!m[1] && m[2]) {
+      // suffix range bytes=-N
+      const suffix = Math.min(total, Number(m[2]) || 0);
+      start = Math.max(0, total - suffix);
+      end = total - 1;
+    } else if (!m[2] && contentType.startsWith('video/')) {
+      // Cap open-ended video ranges to 2 MB so preview buffers strictly in small chunks
+      end = Math.min(total - 1, start + MAX_OPEN_RANGE_CHUNK - 1);
+    }
+    if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || start >= total || end < start) {
+      res.status(416).setHeader('Content-Range', `bytes */${total}`).end();
+      return;
+    }
+    end = Math.min(total - 1, end);
+
+    res.status(206);
+    res.setHeader('Content-Range', `bytes ${start}-${end}/${total}`);
+    res.setHeader('Content-Length', String(end - start + 1));
+    const stream = fs.createReadStream(resolved, { start, end });
+    req.on('close', () => stream.destroy());
+    stream.pipe(res);
+  });
+
+  // Lightweight VK.com-style timeline thumbnail strip (cached 160x90 JPEGs generated on server)
+  const THUMBS_CACHE_ROOT = path.resolve(EXTRACTED_DIR, '_thumbs');
+  app.get('/api/video-thumbnails', async (req, res) => {
+    const rawPath = typeof req.query.path === 'string' ? req.query.path : '';
+    const countReq = Number(req.query.count || 12);
+    const count = Math.max(4, Math.min(20, Number.isFinite(countReq) ? Math.round(countReq) : 12));
+    const resolved = resolveSafeMediaFilePath(rawPath);
+    if (!resolved) {
+      res.status(400).json({ error: 'Invalid video path.' });
+      return;
+    }
+    if (!serverCaps.ffmpegCopy) {
+      res.status(503).json({ error: 'FFmpeg is unavailable on server for thumbnail generation.' });
+      return;
+    }
+    let stat: fs.Stats;
+    try {
+      stat = await fsp.stat(resolved);
+      if (!stat.isFile()) {
+        res.status(404).json({ error: 'Video file not found.' });
+        return;
+      }
+    } catch {
+      res.status(404).json({ error: 'Video file not found.' });
+      return;
+    }
+
+    const meta = await probeMediaMetaWithFfprobe(resolved);
+    const duration = meta.duration > 0.2 ? meta.duration : 0;
+    if (duration <= 0) {
+      res.json({ duration: 0, width: meta.width, height: meta.height, thumbs: [] });
+      return;
+    }
+
+    const cacheHash = crypto
+      .createHash('sha1')
+      .update(`${resolved}|${stat.size}|${Math.round(stat.mtimeMs)}|${count}`)
+      .digest('hex')
+      .slice(0, 20);
+    const cacheDir = path.resolve(THUMBS_CACHE_ROOT, cacheHash);
+    await fsp.mkdir(cacheDir, { recursive: true });
+
+    const thumbs: Array<{ timeSec: number; url: string }> = [];
+    for (let i = 0; i < count; i++) {
+      const timeSec = Number(((duration * (i + 0.5)) / count).toFixed(2));
+      const fileName = `t_${String(i).padStart(2, '0')}.jpg`;
+      const outFile = path.resolve(cacheDir, fileName);
+      if (!fs.existsSync(outFile)) {
+        const args = [
+          '-y',
+          '-loglevel',
+          'error',
+          '-ss',
+          String(timeSec),
+          '-i',
+          resolved,
+          '-frames:v',
+          '1',
+          '-an',
+          '-vf',
+          'scale=160:-2',
+          '-q:v',
+          '8',
+          outFile,
+        ];
+        const r = await runCommand('ffmpeg', args, 10000);
+        if (r.code !== 0 || !fs.existsSync(outFile)) continue;
+      }
+      thumbs.push({
+        timeSec,
+        url: `/api/video-thumb-file/${cacheHash}/${fileName}`,
+      });
+    }
+
+    res.json({
+      duration,
+      width: meta.width,
+      height: meta.height,
+      thumbs,
+    });
+  });
+
+  app.get('/api/video-thumb-file/:hash/:file', (req, res) => {
+    const hash = String(req.params.hash || '');
+    const file = String(req.params.file || '');
+    if (!/^[a-f0-9]{16,40}$/.test(hash) || !/^t_\d{2}\.jpg$/.test(file)) {
+      res.status(400).end();
+      return;
+    }
+    const target = path.resolve(THUMBS_CACHE_ROOT, hash, file);
+    if (!target.startsWith(THUMBS_CACHE_ROOT + path.sep) || !fs.existsSync(target)) {
+      res.status(404).end();
+      return;
+    }
+    res.setHeader('Content-Type', 'image/jpeg');
+    res.setHeader('Cache-Control', 'public, max-age=86400');
+    fs.createReadStream(target).pipe(res);
+  });
+
+  // Extract a single lightweight scrubbed preview JPEG frame from a server-saved video
+  app.get('/api/video-frame', async (req, res) => {
+    const rawPath = typeof req.query.path === 'string' ? req.query.path : '';
+    const timeReq = Number(req.query.timeSec || 0);
+    const timeSec = Math.max(0, Number.isFinite(timeReq) ? timeReq : 0);
+    const resolved = resolveSafeMediaFilePath(rawPath);
+    if (!resolved || !fs.existsSync(resolved)) {
+      res.status(404).json({ error: 'Video file not found.' });
+      return;
+    }
+    if (!serverCaps.ffmpegCopy) {
+      res.status(503).json({ error: 'FFmpeg is unavailable on server.' });
+      return;
+    }
+    const tmpFrame = safeTempPath('.jpg');
+    try {
+      const r = await runCommand(
+        'ffmpeg',
+        [
+          '-y',
+          '-loglevel',
+          'error',
+          '-ss',
+          timeSec.toFixed(2),
+          '-i',
+          resolved,
+          '-frames:v',
+          '1',
+          '-an',
+          '-vf',
+          "scale='min(640,iw)':-2",
+          '-q:v',
+          '6',
+          tmpFrame,
+        ],
+        15000,
+      );
+      if (r.code !== 0 || !fs.existsSync(tmpFrame)) {
+        res.status(422).json({ error: 'Could not extract frame.' });
+        return;
+      }
+      const data = await fsp.readFile(tmpFrame);
+      res.setHeader('Content-Type', 'image/jpeg');
+      res.setHeader('Cache-Control', 'private, max-age=60');
+      res.setHeader('Content-Length', String(data.byteLength));
+      res.send(data);
+    } finally {
+      await unlinkSafe(tmpFrame);
     }
   });
 
@@ -2279,6 +2916,1165 @@ async function startServer() {
     } finally {
       await unlinkSafe(uploadedPath);
       await unlinkSafe(compressedMp3Path);
+    }
+  });
+
+  // ── Update #5: AI Background Provider Status, Concept Planner & Stock Search ──
+  // NOTE: POST /api/generate-srt-gemini above (model: 'gemini-helium') is intentionally UNTOUCHED.
+
+  app.get('/api/ai/providers', (_req, res) => {
+    const hasKey = (name: string) => Boolean(process.env[name] && process.env[name]!.trim().length > 0);
+    res.json({
+      ok: true,
+      transcriptionModel: 'gemini-helium',
+      geminiConfigured: hasKey('GEMINI_API_KEY'),
+      providers: [
+        {
+          id: 'coverr',
+          label: 'Coverr',
+          supportsVideo: true,
+          supportsImage: true,
+          requiresKey: true,
+          envVar: 'COVERR_API_KEY',
+          configured: hasKey('COVERR_API_KEY'),
+          note: 'HD stock video & poster backgrounds (recommended Pexels replacement).',
+        },
+        {
+          id: 'pixabay',
+          label: 'Pixabay',
+          supportsVideo: true,
+          supportsImage: true,
+          requiresKey: true,
+          envVar: 'PIXABAY_API_KEY',
+          configured: hasKey('PIXABAY_API_KEY'),
+          note: 'Free stock video loops and vertical photos.',
+        },
+        {
+          id: 'unsplash',
+          label: 'Unsplash',
+          supportsVideo: false,
+          supportsImage: true,
+          requiresKey: true,
+          envVar: 'UNSPLASH_ACCESS_KEY',
+          configured: hasKey('UNSPLASH_ACCESS_KEY'),
+          note: 'High-resolution vertical photography.',
+        },
+        {
+          id: 'wikimedia',
+          label: 'Wikimedia Commons',
+          supportsVideo: false,
+          supportsImage: true,
+          requiresKey: false,
+          envVar: null,
+          configured: true,
+          note: 'No API key required (images only).',
+        },
+      ],
+    });
+  });
+
+  app.post('/api/ai/background-plan', async (req, res) => {
+    try {
+      if (!process.env.GEMINI_API_KEY || !process.env.GEMINI_API_KEY.trim()) {
+        res.status(503).json({
+          error: 'GEMINI_API_KEY is not configured on the server. Set it in Settings > Secrets.',
+        });
+        return;
+      }
+      const rawTranscript = typeof req.body?.transcript === 'string' ? req.body.transcript.trim() : '';
+      const rawTopic = typeof req.body?.topicHint === 'string' ? req.body.topicHint.trim() : '';
+      const textSource = [rawTopic, rawTranscript].filter(Boolean).join('\n\n').slice(0, 6000);
+      if (!textSource) {
+        res.status(400).json({
+          error: 'Provide subtitle SRT text or a topic/mood hint first.',
+        });
+        return;
+      }
+
+      const interaction = await geminiAi.interactions.create({
+        model: 'gemini-helium',
+        system_instruction:
+          'You are a film director and colorist selecting atmospheric, text-free vertical background media for short-form videos. Return ONLY valid JSON matching the requested schema.',
+        input: [
+          {
+            type: 'text',
+            text:
+              `Analyze the concept, tone, emotion, and visual atmosphere of this video transcript/hint for a 9:16 vertical Shorts music-player-style layout.\n` +
+              `Return:\n` +
+              `- theme_summary: concise 1-2 sentence summary\n` +
+              `- atmosphere: short slug (e.g. 'epic-dark', 'serene-divine', 'solemn-night', 'warm-hopeful', 'calm-study')\n` +
+              `- color_palette: 2-3 hex colors matching the mood\n` +
+              `- search_queries: 5 concise English stock-footage search queries (2-4 words each) for clean, moody, text-free backgrounds (no talking heads)\n` +
+              `- recommended_blur: integer 0..22\n` +
+              `- recommended_dim: float 0.10..0.60\n` +
+              `- rationale: brief explanation of visual and blur/dim decisions\n\n` +
+              `CONTENT:\n${textSource}`,
+          },
+        ],
+        response_format: {
+          type: 'text',
+          mime_type: 'application/json',
+          schema: {
+            type: 'object',
+            properties: {
+              theme_summary: { type: 'string' },
+              atmosphere: { type: 'string' },
+              color_palette: { type: 'array', items: { type: 'string' } },
+              search_queries: { type: 'array', items: { type: 'string' } },
+              recommended_blur: { type: 'number' },
+              recommended_dim: { type: 'number' },
+              rationale: { type: 'string' },
+            },
+            required: ['theme_summary', 'atmosphere', 'search_queries', 'recommended_blur', 'recommended_dim', 'rationale'],
+          },
+        },
+        generation_config: {
+          thinking_level: 'low',
+        },
+        store: false,
+      });
+
+      const raw = (interaction.output_text ?? '{}').trim();
+      const cleaned = raw.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '').trim();
+      const parsed = JSON.parse(cleaned) as {
+        theme_summary?: string;
+        atmosphere?: string;
+        color_palette?: string[];
+        search_queries?: string[];
+        recommended_blur?: number;
+        recommended_dim?: number;
+        rationale?: string;
+      };
+
+      const queries = Array.isArray(parsed.search_queries)
+        ? parsed.search_queries.map((q) => String(q || '').trim()).filter(Boolean).slice(0, 6)
+        : [];
+      const recBlur = Math.max(0, Math.min(30, Math.round(Number(parsed.recommended_blur ?? 6))));
+      const recDim = Math.max(0, Math.min(0.85, Number(Number(parsed.recommended_dim ?? 0.25).toFixed(2))));
+
+      res.json({
+        ok: true,
+        plan: {
+          themeSummary: String(parsed.theme_summary || ''),
+          atmosphere: String(parsed.atmosphere || 'moody-cinematic'),
+          colorPalette: Array.isArray(parsed.color_palette)
+            ? parsed.color_palette.map((c) => String(c || '').trim()).filter((c) => /^#[0-9a-f]{3,8}$/i.test(c)).slice(0, 4)
+            : [],
+          searchQueries: queries,
+          recommendedBlur: recBlur,
+          recommendedDim: recDim,
+          rationale: String(parsed.rationale || ''),
+        },
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'AI background planning failed.';
+      res.status(502).json({ error: msg });
+    }
+  });
+
+  app.post('/api/ai/search-background', async (req, res) => {
+    try {
+      const query = typeof req.body?.query === 'string' ? req.body.query.trim().slice(0, 120) : '';
+      const rawProvider = typeof req.body?.provider === 'string' ? req.body.provider.trim().toLowerCase() : 'auto';
+      const useImage = Boolean(req.body?.useImage);
+      if (!query) {
+        res.status(400).json({ error: 'Search query is required.' });
+        return;
+      }
+
+      type StockCandidate = {
+        id: string;
+        provider: 'coverr' | 'pixabay' | 'unsplash' | 'wikimedia';
+        kind: 'video' | 'image';
+        title: string;
+        previewUrl: string;
+        downloadUrl: string;
+        width?: number;
+        height?: number;
+        durationSec?: number;
+        ext: string;
+      };
+
+      const candidates: StockCandidate[] = [];
+      const errors: string[] = [];
+      const coverrKey = (process.env.COVERR_API_KEY || '').trim();
+      const pixabayKey = (process.env.PIXABAY_API_KEY || '').trim();
+      const unsplashKey = (process.env.UNSPLASH_ACCESS_KEY || '').trim();
+
+      const wantProvider = (id: string) => rawProvider === 'auto' || rawProvider === id;
+
+      // 1. Coverr.co (videos + poster images)
+      if (wantProvider('coverr') && coverrKey) {
+        try {
+          const url = `https://api.coverr.co/videos?query=${encodeURIComponent(query)}&page_size=8&api_key=${encodeURIComponent(coverrKey)}`;
+          let resp = await fetch(url, {
+            headers: {
+              Accept: 'application/json',
+              Authorization: `Bearer ${coverrKey}`,
+              'User-Agent': 'ASS-EQ-Studio/5.0',
+            },
+            signal: AbortSignal.timeout(15000),
+          });
+          if (resp.status === 401 || resp.status === 403) {
+            resp = await fetch(url, {
+              headers: { Accept: 'application/json', 'User-Agent': 'ASS-EQ-Studio/5.0' },
+              signal: AbortSignal.timeout(15000),
+            });
+          }
+          if (!resp.ok) {
+            errors.push(`Coverr HTTP ${resp.status}`);
+          } else {
+            const data = (await resp.json()) as {
+              hits?: Array<{
+                id?: string | number;
+                title?: string;
+                description?: string;
+                thumbnail?: string;
+                poster?: string;
+                duration?: number;
+                max_width?: number;
+                max_height?: number;
+                urls?: { mp4_download?: string; mp4?: string; mp4_preview?: string };
+              }>;
+            };
+            for (const hit of data.hits ?? []) {
+              const poster = hit.poster || hit.thumbnail || '';
+              if (useImage) {
+                if (poster) {
+                  candidates.push({
+                    id: `coverr-img-${hit.id ?? candidates.length}`,
+                    provider: 'coverr',
+                    kind: 'image',
+                    title: String(hit.title || hit.description || query),
+                    previewUrl: poster,
+                    downloadUrl: poster,
+                    width: hit.max_width,
+                    height: hit.max_height,
+                    ext: '.jpg',
+                  });
+                }
+              } else {
+                const dl = hit.urls?.mp4_download || hit.urls?.mp4 || hit.urls?.mp4_preview || '';
+                if (dl) {
+                  candidates.push({
+                    id: `coverr-vid-${hit.id ?? candidates.length}`,
+                    provider: 'coverr',
+                    kind: 'video',
+                    title: String(hit.title || hit.description || query),
+                    previewUrl: poster || dl,
+                    downloadUrl: dl,
+                    width: hit.max_width,
+                    height: hit.max_height,
+                    durationSec: typeof hit.duration === 'number' ? hit.duration : undefined,
+                    ext: '.mp4',
+                  });
+                }
+              }
+            }
+          }
+        } catch (err) {
+          errors.push(`Coverr: ${err instanceof Error ? err.message : 'failed'}`);
+        }
+      } else if (rawProvider === 'coverr' && !coverrKey) {
+        errors.push('COVERR_API_KEY is not set on the server.');
+      }
+
+      // 2. Pixabay (videos & vertical photos)
+      if (wantProvider('pixabay') && pixabayKey) {
+        try {
+          const url = useImage
+            ? `https://pixabay.com/api/?key=${encodeURIComponent(pixabayKey)}&q=${encodeURIComponent(query)}&image_type=photo&orientation=vertical&per_page=8&safesearch=true`
+            : `https://pixabay.com/api/videos/?key=${encodeURIComponent(pixabayKey)}&q=${encodeURIComponent(query)}&per_page=8&safesearch=true`;
+          const resp = await fetch(url, { signal: AbortSignal.timeout(15000) });
+          if (!resp.ok) {
+            errors.push(`Pixabay HTTP ${resp.status}`);
+          } else {
+            const data = (await resp.json()) as {
+              hits?: Array<{
+                id?: number;
+                tags?: string;
+                duration?: number;
+                largeImageURL?: string;
+                webformatURL?: string;
+                previewURL?: string;
+                imageWidth?: number;
+                imageHeight?: number;
+                videos?: {
+                  large?: { url?: string; width?: number; height?: number };
+                  medium?: { url?: string; width?: number; height?: number };
+                  small?: { url?: string; width?: number; height?: number };
+                };
+              }>;
+            };
+            for (const hit of data.hits ?? []) {
+              if (useImage) {
+                const dl = hit.largeImageURL || hit.webformatURL || '';
+                if (dl) {
+                  candidates.push({
+                    id: `pixabay-img-${hit.id ?? candidates.length}`,
+                    provider: 'pixabay',
+                    kind: 'image',
+                    title: String(hit.tags || query),
+                    previewUrl: hit.webformatURL || hit.previewURL || dl,
+                    downloadUrl: dl,
+                    width: hit.imageWidth,
+                    height: hit.imageHeight,
+                    ext: '.jpg',
+                  });
+                }
+              } else {
+                const pick = hit.videos?.large?.url
+                  ? hit.videos.large
+                  : hit.videos?.medium?.url
+                    ? hit.videos.medium
+                    : hit.videos?.small;
+                if (pick?.url) {
+                  candidates.push({
+                    id: `pixabay-vid-${hit.id ?? candidates.length}`,
+                    provider: 'pixabay',
+                    kind: 'video',
+                    title: String(hit.tags || query),
+                    previewUrl: pick.url,
+                    downloadUrl: pick.url,
+                    width: pick.width,
+                    height: pick.height,
+                    durationSec: typeof hit.duration === 'number' ? hit.duration : undefined,
+                    ext: '.mp4',
+                  });
+                }
+              }
+            }
+          }
+        } catch (err) {
+          errors.push(`Pixabay: ${err instanceof Error ? err.message : 'failed'}`);
+        }
+      } else if (rawProvider === 'pixabay' && !pixabayKey) {
+        errors.push('PIXABAY_API_KEY is not set on the server.');
+      }
+
+      // 3. Unsplash (images only)
+      if (wantProvider('unsplash') && useImage && unsplashKey) {
+        try {
+          const url = `https://api.unsplash.com/search/photos?query=${encodeURIComponent(query)}&orientation=portrait&per_page=8`;
+          const resp = await fetch(url, {
+            headers: {
+              Authorization: `Client-ID ${unsplashKey}`,
+              'User-Agent': 'ASS-EQ-Studio/5.0',
+            },
+            signal: AbortSignal.timeout(15000),
+          });
+          if (!resp.ok) {
+            errors.push(`Unsplash HTTP ${resp.status}`);
+          } else {
+            const data = (await resp.json()) as {
+              results?: Array<{
+                id?: string;
+                alt_description?: string;
+                description?: string;
+                width?: number;
+                height?: number;
+                urls?: { regular?: string; small?: string; full?: string };
+              }>;
+            };
+            for (const item of data.results ?? []) {
+              const dl = item.urls?.regular || item.urls?.full || '';
+              if (dl) {
+                candidates.push({
+                  id: `unsplash-img-${item.id ?? candidates.length}`,
+                  provider: 'unsplash',
+                  kind: 'image',
+                  title: String(item.alt_description || item.description || query),
+                  previewUrl: item.urls?.small || dl,
+                  downloadUrl: dl,
+                  width: item.width,
+                  height: item.height,
+                  ext: '.jpg',
+                });
+              }
+            }
+          }
+        } catch (err) {
+          errors.push(`Unsplash: ${err instanceof Error ? err.message : 'failed'}`);
+        }
+      } else if (rawProvider === 'unsplash' && !unsplashKey) {
+        errors.push('UNSPLASH_ACCESS_KEY is not set on the server.');
+      }
+
+      // 4. Wikimedia Commons (no-key image fallback)
+      if ((rawProvider === 'wikimedia' || (rawProvider === 'auto' && useImage && candidates.length === 0)) && useImage) {
+        try {
+          const url = `https://commons.wikimedia.org/w/api.php?action=query&generator=search&gsrnamespace=6&gsrsearch=${encodeURIComponent(`${query} filetype:bitmap`)}&gsrlimit=8&prop=imageinfo&iiprop=url|size&iiurlwidth=1280&format=json`;
+          const resp = await fetch(url, {
+            headers: { 'User-Agent': 'ASS-EQ-Studio/5.0' },
+            signal: AbortSignal.timeout(15000),
+          });
+          if (resp.ok) {
+            const data = (await resp.json()) as {
+              query?: {
+                pages?: Record<
+                  string,
+                  {
+                    pageid?: number;
+                    title?: string;
+                    imageinfo?: Array<{ thumburl?: string; url?: string; width?: number; height?: number }>;
+                  }
+                >;
+              };
+            };
+            for (const pg of Object.values(data.query?.pages ?? {})) {
+              const info = pg.imageinfo?.[0];
+              const dl = info?.thumburl || info?.url || '';
+              if (dl && (info?.width ?? 0) >= 600 && (info?.height ?? 0) >= 600) {
+                const rawExt = path.extname(new URL(dl).pathname).toLowerCase();
+                const ext = ['.jpg', '.jpeg', '.png', '.webp'].includes(rawExt) ? rawExt : '.jpg';
+                candidates.push({
+                  id: `wikimedia-img-${pg.pageid ?? candidates.length}`,
+                  provider: 'wikimedia',
+                  kind: 'image',
+                  title: String(pg.title || query).replace(/^File:/i, ''),
+                  previewUrl: dl,
+                  downloadUrl: dl,
+                  width: info?.width,
+                  height: info?.height,
+                  ext,
+                });
+              }
+            }
+          }
+        } catch (err) {
+          errors.push(`Wikimedia: ${err instanceof Error ? err.message : 'failed'}`);
+        }
+      }
+
+      res.json({
+        ok: true,
+        query,
+        provider: rawProvider,
+        useImage,
+        candidates,
+        warnings: errors,
+      });
+    } catch (err) {
+      res.status(502).json({ error: err instanceof Error ? err.message : 'Stock background search failed.' });
+    }
+  });
+
+  app.post('/api/ai/download-background', async (req, res) => {
+    let tempDownloadPath: string | null = null;
+    try {
+      const rawUrl = typeof req.body?.url === 'string' ? req.body.url.trim() : '';
+      const rawTitle = typeof req.body?.title === 'string' ? req.body.title.trim() : 'ai_background';
+      const rawExt = typeof req.body?.ext === 'string' ? req.body.ext.trim().toLowerCase() : '';
+      const allowedExts = ['.mp4', '.mov', '.webm', '.jpg', '.jpeg', '.png', '.webp'];
+      if (!rawUrl) {
+        res.status(400).json({ error: 'Missing stock media URL.' });
+        return;
+      }
+
+      await assertSafeExternalUrl(rawUrl);
+      const upstream = await fetchExternalWithSafeRedirects(rawUrl);
+      if (!upstream.ok || !upstream.body) {
+        throw new Error(`Download failed (HTTP ${upstream.status}).`);
+      }
+
+      const ct = (upstream.headers.get('content-type') || '').toLowerCase();
+      let ext = allowedExts.includes(rawExt) ? rawExt : '';
+      if (!ext) {
+        if (ct.includes('video/webm')) ext = '.webm';
+        else if (ct.includes('video/')) ext = '.mp4';
+        else if (ct.includes('image/png')) ext = '.png';
+        else if (ct.includes('image/webp')) ext = '.webp';
+        else ext = '.jpg';
+      }
+
+      const safeStem = rawTitle
+        .toLowerCase()
+        .replace(/[^a-z0-9_-]+/g, '_')
+        .replace(/^_+|_+$/g, '')
+        .slice(0, 40) || 'ai_bg';
+      const safeName = `ai_bg_${safeStem}_${Date.now().toString(36)}${ext}`;
+      const targetPath = path.resolve(EXTRACTED_DIR, safeName);
+      if (!targetPath.startsWith(EXTRACTED_DIR + path.sep)) {
+        throw new Error('Invalid destination path.');
+      }
+
+      tempDownloadPath = safeTempPath(ext);
+      const arrBuf = await upstream.arrayBuffer();
+      const maxBytes = 100 * 1024 * 1024;
+      if (arrBuf.byteLength === 0) throw new Error('Downloaded file is empty.');
+      if (arrBuf.byteLength > maxBytes) throw new Error('Stock media exceeds 100 MB limit.');
+      await fsp.writeFile(tempDownloadPath, Buffer.from(arrBuf));
+      await fsp.copyFile(tempDownloadPath, targetPath);
+
+      const isVideo = ['.mp4', '.mov', '.webm'].includes(ext);
+      const resolvedMime = isVideo
+        ? ext === '.webm'
+          ? 'video/webm'
+          : 'video/mp4'
+        : ext === '.png'
+          ? 'image/png'
+          : ext === '.webp'
+            ? 'image/webp'
+            : 'image/jpeg';
+
+      res.json({
+        ok: true,
+        filename: safeName,
+        savedPath: `temp_audio/${safeName}`,
+        mime: resolvedMime,
+        kind: isVideo ? 'video' : 'image',
+        sizeBytes: arrBuf.byteLength,
+        streamUrl: `/api/temp-audio/${encodeURIComponent(safeName)}`,
+      });
+    } catch (err) {
+      res.status(422).json({
+        error: err instanceof Error ? err.message : 'Failed to download stock background.',
+      });
+    } finally {
+      await unlinkSafe(tempDownloadPath);
+    }
+  });
+
+  // ── Update #6: Async Face-Track JSON Builder (fast keyframe scan + gemini-3.5-flash-lite + live polling) ──
+  // NOTE: POST /api/generate-srt-gemini (model: 'gemini-helium') above remains 100% UNTOUCHED.
+  interface FaceTrackJobResult {
+    ok: true;
+    filename: string;
+    savedPath: string;
+    sceneCount: number;
+    usedSpeakerRef: boolean;
+    engineUsed: string;
+    jsonText: string;
+    data: Record<string, unknown>;
+  }
+  interface FaceTrackJob {
+    id: string;
+    status: 'running' | 'done' | 'error';
+    stage: string;
+    percent: number;
+    logs: string[];
+    createdAt: number;
+    updatedAt: number;
+    result?: FaceTrackJobResult;
+    error?: string;
+  }
+  const faceTrackJobs = new Map<string, FaceTrackJob>();
+  const pushJobLog = (job: FaceTrackJob | null, stage: string, percent: number, line?: string) => {
+    if (!job) return;
+    const stamp = new Date().toISOString().slice(11, 19);
+    job.stage = stage;
+    job.percent = Math.max(job.percent, Math.min(100, Math.round(percent)));
+    job.updatedAt = Date.now();
+    if (line) {
+      job.logs.push(`[${stamp}] ${line}`);
+      if (job.logs.length > 60) job.logs.splice(0, job.logs.length - 60);
+    }
+    console.log(`[FACE-TRACK ${job.id.slice(0, 6)}] ${job.percent}% ${line || stage}`);
+  };
+  const cleanupOldFaceJobs = () => {
+    const cutoff = Date.now() - 20 * 60 * 1000;
+    for (const [k, v] of faceTrackJobs) {
+      if (v.updatedAt < cutoff) faceTrackJobs.delete(k);
+    }
+  };
+
+  const resolveServerVideoPath = (
+    uploadedPath: string | undefined,
+    uploadedName: string,
+    rawSavedPath: string,
+    rawFilename: string,
+    rawProjectId: string,
+  ): { videoPath: string | null; originalName: string } => {
+    if (uploadedPath && fs.existsSync(uploadedPath)) {
+      return { videoPath: uploadedPath, originalName: uploadedName || path.basename(uploadedPath) };
+    }
+    if (rawSavedPath) {
+      const cleanRel = rawSavedPath.replace(/\\/g, '/').replace(/^\/+/, '');
+      if (cleanRel.startsWith('temp_projects/')) {
+        const parts = cleanRel.split('/');
+        if (parts.length >= 3) {
+          const pDir = path.resolve(PROJECTS_DIR, path.basename(parts[1]));
+          const cand = path.resolve(pDir, path.basename(parts.slice(2).join('/')));
+          if (cand.startsWith(PROJECTS_DIR + path.sep) && fs.existsSync(cand)) {
+            return { videoPath: cand, originalName: path.basename(cand) };
+          }
+        }
+      } else {
+        const cand = path.resolve(EXTRACTED_DIR, path.basename(cleanRel));
+        if (cand.startsWith(EXTRACTED_DIR + path.sep) && fs.existsSync(cand)) {
+          return { videoPath: cand, originalName: path.basename(cand) };
+        }
+      }
+    }
+    if (rawFilename) {
+      const rawBase = path.basename(rawFilename);
+      const safeBase = rawBase.replace(/[^a-zA-Z0-9_.\- ]+/g, '_').replace(/\s+/g, '_');
+      for (const nameCand of [safeBase, rawBase]) {
+        if (rawProjectId) {
+          const pDir = path.resolve(PROJECTS_DIR, path.basename(rawProjectId));
+          const pCand = path.resolve(pDir, nameCand);
+          if (pCand.startsWith(PROJECTS_DIR + path.sep) && fs.existsSync(pCand)) {
+            return { videoPath: pCand, originalName: nameCand };
+          }
+        }
+        const eCand = path.resolve(EXTRACTED_DIR, nameCand);
+        if (eCand.startsWith(EXTRACTED_DIR + path.sep) && fs.existsSync(eCand)) {
+          return { videoPath: eCand, originalName: nameCand };
+        }
+      }
+    }
+    return { videoPath: null, originalName: '' };
+  };
+
+  async function runFaceTrackBuild(
+    opts: {
+      videoPath: string;
+      originalName: string;
+      rawProjectId: string;
+      engineReq: string;
+      sceneThr: number;
+      targetFh: number;
+      minZoom: number;
+      maxZoom: number;
+      sampleOffsetX: number;
+      sampleOffsetY: number;
+      sampleZoom: number;
+      sampleHeadroomBias: number;
+      speakerRefTimeSec: number;
+      speakerRefDataUrl: string;
+      cleanupUploadedPath?: string;
+    },
+    job: FaceTrackJob | null,
+  ): Promise<FaceTrackJobResult> {
+    const tempFiles: string[] = [];
+    const {
+      videoPath,
+      originalName,
+      rawProjectId,
+      engineReq,
+      sceneThr,
+      targetFh,
+      minZoom,
+      maxZoom,
+      sampleOffsetX,
+      sampleOffsetY,
+      sampleZoom,
+      sampleHeadroomBias,
+      speakerRefTimeSec,
+      speakerRefDataUrl,
+    } = opts;
+    try {
+      if (engineReq === 'python') {
+        pushJobLog(
+          job,
+          'Starting Studio Vision tracker (OpenCV unavailable on server)…',
+          8,
+          'Python OpenCV (cv2) is not installed on this Studio server — using fast FFmpeg scene scan + Vision AI to build the exact same JSON (Colab/Windows uses OpenCV when selected).',
+        );
+      } else {
+        pushJobLog(job, 'Probing video metadata…', 8, `Analyzing "${originalName}" (${engineReq} engine)`);
+      }
+
+      // 1. Probe duration & dimensions
+      let durSec = 0;
+      let srcW = 1920;
+      let srcH = 1080;
+      const probe = await runCommand(
+        'ffprobe',
+        [
+          '-v', 'error',
+          '-select_streams', 'v:0',
+          '-show_entries', 'stream=width,height:format=duration',
+          '-of', 'json',
+          videoPath,
+        ],
+        15000,
+      );
+      if (probe.code === 0) {
+        try {
+          const pd = JSON.parse(probe.stdout) as {
+            streams?: Array<{ width?: number; height?: number }>;
+            format?: { duration?: string };
+          };
+          srcW = Number(pd.streams?.[0]?.width) || srcW;
+          srcH = Number(pd.streams?.[0]?.height) || srcH;
+          durSec = Number(pd.format?.duration) || durSec;
+        } catch {
+          // keep defaults
+        }
+      }
+      if (!Number.isFinite(durSec) || durSec <= 0) durSec = 10;
+      pushJobLog(job, 'Scanning scene cuts (fast keyframe pass)…', 18, `Video probed: ${srcW}x${srcH}, ${durSec.toFixed(1)}s`);
+
+      // 2. Fast keyframe + 320p scene cut detection (~3x faster than full-res decode)
+      const scanT0 = Date.now();
+      const cuts: number[] = [0];
+      const sceneScan = await runCommand(
+        'ffmpeg',
+        [
+          '-hide_banner',
+          '-skip_frame', 'nokey',
+          '-i', videoPath,
+          '-filter:v', `scale=320:-2,select='gt(scene,${sceneThr.toFixed(2)})',showinfo`,
+          '-f', 'null',
+          '-',
+        ],
+        45000,
+      );
+      const ptsMatches = sceneScan.stderr.matchAll(/pts_time:([0-9.]+)/g);
+      for (const m of ptsMatches) {
+        const t = Number(m[1]);
+        if (Number.isFinite(t) && t > 0.35 && t < durSec - 0.35 && t - cuts[cuts.length - 1] >= 0.8) {
+          cuts.push(Number(t.toFixed(3)));
+        }
+      }
+      let scenes: Array<[number, number]> = [];
+      for (let i = 0; i < cuts.length; i++) {
+        const st = cuts[i];
+        const en = i + 1 < cuts.length ? cuts[i + 1] : Number(durSec.toFixed(3));
+        if (en - st >= 0.25) scenes.push([st, en]);
+      }
+      if (scenes.length === 1 && durSec > 10) {
+        const segLen = Math.max(4, Math.min(8, durSec / 6));
+        scenes = [];
+        for (let t = 0; t < durSec - 0.25; t += segLen) {
+          scenes.push([Number(t.toFixed(3)), Number(Math.min(durSec, t + segLen).toFixed(3))]);
+        }
+      }
+      if (scenes.length > 24) {
+        const step = scenes.length / 24;
+        const sampled: Array<[number, number]> = [];
+        for (let i = 0; i < 24; i++) sampled.push(scenes[Math.floor(i * step)]);
+        scenes = sampled;
+      }
+      pushJobLog(
+        job,
+        `Found ${scenes.length} scene(s) — preparing speaker reference…`,
+        32,
+        `Scene scan finished in ${((Date.now() - scanT0) / 1000).toFixed(1)}s -> ${scenes.length} scene(s)`,
+      );
+
+      // 3. Prepare optional speaker reference image (browser-snapped JPEG preferred, else FFmpeg frame at speakerRefTimeSec)
+      let refBase64: string | null = null;
+      let refMime = 'image/jpeg';
+      if (speakerRefDataUrl.startsWith('data:image/')) {
+        const m = speakerRefDataUrl.match(/^data:(image\/[a-zA-Z0-9+.-]+);base64,(.+)$/);
+        if (m) {
+          refMime = m[1];
+          refBase64 = m[2];
+          pushJobLog(job, 'Loaded snapped speaker reference image', 38, 'Using snapped browser speaker reference image.');
+        }
+      } else if (Number.isFinite(speakerRefTimeSec) && speakerRefTimeSec >= 0 && speakerRefTimeSec <= durSec) {
+        const refTmp = safeTempPath('.jpg');
+        tempFiles.push(refTmp);
+        const rr = await runCommand(
+          'ffmpeg',
+          [
+            '-y', '-hide_banner', '-loglevel', 'error',
+            '-ss', speakerRefTimeSec.toFixed(3),
+            '-i', videoPath,
+            '-frames:v', '1',
+            '-vf', "scale='min(640,iw)':-2",
+            '-q:v', '5',
+            refTmp,
+          ],
+          15000,
+        );
+        if (rr.code === 0 && fs.existsSync(refTmp)) {
+          refBase64 = (await fsp.readFile(refTmp)).toString('base64');
+          pushJobLog(job, 'Extracted speaker reference frame', 38, `Extracted reference frame at t=${speakerRefTimeSec.toFixed(2)}s`);
+        }
+      }
+
+      // 4. Extract mid-scene keyframes & send in fast batches to gemini-3.5-flash-lite (~1s/batch, helium fallback)
+      const results: Array<{
+        start: number;
+        end: number;
+        cx: number;
+        cy: number;
+        fw: number;
+        fh: number;
+        adaptiveZoom: number;
+        headroomBias: number;
+        note: string;
+      }> = [];
+
+      const batchSize = 6;
+      const totalBatches = Math.max(1, Math.ceil(scenes.length / batchSize));
+      let visionModelUsed = 'gemini-3.5-flash-lite';
+
+      for (let bStart = 0; bStart < scenes.length; bStart += batchSize) {
+        const batchNum = Math.floor(bStart / batchSize) + 1;
+        const batch = scenes.slice(bStart, bStart + batchSize);
+        const pctBase = 40 + ((batchNum - 1) / totalBatches) * 50;
+
+        const inputs: Array<
+          | { type: 'image'; data: string; mime_type: string }
+          | { type: 'text'; text: string }
+        > = [];
+
+        if (refBase64) {
+          inputs.push({ type: 'image', data: refBase64, mime_type: refMime });
+          inputs.push({
+            type: 'text',
+            text: 'REFERENCE SPEAKER IMAGE: Multiple people may appear below. Locate and track ONLY the face/head matching this reference speaker across every numbered scene image.',
+          });
+        }
+
+        const frameMeta: Array<{ localIdx: number; st: number; en: number; midT: number }> = [];
+        for (let i = 0; i < batch.length; i++) {
+          const [st, en] = batch[i];
+          const midT = (st + en) * 0.5;
+          const jpgTmp = safeTempPath('.jpg');
+          tempFiles.push(jpgTmp);
+          const fr = await runCommand(
+            'ffmpeg',
+            [
+              '-y', '-hide_banner', '-loglevel', 'error',
+              '-ss', midT.toFixed(3),
+              '-i', videoPath,
+              '-frames:v', '1',
+              '-vf', "scale='min(640,iw)':-2",
+              '-q:v', '5',
+              jpgTmp,
+            ],
+            15000,
+          );
+          if (fr.code !== 0 || !fs.existsSync(jpgTmp)) continue;
+          const b64 = (await fsp.readFile(jpgTmp)).toString('base64');
+          const localIdx = i + 1;
+          inputs.push({ type: 'image', data: b64, mime_type: 'image/jpeg' });
+          inputs.push({ type: 'text', text: `Scene image ${localIdx} (t=${midT.toFixed(2)}s)` });
+          frameMeta.push({ localIdx, st, en, midT });
+        }
+
+        if (frameMeta.length === 0) continue;
+
+        inputs.push({
+          type: 'text',
+          text:
+            (refBase64
+              ? 'For each numbered scene image above, return the tight HEAD/FACE bounding box ONLY (top of hair/forehead down to bottom of chin — do NOT include shoulders, chest, or torso) of the person matching the REFERENCE SPEAKER image. '
+              : 'For each numbered scene image above, return the tight HEAD/FACE bounding box ONLY (top of hair/forehead down to bottom of chin — do NOT include shoulders, chest, or torso) of the MAIN SPEAKER / SUBJECT FACE (largest or clearly speaking person holding a mic / facing camera). ') +
+            'Return normalized integer coordinates from 0 to 1000: ymin, xmin, ymax, xmax. Set found=false if no matching face is visible.',
+        });
+
+        pushJobLog(
+          job,
+          `Detecting faces (batch ${batchNum}/${totalBatches})…`,
+          pctBase + 10,
+          `Sending batch ${batchNum}/${totalBatches} (${frameMeta.length} frame(s)) to ${visionModelUsed}…`,
+        );
+
+        const aiT0 = Date.now();
+        let interaction;
+        try {
+          interaction = await geminiAi.interactions.create({
+            model: 'gemini-3.5-flash-lite',
+            system_instruction:
+              'You are a precision video face tracker. Return ONLY a JSON array matching the requested schema with tight face-only 0..1000 bounding boxes (hairline to chin, no shoulders/torso).',
+            input: inputs,
+            response_format: {
+              type: 'text',
+              mime_type: 'application/json',
+              schema: {
+                type: 'array',
+                items: {
+                  type: 'object',
+                  properties: {
+                    image_index: { type: 'number' },
+                    found: { type: 'boolean' },
+                    ymin: { type: 'number' },
+                    xmin: { type: 'number' },
+                    ymax: { type: 'number' },
+                    xmax: { type: 'number' },
+                  },
+                  required: ['image_index', 'found', 'ymin', 'xmin', 'ymax', 'xmax'],
+                },
+              },
+            },
+            store: false,
+          });
+        } catch (fastErr) {
+          pushJobLog(
+            job,
+            'Retrying batch with fallback vision model…',
+            pctBase + 15,
+            `gemini-3.5-flash-lite failed (${fastErr instanceof Error ? fastErr.message.slice(0, 80) : 'error'}); retrying with gemini-helium…`,
+          );
+          visionModelUsed = 'gemini-helium';
+          interaction = await geminiAi.interactions.create({
+            model: 'gemini-helium',
+            system_instruction:
+              'You are a precision video face tracker. Return ONLY a JSON array matching the requested schema with tight face-only 0..1000 bounding boxes (hairline to chin, no shoulders/torso).',
+            input: inputs,
+            response_format: {
+              type: 'text',
+              mime_type: 'application/json',
+              schema: {
+                type: 'array',
+                items: {
+                  type: 'object',
+                  properties: {
+                    image_index: { type: 'number' },
+                    found: { type: 'boolean' },
+                    ymin: { type: 'number' },
+                    xmin: { type: 'number' },
+                    ymax: { type: 'number' },
+                    xmax: { type: 'number' },
+                  },
+                  required: ['image_index', 'found', 'ymin', 'xmin', 'ymax', 'xmax'],
+                },
+              },
+            },
+            generation_config: { thinking_level: 'low' },
+            store: false,
+          });
+        }
+
+        const rawOut = (interaction.output_text ?? '[]').trim().replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '').trim();
+        const parsed = JSON.parse(rawOut) as Array<{
+          image_index?: number;
+          found?: boolean;
+          ymin?: number;
+          xmin?: number;
+          ymax?: number;
+          xmax?: number;
+        }>;
+        const byIdx = new Map<number, (typeof parsed)[number]>();
+        for (const it of Array.isArray(parsed) ? parsed : []) {
+          if (it && typeof it.image_index === 'number') byIdx.set(Math.round(it.image_index), it);
+        }
+
+        let batchFound = 0;
+        for (const fm of frameMeta) {
+          const it = byIdx.get(fm.localIdx);
+          if (!it || !it.found) continue;
+          const x1 = Math.max(0, Math.min(1, Number(it.xmin ?? 0) / 1000));
+          const y1 = Math.max(0, Math.min(1, Number(it.ymin ?? 0) / 1000));
+          const x2 = Math.max(x1 + 0.01, Math.min(1, Number(it.xmax ?? 0) / 1000));
+          const y2 = Math.max(y1 + 0.01, Math.min(1, Number(it.ymax ?? 0) / 1000));
+          const cx = (x1 + x2) * 0.5;
+          const cy = (y1 + y2) * 0.5;
+          const fw = x2 - x1;
+          const fh = y2 - y1;
+          const rawZoom = fh > 0.02 ? (targetFh / fh) * (sampleZoom > 1.01 ? sampleZoom * 0.85 : 1.0) : sampleZoom;
+          const az = Number(Math.max(minZoom, Math.min(maxZoom, rawZoom)).toFixed(2));
+          results.push({
+            start: fm.st,
+            end: fm.en,
+            cx: Number(cx.toFixed(4)),
+            cy: Number(cy.toFixed(4)),
+            fw: Number(fw.toFixed(4)),
+            fh: Number(fh.toFixed(4)),
+            adaptiveZoom: az,
+            headroomBias: Number(sampleHeadroomBias.toFixed(2)),
+            note: refBase64 ? `ref-matched scene ${bStart + fm.localIdx} (z=${az}x)` : `${visionModelUsed} scene ${bStart + fm.localIdx} (z=${az}x)`,
+          });
+          batchFound += 1;
+        }
+        pushJobLog(
+          job,
+          `Processed batch ${batchNum}/${totalBatches}`,
+          40 + (batchNum / totalBatches) * 52,
+          `Batch ${batchNum}/${totalBatches} done in ${((Date.now() - aiT0) / 1000).toFixed(1)}s — matched ${batchFound}/${frameMeta.length} scene(s).`,
+        );
+      }
+
+      if (results.length === 0) {
+        throw new Error(
+          'No matching speaker faces were detected across the video scenes. Try clearing the reference frame or lowering scene sensitivity.',
+        );
+      }
+
+      const stem =
+        path.basename(originalName || 'video', path.extname(originalName || ''))
+          .replace(/[^a-zA-Z0-9_-]+/g, '_')
+          .replace(/^_+|_+$/g, '') || 'video';
+      const jsonFilename = `${stem}.json`;
+      const payload: Record<string, unknown> = {
+        engine: refBase64 ? `${visionModelUsed}-ref-matched` : visionModelUsed,
+        requested_engine: engineReq,
+        source_video: originalName || 'video.mp4',
+        width: srcW,
+        height: srcH,
+        duration_sec: Number(durSec.toFixed(3)),
+        speaker_ref_time_sec: Number.isFinite(speakerRefTimeSec) && speakerRefTimeSec >= 0 ? Number(speakerRefTimeSec.toFixed(2)) : null,
+        sample_framing: {
+          offsetX: sampleOffsetX,
+          offsetY: sampleOffsetY,
+          zoom: sampleZoom,
+          headroomBias: sampleHeadroomBias,
+          targetFaceHeight: targetFh,
+        },
+        scenes: results,
+      };
+
+      const targetDir = rawProjectId
+        ? path.resolve(PROJECTS_DIR, path.basename(rawProjectId))
+        : EXTRACTED_DIR;
+      fs.mkdirSync(targetDir, { recursive: true });
+      const targetJsonPath = path.resolve(targetDir, jsonFilename);
+      const jsonText = JSON.stringify(payload, null, 2);
+      if (targetJsonPath.startsWith(targetDir + path.sep)) {
+        await fsp.writeFile(targetJsonPath, jsonText, 'utf8');
+      }
+      const relSaved = rawProjectId
+        ? `temp_projects/${path.basename(rawProjectId)}/${jsonFilename}`
+        : `temp_audio/${jsonFilename}`;
+
+      pushJobLog(job, `Saved ${jsonFilename}`, 100, `Saved ${results.length} scene(s) -> ${relSaved}`);
+      return {
+        ok: true,
+        filename: jsonFilename,
+        savedPath: relSaved,
+        sceneCount: results.length,
+        usedSpeakerRef: Boolean(refBase64),
+        engineUsed: refBase64 ? `${visionModelUsed}-ref-matched` : visionModelUsed,
+        jsonText,
+        data: payload,
+      };
+    } finally {
+      await unlinkSafe(opts.cleanupUploadedPath);
+      for (const tf of tempFiles) {
+        await unlinkSafe(tf);
+      }
+    }
+  }
+
+  app.get('/api/face-track/jobs/:jobId', (req, res) => {
+    cleanupOldFaceJobs();
+    const job = faceTrackJobs.get(req.params.jobId);
+    if (!job) {
+      res.status(404).json({ error: 'Face-track job not found or expired.' });
+      return;
+    }
+    res.json({
+      jobId: job.id,
+      status: job.status,
+      stage: job.stage,
+      percent: job.percent,
+      logs: job.logs,
+      result: job.result,
+      error: job.error,
+    });
+  });
+
+  app.post('/api/face-track/create-json', upload.single('media'), async (req, res) => {
+    const uploadedPath = req.file?.path;
+    const asyncMode = req.query.async === '1' || req.query.async === 'true';
+    try {
+      if (!process.env.GEMINI_API_KEY || !process.env.GEMINI_API_KEY.trim()) {
+        await unlinkSafe(uploadedPath);
+        res.status(503).json({
+          error: 'GEMINI_API_KEY is not configured on the server. Set it in Settings > Secrets.',
+        });
+        return;
+      }
+
+      const rawSavedPath = typeof req.body?.savedPath === 'string' ? req.body.savedPath.trim() : '';
+      const rawFilename = typeof req.body?.filename === 'string' ? req.body.filename.trim() : '';
+      const rawProjectId = typeof req.body?.projectId === 'string' ? req.body.projectId.trim() : '';
+      const engineReq = typeof req.body?.engine === 'string' ? req.body.engine.trim().toLowerCase() : 'gemini';
+
+      if (engineReq === 'json_only') {
+        await unlinkSafe(uploadedPath);
+        res.status(400).json({
+          error: 'Engine is set to "Existing JSON only". Switch engine to Gemini Vision or Python OpenCV, or click Load Existing JSON.',
+        });
+        return;
+      }
+
+      const resolved = resolveServerVideoPath(
+        uploadedPath,
+        req.file?.originalname || '',
+        rawSavedPath,
+        rawFilename,
+        rawProjectId,
+      );
+      if (!resolved.videoPath) {
+        await unlinkSafe(uploadedPath);
+        res.status(400).json({
+          error: 'Main video was not found on the server yet. Wait for video upload to finish or reload the video.',
+        });
+        return;
+      }
+
+      const sceneThr = Math.max(0.08, Math.min(0.85, Number(req.body?.sceneThreshold ?? 0.3) || 0.3));
+      const targetFh = Math.max(0.1, Math.min(0.7, Number(req.body?.targetFaceHeight ?? 0.32) || 0.32));
+      const minZoom = Math.max(1.0, Math.min(3.5, Number(req.body?.minZoom ?? 1.0) || 1.0));
+      const maxZoom = Math.max(minZoom, Math.min(5.0, Number(req.body?.maxZoom ?? 5.0) || 5.0));
+      const sampleOffsetX = Number(req.body?.sampleOffsetX ?? 0) || 0;
+      const sampleOffsetY = Number(req.body?.sampleOffsetY ?? 0) || 0;
+      const sampleZoom = Math.max(1.0, Math.min(5.0, Number(req.body?.sampleZoom ?? 1.0) || 1.0));
+      const sampleHeadroomBias = Math.max(0.15, Math.min(0.65, Number(req.body?.sampleHeadroomBias ?? 0.38) || 0.38));
+      const speakerRefTimeSecRaw = req.body?.speakerRefTimeSec;
+      const speakerRefTimeSec =
+        speakerRefTimeSecRaw !== null && speakerRefTimeSecRaw !== undefined && speakerRefTimeSecRaw !== ''
+          ? Number(speakerRefTimeSecRaw)
+          : NaN;
+      const speakerRefDataUrl = typeof req.body?.speakerRefDataUrl === 'string' ? req.body.speakerRefDataUrl.trim() : '';
+
+      const opts = {
+        videoPath: resolved.videoPath,
+        originalName: resolved.originalName,
+        rawProjectId,
+        engineReq,
+        sceneThr,
+        targetFh,
+        minZoom,
+        maxZoom,
+        sampleOffsetX,
+        sampleOffsetY,
+        sampleZoom,
+        sampleHeadroomBias,
+        speakerRefTimeSec,
+        speakerRefDataUrl,
+        cleanupUploadedPath: uploadedPath,
+      };
+
+      if (asyncMode) {
+        cleanupOldFaceJobs();
+        const jobId = crypto.randomUUID();
+        const job: FaceTrackJob = {
+          id: jobId,
+          status: 'running',
+          stage: 'Queued…',
+          percent: 3,
+          logs: [`[${new Date().toISOString().slice(11, 19)}] Job queued for "${resolved.originalName}"`],
+          createdAt: Date.now(),
+          updatedAt: Date.now(),
+        };
+        faceTrackJobs.set(jobId, job);
+        res.status(202).json({
+          jobId,
+          status: job.status,
+          stage: job.stage,
+          percent: job.percent,
+          logs: job.logs,
+        });
+        void runFaceTrackBuild(opts, job)
+          .then((result) => {
+            job.status = 'done';
+            job.result = result;
+            job.updatedAt = Date.now();
+          })
+          .catch((err) => {
+            const msg = err instanceof Error ? err.message : 'Face-track JSON generation failed.';
+            job.status = 'error';
+            job.error = msg;
+            pushJobLog(job, 'Failed', job.percent, `ERROR: ${msg}`);
+          });
+        return;
+      }
+
+      const result = await runFaceTrackBuild(opts, null);
+      res.json(result);
+    } catch (err) {
+      await unlinkSafe(uploadedPath);
+      res.status(502).json({
+        error: err instanceof Error ? err.message : 'Face-track JSON generation failed.',
+      });
     }
   });
 
