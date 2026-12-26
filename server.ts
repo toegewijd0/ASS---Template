@@ -844,6 +844,57 @@ async function startServer() {
     }
   });
 
+  // Universal standalone channel.ass presets bank (persisted forever inside ./styles/channel_presets.json)
+  const CHANNEL_PRESETS_PATH = path.resolve(STYLES_DIR, 'channel_presets.json');
+  const readChannelPresetsFile = async (): Promise<unknown[]> => {
+    try {
+      const raw = await fsp.readFile(CHANNEL_PRESETS_PATH, 'utf8');
+      const parsed = JSON.parse(raw);
+      return Array.isArray(parsed) ? parsed : [];
+    } catch {
+      return [];
+    }
+  };
+  app.get('/api/channel-presets', async (_req, res) => {
+    const presets = await readChannelPresetsFile();
+    res.json({ presets });
+  });
+  app.post('/api/channel-presets', async (req, res) => {
+    try {
+      const preset = req.body?.preset ?? req.body;
+      if (
+        !preset ||
+        typeof preset !== 'object' ||
+        typeof preset.id !== 'string' ||
+        !Array.isArray(preset.lines) ||
+        !Array.isArray(preset.styleLines)
+      ) {
+        res.status(400).json({ error: 'Invalid channel preset payload.' });
+        return;
+      }
+      const existing = (await readChannelPresetsFile()) as Array<{ id?: string }>;
+      const filtered = existing.filter((p) => p && p.id !== preset.id);
+      const next = [{ ...preset, isBuiltIn: false }, ...filtered];
+      await fsp.mkdir(STYLES_DIR, { recursive: true });
+      await fsp.writeFile(CHANNEL_PRESETS_PATH, JSON.stringify(next, null, 2), 'utf8');
+      res.json({ ok: true, presets: next });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Could not save channel preset.' });
+    }
+  });
+  app.delete('/api/channel-presets/:id', async (req, res) => {
+    try {
+      const targetId = String(req.params.id || '').trim();
+      const existing = (await readChannelPresetsFile()) as Array<{ id?: string }>;
+      const next = existing.filter((p) => p && p.id !== targetId);
+      await fsp.mkdir(STYLES_DIR, { recursive: true });
+      await fsp.writeFile(CHANNEL_PRESETS_PATH, JSON.stringify(next, null, 2), 'utf8');
+      res.json({ ok: true, presets: next });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Could not delete channel preset.' });
+    }
+  });
+
   // Auto-discover any .json file inside the active project temp folder (random choice if >1)
   app.get('/api/projects/:id/auto-json', async (req, res) => {
     try {

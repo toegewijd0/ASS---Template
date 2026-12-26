@@ -181,6 +181,8 @@ export function renderVhsBlueprintScene(params: {
   effectiveDuration: number;
   mode: 'preview' | 'overlay';
   subtitleDoc: ParsedPreviewSubtitleDoc | null;
+  previewMergedAss?: boolean;
+  mergedDoc?: ParsedPreviewSubtitleDoc | null;
 }) {
   const {
     ctx,
@@ -194,6 +196,8 @@ export function renderVhsBlueprintScene(params: {
     effectiveDuration,
     mode,
     subtitleDoc,
+    previewMergedAss = false,
+    mergedDoc = null,
   } = params;
   const { width, height } = tpl;
 
@@ -436,6 +440,12 @@ export function renderVhsBlueprintScene(params: {
   drawSprocketRow(ctx, width, borderH, 0, sprockets, borderColor);
   drawSprocketRow(ctx, width, borderH, height - borderH, sprockets, borderColor);
 
+  // When "Preview: merged.ass" switch is ON, render the exact merged.ass (EQ + channel.ass + subtitles)
+  if (mode === 'preview' && previewMergedAss && mergedDoc) {
+    drawAssSubtitlesAtTime(ctx, mergedDoc, currentTime, width, height);
+    return;
+  }
+
   // Optional live equalizer positioned with eqXOffset / eqY / eqScale
   if (tpl.showEqualizer) {
     ctx.save();
@@ -445,18 +455,32 @@ export function renderVhsBlueprintScene(params: {
     ctx.restore();
   }
 
+  // Optional live subtitles preview
+  if (mode === 'preview' && subtitleDoc) {
+    drawAssSubtitlesAtTime(ctx, subtitleDoc, currentTime, width, height);
+  }
 
-  // Watermark logo/handle centered inside bottom strip below footage window
-  // (overlay mode omits it: the handle ships as its own Dialogue line in the EQ .ass)
-  if (mode === 'preview' && tpl.showHandle && tpl.handleText.trim()) {
+  // Watermark logo/handle centered inside bottom strip (moving @far + handle rigidly as a group)
+  if (mode === 'preview' && tpl.showHandle && (tpl.handleText.trim() || (tpl.handleTopLine ?? '').trim())) {
+    const gx = Math.round(tpl.handleX ?? width / 2);
+    const gy = Math.round(tpl.handleY || height - borderH / 2);
+    const topLine = (tpl.handleTopLine ?? '@far').trim();
+    const mainLine = tpl.handleText.trim();
+    const hFs = Math.max(16, Math.round(borderH * 0.22));
+    const gap = Math.round(height * (56 / 1920));
     ctx.save();
     ctx.fillStyle = tpl.handleColor;
     ctx.globalAlpha = Math.max(0.4, tpl.handleOpacity);
-    const hFs = Math.max(16, Math.round(borderH * 0.22));
-    ctx.font = `600 ${hFs}px ${tpl.handleFont}`;
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
-    ctx.fillText(tpl.handleText.trim(), width / 2, height - borderH / 2);
+    if (topLine) {
+      ctx.font = `600 ${Math.max(13, Math.round(hFs * 0.82))}px ${tpl.handleFont}`;
+      ctx.fillText(topLine, gx, gy - gap);
+    }
+    if (mainLine) {
+      ctx.font = `600 ${hFs}px ${tpl.handleFont}`;
+      ctx.fillText(mainLine, gx, gy);
+    }
     ctx.restore();
   }
 }

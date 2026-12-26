@@ -122,12 +122,15 @@ export interface ShortsTemplateConfig {
   // Watermark / channel handle below EQ
   showHandle: boolean;
   handleText: string;
+  handleTopLine?: string;
+  handleX?: number;
   handleY: number;
   handleSize: number;
   handleSpacing: number; // letter-spacing px
   handleColor: string;
   handleOpacity: number; // 0.1..1
   handleFont: string;
+  channelPresetId?: string;
   // Separate encoding & caching controls for Style background render vs Main video render
   stylePreset: X264Preset;
   styleCrf: number; // 0..51 (default 30)
@@ -221,12 +224,15 @@ export const DEFAULT_SHORTS_TEMPLATE: ShortsTemplateConfig = {
   subtitleGuideY: 1296,
   showHandle: true,
   handleText: 'Masaf Fars',
+  handleTopLine: '@far',
+  handleX: 540,
   handleY: 1660,
   handleSize: 32,
   handleSpacing: 4,
   handleColor: '#EDE3CD',
   handleOpacity: 0.78,
   handleFont: 'Georgia, serif',
+  channelPresetId: 'builtin-default-channel',
   stylePreset: 'veryslow',
   styleCrf: 30,
   styleDurationSec: 0,

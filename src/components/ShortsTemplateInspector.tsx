@@ -29,6 +29,10 @@ import {
 import { generateBatchBgPrerenderScript } from '../utils/motionBatchPrerender';
 import type { SidebarSectionId, StylePresetStore } from '../utils/stylePresets';
 import type { SubtitleStyleTemplate } from '../utils/subtitles';
+import {
+  type ChannelAssPreset,
+  parseChannelAssPreset,
+} from '../utils/channelAss';
 
 export type InspectorSubTab = 'styles' | 'layout' | 'background' | 'audio' | 'subtitles' | 'face' | 'ai';
 
@@ -165,10 +169,17 @@ interface ShortsTemplateInspectorProps {
     recommendedBlur?: number;
     recommendedDim?: number;
   }) => Promise<void> | void;
+  // Standalone channel.ass presets & group controls
+  channelPresets?: ChannelAssPreset[];
+  activeChannelPreset?: ChannelAssPreset | null;
+  onSelectChannelPreset?: (presetId: string) => void;
+  onSaveChannelPreset?: (preset: ChannelAssPreset) => Promise<void> | void;
+  onDeleteChannelPreset?: (presetId: string) => Promise<void> | void;
+  onDownloadChannelAss?: () => void;
 }
 
 const SUB_TABS: Array<{ id: InspectorSubTab; label: string }> = [
-  { id: 'styles', label: 'Styles' },
+  { id: 'styles', label: 'Themes' },
   { id: 'layout', label: 'Layout' },
   { id: 'background', label: 'Bg' },
   { id: 'audio', label: 'Audio' },
@@ -275,8 +286,19 @@ export function ShortsTemplateInspector({
   rawFaceJsonText,
   onClearFaceTrack,
   onApplyAiBackground,
+  channelPresets = [],
+  activeChannelPreset = null,
+  onSelectChannelPreset,
+  onSaveChannelPreset,
+  onDeleteChannelPreset,
+  onDownloadChannelAss,
 }: ShortsTemplateInspectorProps) {
   const [subTab, setSubTab] = useState<InspectorSubTab>('layout');
+  const [showChannelPasteBox, setShowChannelPasteBox] = useState(false);
+  const [channelPasteName, setChannelPasteName] = useState('');
+  const [channelPasteAss, setChannelPasteAss] = useState('');
+  const [channelPasteError, setChannelPasteError] = useState<string | null>(null);
+  const [channelPasteStatus, setChannelPasteStatus] = useState<string | null>(null);
   // Update #5 AI tab state
   const [aiProviders, setAiProviders] = useState<
     Array<{
@@ -2139,7 +2161,7 @@ export function ShortsTemplateInspector({
           <div className="p-4">
             <div className="flex items-center justify-between gap-2">
               <label className="flex flex-1 cursor-pointer items-center justify-between text-xs font-semibold text-[#E6E9ED]">
-                <span>Channel handle below EQ</span>
+                <span>Channel watermark (channel.ass)</span>
                 <input type="checkbox" checked={template.showHandle} onChange={(e) => onChange({ showHandle: e.target.checked })} className="h-4 w-4 accent-[#E86A33]" />
               </label>
               <SectionDefaultButton onClick={() => onResetSection?.('handle')} />
@@ -2147,21 +2169,213 @@ export function ShortsTemplateInspector({
             {template.showHandle && (
               <div className="mt-3 space-y-3">
                 <div className="rounded border border-[#2E4D3B] bg-[#14231A] px-2.5 py-1.5 text-[10px] leading-relaxed text-[#9CE3B8]">
-                  The handle is written as its own dedicated line in the EQ .ass file
-                  (<span className="font-mono">Style: Channel</span> + one <span className="font-mono">Dialogue</span> event
-                  with <span className="font-mono">{'{\\pos(x,y)}'}</span> at {Math.round(template.width / 2)},{template.handleY}),
-                  spanning the full video duration — it is not baked into the overlay PNG anymore.
+                  Saved as its own standalone <span className="font-mono">channel.ass</span> file (never inside{' '}
+                  <span className="font-mono">eq.ass</span>) and merged into{' '}
+                  <span className="font-mono">merged_eq_and_subs.ass</span>. Moving Group X / Y relocates all lines
+                  together while preserving exact preset spacing.
                 </div>
+
+                {/* Preset selector */}
+                <div className="space-y-1">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[11px] text-[#9AA2AE]">Channel preset</span>
+                    {onDownloadChannelAss && (
+                      <button
+                        type="button"
+                        onClick={onDownloadChannelAss}
+                        className="inline-flex items-center gap-1 rounded border border-[#2F353F] bg-[#1A1E24] px-1.5 py-0.5 text-[10px] text-[#CBD2DC] hover:bg-[#242A32]"
+                      >
+                        <Download className="h-2.5 w-2.5" aria-hidden="true" />
+                        <span>channel.ass</span>
+                      </button>
+                    )}
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    <select
+                      aria-label="Channel preset"
+                      value={activeChannelPreset?.id || template.channelPresetId || 'builtin-default-channel'}
+                      onChange={(e) => onSelectChannelPreset?.(e.target.value)}
+                      className="h-8 min-w-0 flex-1 rounded-md border border-[#2F353F] bg-[#111315] px-2 text-xs text-[#E6E9ED] focus:border-[#E86A33] focus:outline-none"
+                    >
+                      {channelPresets.map((pr) => (
+                        <option key={pr.id} value={pr.id}>
+                          {pr.name} ({pr.lines.length} ln)
+                        </option>
+                      ))}
+                    </select>
+                    {activeChannelPreset && !activeChannelPreset.isBuiltIn && onDeleteChannelPreset && (
+                      <button
+                        type="button"
+                        title="Delete custom channel preset"
+                        onClick={() => void onDeleteChannelPreset(activeChannelPreset.id)}
+                        className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-md border border-[#6E2D2C] bg-[#2B1718] text-[#F4A6A3] hover:bg-[#3A1D1E]"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                      </button>
+                    )}
+                  </div>
+                </div>
+
                 <label className="block text-xs text-[#9AA2AE]">
-                  <span className="mb-1 block">Channel / handle text</span>
-                  <input type="text" value={template.handleText} onChange={(e) => onChange({ handleText: e.target.value })} placeholder="Masaf Fars" className="h-8 w-full rounded-md border border-[#2F353F] bg-[#111315] px-2.5 text-xs text-[#E6E9ED] focus:border-[#E86A33] focus:outline-none" />
+                  <span className="mb-1 block">Top line (above handle)</span>
+                  <input
+                    type="text"
+                    value={template.handleTopLine ?? '@far'}
+                    onChange={(e) => onChange({ handleTopLine: e.target.value })}
+                    placeholder="@far"
+                    className="h-8 w-full rounded-md border border-[#2F353F] bg-[#111315] px-2.5 text-xs text-[#E6E9ED] focus:border-[#E86A33] focus:outline-none"
+                  />
                 </label>
-                <SliderRow id="tpl-handle-y" label="Handle Y" value={template.handleY} min={Math.round(template.height * 0.5)} max={Math.round(template.height * 0.96)} step={4} display={`${template.handleY} px`} onChange={(v) => onChange({ handleY: v })} />
-                <SliderRow id="tpl-handle-size" label="Handle size" value={template.handleSize} min={18} max={64} step={2} display={`${template.handleSize} px`} onChange={(v) => onChange({ handleSize: v })} />
-                <SliderRow id="tpl-handle-space" label="Letter spacing" value={template.handleSpacing} min={0} max={16} step={1} display={`${template.handleSpacing} px`} onChange={(v) => onChange({ handleSpacing: v })} />
+
+                <label className="block text-xs text-[#9AA2AE]">
+                  <span className="mb-1 block">Main channel / handle text</span>
+                  <input
+                    type="text"
+                    value={template.handleText}
+                    onChange={(e) => onChange({ handleText: e.target.value })}
+                    placeholder="Masaf Fars"
+                    className="h-8 w-full rounded-md border border-[#2F353F] bg-[#111315] px-2.5 text-xs text-[#E6E9ED] focus:border-[#E86A33] focus:outline-none"
+                  />
+                </label>
+
+                <label className="block text-xs text-[#9AA2AE]">
+                  <span className="mb-1 block">Channel font family</span>
+                  <input
+                    type="text"
+                    list="channel-font-suggestions"
+                    value={template.handleFont}
+                    onChange={(e) => onChange({ handleFont: e.target.value })}
+                    placeholder="Georgia"
+                    className="h-8 w-full rounded-md border border-[#2F353F] bg-[#111315] px-2.5 text-xs text-[#E6E9ED] focus:border-[#E86A33] focus:outline-none"
+                  />
+                  <datalist id="channel-font-suggestions">
+                    <option value="Georgia" />
+                    <option value="Arial" />
+                    <option value="Vazirmatn" />
+                    <option value="IRANSansX" />
+                    <option value="Noto Naskh Arabic" />
+                    {customFonts.map((f) => (
+                      <option key={f.filename} value={f.family} />
+                    ))}
+                  </datalist>
+                </label>
+
+                <SliderRow
+                  id="tpl-handle-x"
+                  label="Group X"
+                  value={template.handleX ?? Math.round(template.width / 2)}
+                  min={Math.round(template.width * 0.05)}
+                  max={Math.round(template.width * 0.95)}
+                  step={4}
+                  display={`${Math.round(template.handleX ?? template.width / 2)} px`}
+                  onChange={(v) => onChange({ handleX: v })}
+                />
+                <SliderRow
+                  id="tpl-handle-y"
+                  label="Group Y"
+                  value={template.handleY}
+                  min={Math.round(template.height * 0.08)}
+                  max={Math.round(template.height * 0.96)}
+                  step={4}
+                  display={`${template.handleY} px`}
+                  onChange={(v) => onChange({ handleY: v })}
+                />
+                <SliderRow
+                  id="tpl-handle-size"
+                  label="Handle size"
+                  value={template.handleSize}
+                  min={18}
+                  max={64}
+                  step={2}
+                  display={`${template.handleSize} px`}
+                  onChange={(v) => onChange({ handleSize: v })}
+                />
+                <SliderRow
+                  id="tpl-handle-space"
+                  label="Letter spacing"
+                  value={template.handleSpacing}
+                  min={0}
+                  max={16}
+                  step={1}
+                  display={`${template.handleSpacing} px`}
+                  onChange={(v) => onChange({ handleSpacing: v })}
+                />
                 <div className="flex items-center justify-between gap-2">
                   <label htmlFor="tpl-handle-color" className="text-xs text-[#9AA2AE]">Handle color</label>
                   <input id="tpl-handle-color" type="color" value={template.handleColor} onChange={(e) => onChange({ handleColor: e.target.value })} className="h-7 w-9 cursor-pointer rounded border border-[#2F353F] bg-[#111315] p-0.5" />
+                </div>
+
+                {/* Paste complete .ass script to learn styles & relative line positions */}
+                <div className="rounded-md border border-[#2A3038] bg-[#14171B] p-2.5">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowChannelPasteBox((prev) => !prev);
+                      setChannelPasteError(null);
+                      setChannelPasteStatus(null);
+                    }}
+                    className="flex w-full items-center justify-between text-[11px] font-semibold text-[#E6E9ED]"
+                  >
+                    <span>Paste complete .ass script (learn preset)</span>
+                    {showChannelPasteBox ? (
+                      <ChevronDown className="h-3.5 w-3.5 text-[#8B939E]" aria-hidden="true" />
+                    ) : (
+                      <ChevronRight className="h-3.5 w-3.5 text-[#8B939E]" aria-hidden="true" />
+                    )}
+                  </button>
+                  {showChannelPasteBox && (
+                    <div className="mt-2.5 space-y-2">
+                      <input
+                        type="text"
+                        value={channelPasteName}
+                        onChange={(e) => setChannelPasteName(e.target.value)}
+                        placeholder="Preset name (e.g. Heyat Stacked)"
+                        className="h-8 w-full rounded border border-[#2F353F] bg-[#111315] px-2 text-xs text-[#E6E9ED] focus:border-[#E86A33] focus:outline-none"
+                      />
+                      <textarea
+                        rows={6}
+                        value={channelPasteAss}
+                        onChange={(e) => {
+                          setChannelPasteAss(e.target.value);
+                          setChannelPasteError(null);
+                        }}
+                        placeholder={'[Script Info]\nPlayResX: 1080\nPlayResY: 1920\n\n[V4+ Styles]\nStyle: ...\n\n[Events]\nDialogue: 5,0:00:00.00,0:00:10.00,...{\\pos(540,1604)}@far\nDialogue: 5,0:00:00.00,0:00:10.00,...{\\pos(540,1660)}Masaf Fars'}
+                        className="w-full rounded border border-[#2F353F] bg-[#111315] p-2 font-mono text-[10px] leading-relaxed text-[#C9D1DC] focus:border-[#E86A33] focus:outline-none"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setChannelPasteError(null);
+                          setChannelPasteStatus(null);
+                          try {
+                            const parsed = parseChannelAssPreset(channelPasteAss, channelPasteName);
+                            void onSaveChannelPreset?.(parsed);
+                            setChannelPasteStatus(
+                              `Saved "${parsed.name}" (${parsed.lines.length} line${parsed.lines.length > 1 ? 's' : ''}, font: ${parsed.defaultFont}).`,
+                            );
+                            setChannelPasteName('');
+                            setChannelPasteAss('');
+                          } catch (err) {
+                            setChannelPasteError(err instanceof Error ? err.message : 'Invalid .ass script.');
+                          }
+                        }}
+                        className="inline-flex h-8 w-full items-center justify-center gap-1.5 rounded bg-[#E86A33] px-3 text-xs font-semibold text-[#111315] hover:bg-[#F07A46]"
+                      >
+                        <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+                        <span>Learn &amp; Save Preset</span>
+                      </button>
+                      {channelPasteError && (
+                        <div className="rounded border border-[#6E2D2C] bg-[#2B1718] px-2 py-1 text-[10px] text-[#F4A6A3]">
+                          {channelPasteError}
+                        </div>
+                      )}
+                      {channelPasteStatus && (
+                        <div className="rounded border border-[#2E4D3B] bg-[#14231A] px-2 py-1 text-[10px] text-[#9CE3B8]">
+                          {channelPasteStatus}
+                        </div>
+                      )}
+                    </div>
+                  )}
                 </div>
               </div>
             )}

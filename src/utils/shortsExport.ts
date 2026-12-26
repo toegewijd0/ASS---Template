@@ -95,6 +95,23 @@ export interface ShortsExportMeta {
     zoom: number;
     headroomBias: number;
   };
+  /** Standalone channel.ass file & multi-line group preset fields. */
+  channelAssFilename?: string;
+  embeddedChannelAssText?: string;
+  channelTopLine?: string;
+  channelGroupX?: number;
+  channelPresetLines?: Array<{
+    role: string;
+    style: string;
+    text: string;
+    dx: number;
+    dy: number;
+    extraTags: string;
+    layer: number;
+  }>;
+  channelPresetStyleLines?: string[];
+  channelPresetPlayResX?: number;
+  channelPresetPlayResY?: number;
 }
 
 export interface ShortsSpecDocument {

@@ -5,6 +5,7 @@ import {
   X264_PRESETS,
 } from '../types/template';
 import { buildBlueprintFfmpegFilters } from '../types/videoStyle';
+import { deriveProjectIdFromMainVideo } from './projectStore';
 import type { ShortsExportMeta } from './shortsExport';
 
 export const GITHUB_REPO_URL = 'https://github.com/toegewijd0/ASS---Template';
@@ -690,34 +691,135 @@ def _count_ass_events_by_kind(events):
     return eq_n, ch_n, sub_n
 
 
-def merge_ass_files(eq_path, sub_path, out_path, w, h):
+def build_channel_ass(out_path, cfg, dur):
+    """Generates standalone channel.ass with multi-line preset support and rigid group relocation."""
+    w = max(1, int(cfg.get("width", 1080)))
+    h = max(1, int(cfg.get("height", 1920)))
+    show = bool(cfg.get("show_handle", True))
+    ev_kind = "Dialogue" if show else "Comment"
+    end_str = _fmt_ass_time(max(0.5, float(dur or 90)))
+    group_x = float(cfg.get("handle_x", w / 2.0))
+    group_y = float(cfg.get("handle_y", round(h * (1660.0 / 1920.0))))
+    top_override = cfg.get("handle_top_line")
+    main_override = str(cfg.get("handle_text") or "").strip().replace("\r\n", "\\N").replace("\n", "\\N")
+    font = str(cfg.get("handle_font") or "Georgia").split(",")[0].strip().strip("'\"") or "Georgia"
+    size = max(8, int(round(float(cfg.get("handle_size", 32)))))
+    spacing = round(float(cfg.get("handle_spacing", 0)), 1)
+    primary_col = _hex_to_ass_color(cfg.get("handle_color", "#FFFFFF"), float(cfg.get("handle_opacity", 1.0)))
+
+    preset_styles = list(cfg.get("channel_preset_style_lines") or [])
+    preset_lines = list(cfg.get("channel_preset_lines") or [])
+    preset_rx = max(1, int(cfg.get("channel_preset_playres_x") or w))
+    preset_ry = max(1, int(cfg.get("channel_preset_playres_y") or h))
+    sx = w / float(preset_rx)
+    sy = h / float(preset_ry)
+
+    if preset_styles and preset_lines:
+        styles = []
+        for sl in preset_styles:
+            if not str(sl).strip().lower().startswith("style:"):
+                continue
+            parts = str(sl).split(":", 1)[1].strip().split(",")
+            if len(parts) >= 23 and abs(sy - 1.0) > 0.001:
+                try:
+                    parts[2] = str(max(8, int(round(float(parts[2]) * sy))))
+                except Exception:
+                    pass
+                styles.append("Style: " + ",".join(parts))
+            else:
+                styles.append(str(sl).strip())
+        events = []
+        for ln in preset_lines:
+            role = str(ln.get("role") or "extra")
+            txt = str(ln.get("text") or "")
+            if role == "top" and top_override is not None:
+                txt = str(top_override).strip()
+            elif role == "main" and main_override:
+                txt = main_override
+            if not txt.strip():
+                continue
+            dx = float(ln.get("dx") or 0.0) * sx
+            dy = float(ln.get("dy") or 0.0) * sy
+            px = int(round(group_x + dx))
+            py = int(round(group_y + dy))
+            extra = str(ln.get("extraTags") or "")
+            layer = int(ln.get("layer") or 5)
+            style_nm = str(ln.get("style") or "Channel")
+            events.append(f"{ev_kind}: {layer},0:00:00.00,{end_str},{style_nm},,0,0,0,,{{{extra}\\pos({px},{py})}}{txt}")
+    else:
+        gap = int(round(h * (56.0 / 1920.0)))
+        top_txt = str(top_override if top_override is not None else "@far").strip()
+        top_size = max(14, int(round(size * 0.85)))
+        styles = [
+            f"Style: ChannelTop,{font},{top_size},{primary_col},&H000000FF,&H00000000,&H64000000,-1,0,0,0,100,100,{spacing},0,1,1.5,1,5,10,10,10,1",
+            f"Style: Channel,{font},{size},{primary_col},&H000000FF,&H00000000,&H64000000,-1,0,0,0,100,100,{spacing},0,1,2,1,5,10,10,10,1",
+        ]
+        events = []
+        if top_txt:
+            events.append(f"{ev_kind}: 5,0:00:00.00,{end_str},ChannelTop,,0,0,0,,{{\\an5\\pos({int(round(group_x))},{int(round(group_y - gap))})}}{top_txt}")
+        if main_override:
+            events.append(f"{ev_kind}: 5,0:00:00.00,{end_str},Channel,,0,0,0,,{{\\an5\\pos({int(round(group_x))},{int(round(group_y))})}}{main_override}")
+
+    if not events:
+        return ""
+    header = [
+        "[Script Info]",
+        "; Standalone Channel Handle by ASS EQ Studio",
+        "ScriptType: v4.00+",
+        f"PlayResX: {w}",
+        f"PlayResY: {h}",
+        f"LayoutResX: {w}",
+        f"LayoutResY: {h}",
+        "WrapStyle: 0",
+        "ScaledBorderAndShadow: yes",
+        "",
+        "[V4+ Styles]",
+        "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding",
+        *styles,
+        "",
+        "[Events]",
+        "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
+    ]
+    Path(out_path).parent.mkdir(parents=True, exist_ok=True)
+    Path(out_path).write_text("\n".join(header + events) + "\n", encoding="utf-8")
+    print(f"[CHANNEL ASS] Wrote {len(events)} line(s) ({'ACTIVE' if show else 'COMMENT'}) at group=({int(round(group_x))},{int(round(group_y))}) -> {out_path}")
+    return str(out_path)
+
+
+def merge_ass_files(eq_path, sub_path, out_path, w, h, channel_path=None):
     tw, th = max(1, int(w)), max(1, int(h))
     eq_raw = Path(eq_path).read_text(encoding="utf-8", errors="ignore") if eq_path and os.path.exists(eq_path) else ""
+    ch_raw = Path(channel_path).read_text(encoding="utf-8", errors="ignore") if channel_path and os.path.exists(channel_path) else ""
     sub_raw = Path(sub_path).read_text(encoding="utf-8", errors="ignore") if sub_path and os.path.exists(sub_path) else ""
     eq_px, eq_py = _extract_ass_playres(eq_raw, tw, th) if eq_raw else (tw, th)
+    ch_px, ch_py = _extract_ass_playres(ch_raw, tw, th) if ch_raw else (tw, th)
     sub_px, sub_py = _extract_ass_playres(sub_raw, tw, th) if sub_raw else (tw, th)
     eq_styles, eq_events = _extract_ass_sections(eq_raw) if eq_raw else ([], [])
+    ch_styles, ch_events = _extract_ass_sections(ch_raw) if ch_raw else ([], [])
     sub_styles, sub_events = _extract_ass_sections(sub_raw) if sub_raw else ([], [])
-    if not eq_events and not sub_events:
-        print(f"[MERGE .ASS] Warning: both inputs have 0 events (eq='{eq_path}', sub='{sub_path}').")
+    if not eq_events and not ch_events and not sub_events:
+        print(f"[MERGE .ASS] Warning: all inputs have 0 events (eq='{eq_path}', ch='{channel_path}', sub='{sub_path}').")
         return None
     eq_sx, eq_sy = tw / float(eq_px), th / float(eq_py)
+    ch_sx, ch_sy = tw / float(ch_px), th / float(ch_py)
     sub_sx, sub_sy = tw / float(sub_px), th / float(sub_py)
     eq_styles = [_rescale_ass_style_line(ln, eq_sx, eq_sy) for ln in eq_styles]
+    ch_styles = [_rescale_ass_style_line(ln, ch_sx, ch_sy) for ln in ch_styles]
     sub_styles = [_rescale_ass_style_line(ln, sub_sx, sub_sy) for ln in sub_styles]
     eq_events = [_rescale_ass_pos_tags(ln, eq_sx, eq_sy) for ln in eq_events]
+    ch_events = [_rescale_ass_pos_tags(ln, ch_sx, ch_sy) for ln in ch_events]
     sub_events = [_rescale_ass_pos_tags(ln, sub_sx, sub_sy) for ln in sub_events]
 
     seen = set()
     styles = []
-    for ln in eq_styles + sub_styles:
+    for ln in eq_styles + ch_styles + sub_styles:
         nm = ln.split(":", 1)[1].split(",", 1)[0].strip().lower() if ":" in ln else ln.lower()
         if nm not in seen:
             seen.add(nm)
             styles.append(ln)
     header = [
         "[Script Info]",
-        "; Merged EQ + Subtitles by ASS EQ Studio",
+        "; Merged EQ + Channel + Subtitles by ASS EQ Studio",
         "ScriptType: v4.00+",
         f"PlayResX: {tw}",
         f"PlayResY: {th}",
@@ -733,12 +835,13 @@ def merge_ass_files(eq_path, sub_path, out_path, w, h):
         "[Events]",
         "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
     ]
+    all_events = eq_events + ch_events + sub_events
     Path(out_path).parent.mkdir(parents=True, exist_ok=True)
-    Path(out_path).write_text("\n".join(header + eq_events + sub_events) + "\n", encoding="utf-8")
-    n_eq, n_ch, n_sub = _count_ass_events_by_kind(eq_events + sub_events)
+    Path(out_path).write_text("\n".join(header + all_events) + "\n", encoding="utf-8")
+    n_eq, n_ch, n_sub = _count_ass_events_by_kind(all_events)
     scale_note = ""
-    if (eq_px, eq_py) != (tw, th) or (sub_px, sub_py) != (tw, th):
-        scale_note = f" [rescaled eq {eq_px}x{eq_py}, sub {sub_px}x{sub_py} -> {tw}x{th}]"
+    if (eq_px, eq_py) != (tw, th) or (ch_px, ch_py) != (tw, th) or (sub_px, sub_py) != (tw, th):
+        scale_note = f" [rescaled eq {eq_px}x{eq_py}, ch {ch_px}x{ch_py}, sub {sub_px}x{sub_py} -> {tw}x{th}]"
     print(f"[MERGE .ASS] EQ={n_eq} | Channel={n_ch} | SUB={n_sub} active Dialogue(s){scale_note} -> {out_path}")
     return out_path
 
@@ -846,7 +949,18 @@ def normalize_eq_ass_an5_to_an7(src_path, out_path):
 
 def _resolve_fonts_dir(cfg, app_root):
     raw_fonts = str(cfg.get("fonts_dir") or "fonts").strip()
-    if os.name != "nt" and re.match(r"^[a-zA-Z]:[\\/]", raw_fonts):
+    local_colab_fonts = Path("/content/_eq_ass_fonts")
+    if os.name != "nt" and local_colab_fonts.exists():
+        try:
+            if any(p.is_file() and p.suffix.lower() in {".ttf", ".otf", ".ttc", ".woff", ".woff2"} for p in local_colab_fonts.rglob("*")):
+                return local_colab_fonts
+        except Exception:
+            pass
+    # Ignore Windows paths or AI Studio sandbox paths (/app/applet/...) when running on Colab/other machines
+    if (
+        (os.name != "nt" and re.match(r"^[a-zA-Z]:[\\/]", raw_fonts))
+        or (raw_fonts.startswith("/app/applet") and not Path(raw_fonts).exists())
+    ):
         cand = app_root / "fonts"
         cand.mkdir(parents=True, exist_ok=True)
         return cand
@@ -1316,8 +1430,7 @@ def generate_eq_ass_from_audio(audio_src, out_ass_path, cfg, dur_hint=0.0):
         wav_path.unlink(missing_ok=True)
     except Exception:
         pass
-    apply_channel_handle_to_eq_ass(str(out_p), str(out_p), cfg, max(cap_dur, t1))
-    print(f"[EQ GEN] Generated {len(events)} EQ events ({eq_style}, {band_count} bands, \\an7\\pos(0,0) center=({ox},{oy}), scale={scale_factor:.2f}) -> {out_p}")
+    print(f"[EQ GEN] Generated {len(events)} pure EQ events ({eq_style}, {band_count} bands, \\an7\\pos(0,0) center=({ox},{oy}), scale={scale_factor:.2f}) -> {out_p}")
     return str(out_p)
 
 
@@ -2483,16 +2596,18 @@ def run_subs_and_eq_pipeline(cfg):
         if other_eqs:
             cached_eq = other_eqs[0]
 
+    scratch = work / "_tmp"
+    scratch.mkdir(parents=True, exist_ok=True)
     if want_eq:
         if _non_empty(direct_eq):
             print(f"[SKIP EQ GEN] Direct EQ .ass exists -> {direct_eq}")
-            eq_norm = normalize_eq_ass_an5_to_an7(direct_eq, str(work / f"_eq_norm_{Path(direct_eq).name}"))
-            eq_out = apply_channel_handle_to_eq_ass(eq_norm, str(work / f"_eq_handled_{Path(direct_eq).name}"), cfg, eff_dur)
+            eq_norm = normalize_eq_ass_an5_to_an7(direct_eq, str(scratch / f"_eq_norm_{Path(direct_eq).name}"))
+            eq_out = eq_norm
             cfg["eq_ass_path"] = eq_out
         elif _non_empty(cached_eq):
             print(f"[CACHE HIT EQ] Reusing existing EQ .ass in project temp folder -> {cached_eq}")
-            eq_norm = normalize_eq_ass_an5_to_an7(str(cached_eq), str(work / f"_eq_norm_{cached_eq.name}"))
-            eq_out = apply_channel_handle_to_eq_ass(eq_norm, str(work / f"_eq_handled_{cached_eq.name}"), cfg, eff_dur)
+            eq_norm = normalize_eq_ass_an5_to_an7(str(cached_eq), str(scratch / f"_eq_norm_{cached_eq.name}"))
+            eq_out = eq_norm
             cfg["eq_ass_path"] = eq_out
         elif bool(cfg.get("generate_eq_ass", False)):
             eq_out = generate_eq_ass_from_audio(audio_src, str(work / target_eq_name), cfg, eff_dur)
@@ -2655,33 +2770,33 @@ def run_subs_and_eq_pipeline(cfg):
                 sub_was_generated = True
                 cfg["subtitle_ass_path"] = sub_out
 
-    # Step 4: Merge EQ .ass + subtitle.ass
+    # Step 3b: Standalone channel.ass (never baked inside eq.ass)
+    channel_out = ""
+    cached_ch = work / "channel.ass"
+    if bool(cfg.get("show_handle", True)):
+        raw_ch = str(cfg.get("channel_ass_path") or "").strip()
+        cand_ch = resolve_media_path(raw_ch, app_root, work) if raw_ch else ""
+        if cand_ch and _non_empty(cand_ch):
+            channel_out = cand_ch
+        else:
+            channel_out = build_channel_ass(str(cached_ch), cfg, eff_dur)
+        if channel_out:
+            cfg["channel_ass_path"] = channel_out
+
+    # Step 4: Merge EQ .ass + standalone channel.ass + subtitle.ass
     raw_merged = str(cfg.get("merged_ass_path") or "").strip()
     direct_merged = resolve_media_path(raw_merged, app_root, work) if raw_merged else ""
     cached_merged = work / "merged_eq_and_subs.ass"
-    if not eq_was_generated and not sub_was_generated and not force_sub:
-        if _non_empty(direct_merged):
-            print(f"[SKIP MERGE] Direct merged_ass_path exists -> {direct_merged}")
-            m_norm = normalize_eq_ass_an5_to_an7(direct_merged, str(work / "_merged_norm.ass"))
-            cfg["merged_ass_path"] = apply_channel_handle_to_eq_ass(m_norm, str(work / "_merged_handled.ass"), cfg, eff_dur)
-            cfg["_merged_ass_is_ready"] = True
-        elif _non_empty(cached_merged):
-            print(f"[CACHE HIT MERGED] Reusing existing merged_eq_and_subs.ass in project temp folder -> {cached_merged}")
-            m_norm = normalize_eq_ass_an5_to_an7(str(cached_merged), str(work / "_merged_norm.ass"))
-            cfg["merged_ass_path"] = apply_channel_handle_to_eq_ass(m_norm, str(work / "_merged_handled.ass"), cfg, eff_dur)
-            cfg["_merged_ass_is_ready"] = True
-        elif eq_out and sub_out and _non_empty(eq_out) and _non_empty(sub_out):
-            merged_path = merge_ass_files(eq_out, sub_out, str(cached_merged), w, h)
-            if merged_path:
-                cfg["merged_ass_path"] = merged_path
-                cfg["_merged_ass_is_ready"] = True
-                print(f"[MERGE .ASS] Combined EQ + Channel handle + Subtitles -> {merged_path}")
-    elif eq_out and sub_out and _non_empty(eq_out) and _non_empty(sub_out):
-        merged_path = merge_ass_files(eq_out, sub_out, str(cached_merged), w, h)
+    if not eq_was_generated and not sub_was_generated and not force_sub and _non_empty(direct_merged):
+        print(f"[SKIP MERGE] Direct merged_ass_path exists -> {direct_merged}")
+        cfg["merged_ass_path"] = direct_merged
+        cfg["_merged_ass_is_ready"] = True
+    elif eq_out or channel_out or sub_out:
+        merged_path = merge_ass_files(eq_out, sub_out, str(cached_merged), w, h, channel_path=channel_out)
         if merged_path:
             cfg["merged_ass_path"] = merged_path
             cfg["_merged_ass_is_ready"] = True
-            print(f"[MERGE .ASS] Combined EQ + Channel handle + Subtitles -> {merged_path}")
+            print(f"[MERGE .ASS] Combined EQ + channel.ass + Subtitles -> {merged_path}")
 
     check_ass = str(cfg.get("merged_ass_path") or cfg.get("subtitle_ass_path") or cfg.get("eq_ass_path") or "")
     if check_ass and os.path.exists(check_ass):
@@ -3511,21 +3626,19 @@ def run_shorts_render(cfg):
         use_premerged = bool((want_eq or want_sub) and merged_ass and os.path.exists(merged_ass))
         merged_ready = bool(cfg.get("_merged_ass_is_ready")) and use_premerged
 
+        scratch = work / "_tmp"
+        scratch.mkdir(parents=True, exist_ok=True)
+        ch_ass = str(cfg.get("channel_ass_path") or "").strip()
+        if not (ch_ass and os.path.exists(ch_ass)) and bool(cfg.get("show_handle", True)):
+            ch_ass = build_channel_ass(str(work / "channel.ass"), cfg, dur)
         burn_ass = ""
         if merged_ready and want_eq and want_sub:
             burn_ass = merged_ass
-        elif use_eq and use_sub:
-            eq_norm = normalize_eq_ass_an5_to_an7(eq_ass, str(work / f"_eq_norm_{Path(eq_ass).name}"))
-            eq_with_handle = apply_channel_handle_to_eq_ass(eq_norm, str(work / f"_eq_handled_{Path(eq_ass).name}"), cfg, dur)
-            burn_ass = merge_ass_files(eq_with_handle, sub_ass, str(work / "merged_eq_and_subs.ass"), w, h) or ""
-        elif use_eq:
-            eq_norm = normalize_eq_ass_an5_to_an7(eq_ass, str(work / f"_eq_norm_{Path(eq_ass).name}"))
-            burn_ass = apply_channel_handle_to_eq_ass(eq_norm, str(work / f"_eq_handled_{Path(eq_ass).name}"), cfg, dur)
-        elif use_sub:
-            burn_ass = sub_ass
+        elif use_eq or use_sub or (ch_ass and os.path.exists(ch_ass)):
+            eq_norm = normalize_eq_ass_an5_to_an7(eq_ass, str(scratch / f"_eq_norm_{Path(eq_ass).name}")) if use_eq else ""
+            burn_ass = merge_ass_files(eq_norm, sub_ass if use_sub else "", str(work / "merged_eq_and_subs.ass"), w, h, channel_path=ch_ass) or ""
         elif use_premerged:
-            m_norm = normalize_eq_ass_an5_to_an7(merged_ass, str(work / "_merged_norm.ass"))
-            burn_ass = apply_channel_handle_to_eq_ass(m_norm, str(work / "_merged_handled.ass"), cfg, dur)
+            burn_ass = merged_ass
 
         if burn_ass and os.path.exists(burn_ass):
             _b_txt = Path(burn_ass).read_text(encoding="utf-8", errors="ignore")
@@ -3921,19 +4034,23 @@ function buildPythonConfigDict(
     volume_level: Number(tpl.volumeLevel.toFixed(2)),
     control_color: tpl.controlColor,
     control_opacity: Number(tpl.controlOpacity.toFixed(2)),
-    // Handle/watermark is written as its own Style+Dialogue/Comment line in the EQ .ass
-    // before merge, so the overlay PNG no longer draws it.
+    // Standalone channel.ass settings (never baked into eq.ass or overlay PNG)
     show_handle: Boolean(tpl.showHandle),
     handle_text: tpl.handleText,
-    handle_x: Math.round(tpl.width / 2),
+    handle_top_line: tpl.handleTopLine ?? '@far',
+    handle_x: Math.round(tpl.handleX ?? tpl.width / 2),
     handle_y: Math.round(tpl.handleY),
-    handle_font: 'Terminal Greek 737 (437G)',
-    handle_size: 67,
+    handle_font: (tpl.handleFont || 'Georgia').split(',')[0].trim() || 'Georgia',
+    handle_size: Math.round(tpl.handleSize || 32),
     handle_bold: true,
-    handle_spacing: 0,
-    handle_color: '#FFFFFF',
-    handle_opacity: 1.0,
+    handle_spacing: Number((tpl.handleSpacing || 0).toFixed(1)),
+    handle_color: tpl.handleColor || '#FFFFFF',
+    handle_opacity: Number((tpl.handleOpacity ?? 1).toFixed(2)),
     handle_in_overlay: false,
+    channel_preset_lines: meta.channelPresetLines || [],
+    channel_preset_style_lines: meta.channelPresetStyleLines || [],
+    channel_preset_playres_x: meta.channelPresetPlayResX || tpl.width,
+    channel_preset_playres_y: meta.channelPresetPlayResY || tpl.height,
     eq_style: eq.style,
     eq_fps: Number(eq.fps.toFixed(2)),
     eq_band_count: Math.round(eq.bandCount),
@@ -4480,21 +4597,48 @@ if upload_subtitle_style_ass:
         print(f"[SUBTITLE STYLE UPLOAD] Skipped ({_se}).")
 
 
+# Clone Drive fonts into local Colab SSD (~/.fonts + /content/_eq_ass_fonts) and refresh fontconfig
+# so libass never depends on the slow/flaky Google Drive FUSE mount.
+LOCAL_FONTS_DIR = Path("/content/_eq_ass_fonts")
+def _setup_colab_local_fonts(drive_fonts_dir):
+    src = Path(drive_fonts_dir)
+    home_fonts = Path.home() / ".fonts"
+    home_fonts.mkdir(parents=True, exist_ok=True)
+    LOCAL_FONTS_DIR.mkdir(parents=True, exist_ok=True)
+    copied = 0
+    if src.exists():
+        for fp in src.rglob("*"):
+            if fp.is_file() and fp.suffix.lower() in {".ttf", ".otf", ".ttc", ".woff", ".woff2"}:
+                try:
+                    shutil.copy2(str(fp), str(home_fonts / fp.name))
+                    shutil.copy2(str(fp), str(LOCAL_FONTS_DIR / fp.name))
+                    copied += 1
+                except Exception:
+                    pass
+    if copied > 0 and shutil.which("fc-cache"):
+        subprocess.run(["fc-cache", "-f"], capture_output=True)
+    print(f"[FONTS] Cloned {copied} font(s) -> {home_fonts} & {LOCAL_FONTS_DIR} (fc-cache refreshed)")
+    return str(LOCAL_FONTS_DIR)
+
+LOCAL_FONT_CACHE = _setup_colab_local_fonts(Path(active_app_root or ".") / "fonts")
+
 # ── UNIFIED RENDER ENGINE (identical to the Windows render_shorts.py) ────────
 ${SHARED_PYTHON_ENGINE_BODY}
 
-# Auto-derive temp project folder from the folder containing main_video_path
+# Auto-derive temp project folder from the folder containing main_video_path (NOT random proj_ id)
 project_id_clean = _derive_project_id_from_main_video(main_video_path, fallback=project_temp_id or "default")
-work_dir = f"temp_projects/{project_id_clean}"
+work_dir = f"/content/temp_projects/{project_id_clean}"
+drive_project_backup = Path(active_app_root or ".") / "temp_projects" / project_id_clean
 Path(work_dir).mkdir(parents=True, exist_ok=True)
-print(f"[PROJECT] Temp project folder ready -> {work_dir}")
+print(f"[PROJECT] Working in fast local Colab workspace -> {work_dir}")
 
 output_mp4_name = _derive_output_mp4_name(main_video_path, main_crf, fallback_stem=project_id_clean)
 print(f"[OUTPUT NAME] {output_mp4_name}")
 
-CONFIG = ${toPythonLiteral({ ...cfg, app_root: '' })}
+CONFIG = ${toPythonLiteral({ ...cfg, app_root: '', fonts_dir: 'fonts' })}
 CONFIG.update({
     "app_root": active_app_root,
+    "fonts_dir": LOCAL_FONT_CACHE,
     "project_id": project_id_clean,
     "work_dir": work_dir,
     "main_video_path": main_video_path,
@@ -4600,6 +4744,14 @@ if preview_without_render:
 else:
     final_mp4 = run_shorts_render(CONFIG)
     print(f"[OUTPUT] Final video -> {Path(final_mp4).resolve()} (output_dir='{output_dir}')")
+    # Remove scratch intermediates & copy completed local /content project folder back to Drive
+    try:
+        shutil.rmtree(str(Path(work_dir) / "_tmp"), ignore_errors=True)
+        drive_project_backup.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copytree(work_dir, str(drive_project_backup), dirs_exist_ok=True)
+        print(f"[DRIVE SYNC] Copied project folder -> {drive_project_backup}")
+    except Exception as _sync_err:
+        print(f"[DRIVE SYNC] Backup warning: {_sync_err}")
     if auto_download_mp4:
         try:
             from google.colab import files
@@ -4666,11 +4818,23 @@ export function generateColabOneGoEngine(
   meta: ShortsExportMeta = {},
 ): string {
   const cfg = buildPythonConfigDict(eq, tpl, meta);
-  const projectId = (meta.projectId || '').trim() || deriveSafeStem(meta.mainFilename || meta.mainDriveColabPath, 'one_go_project');
-  const workDir = `temp_projects/${projectId}`;
+  // Always derive temp project folder from the main video folder name (avoid random proj_ IDs)
+  const rawMetaProj = (meta.projectId || '').trim();
+  const derivedFromVideo = deriveProjectIdFromMainVideo(
+    meta.mainDriveColabPath || meta.savedMainPath,
+    meta.mainFilename,
+  );
+  const projectId =
+    meta.mainDriveColabPath || meta.mainFilename
+      ? derivedFromVideo
+      : rawMetaProj && !rawMetaProj.startsWith('proj_')
+        ? rawMetaProj
+        : deriveSafeStem(meta.mainFilename || meta.mainDriveColabPath, 'one_go_project');
+  const workDir = `/content/temp_projects/${projectId}`;
   const overlayName = meta.overlayFilename || 'shorts_card_overlay_transparent.png';
   const eqAssName = meta.assFilename || 'shorts_1080x1920_equalizer.ass';
   const subAssName = meta.subtitleAssFilename || 'subtitle.ass';
+  const chAssName = meta.channelAssFilename || 'channel.ass';
   const mergedAssName = meta.mergedAssFilename || 'merged_eq_and_subs.ass';
   const mainStem = deriveSafeStem(meta.mainDriveColabPath || meta.mainFilename, projectId);
   const faceJsonName = meta.faceJsonFilename
@@ -4819,6 +4983,9 @@ export function generateColabOneGoEngine(
       : '';
   const hasOverlayPng = overlayB64.length > 0 && overlayB64.length <= MAX_EMBED_PNG_B64_LEN;
 
+  if (meta.embeddedChannelAssText && meta.embeddedChannelAssText.trim().length > 0 && meta.embeddedChannelAssText.length <= MAX_EMBED_ASS_BYTES) {
+    embeddedFiles[chAssName] = utf8ToBase64(meta.embeddedChannelAssText);
+  }
   if (hasEqAss && meta.embeddedEqAssText) {
     embeddedFiles[eqAssName] = utf8ToBase64(meta.embeddedEqAssText);
   }
@@ -4845,6 +5012,7 @@ export function generateColabOneGoEngine(
   const oneGoCfg = toAsciiPythonLiteral({
     ...cfg,
     app_root: '',
+    fonts_dir: 'fonts',
     project_id: projectId,
     work_dir: workDir,
     main_video_path: mainPathCandidate,
@@ -4853,6 +5021,7 @@ export function generateColabOneGoEngine(
     disable_background: bgDisabled,
     custom_bg_path: bgPathCandidate,
     overlay_png_path: hasOverlayPng ? `${workDir}/${overlayName}` : `${workDir}/${overlayName}`,
+    channel_ass_path: tpl.showHandle ? `${workDir}/${chAssName}` : '',
     eq_ass_path: burnEq ? `${workDir}/${eqAssName}` : '',
     subtitle_ass_path: burnSub ? `${workDir}/${subAssName}` : '',
     merged_ass_path: burnEq && burnSub ? `${workDir}/${mergedAssName}` : '',
@@ -4999,7 +5168,22 @@ def _sync_repo_non_destructive(repo_url, repo_dir):
             print(f"[ONE-GO] Cloning {repo_url} -> {repo_dir}")
             subprocess.check_call(["git", "clone", "--depth", "1", repo_url, str(repo_dir)])
     else:
-        print(f"[ONE-GO] Using existing repo at {repo_dir}")
+        print(f"[ONE-GO] Using existing repo at {repo_dir} (checking for new files add-only)")
+        _fetch = subprocess.run(["git", "-C", str(repo_dir), "fetch", "--depth", "1", "origin"], capture_output=True, text=True)
+        if _fetch.returncode == 0:
+            _ls = subprocess.run(["git", "-C", str(repo_dir), "ls-tree", "-r", "--name-only", "FETCH_HEAD", "--", *PROTECTED_CACHE_DIRS], capture_output=True, text=True)
+            _added = 0
+            if _ls.returncode == 0:
+                for _rel in [x.strip() for x in _ls.stdout.splitlines() if x.strip()]:
+                    _tgt = repo_dir / _rel
+                    if not _tgt.exists():
+                        _blob = subprocess.run(["git", "-C", str(repo_dir), "show", f"FETCH_HEAD:{_rel}"], capture_output=True)
+                        if _blob.returncode == 0:
+                            _tgt.parent.mkdir(parents=True, exist_ok=True)
+                            _tgt.write_bytes(_blob.stdout)
+                            _added += 1
+            if _added:
+                print(f"[ONE-GO] Added {_added} new file(s) without overwriting existing files.")
 
 repo_dir = Path(ONE_GO_APP_ROOT).expanduser()
 _sync_repo_non_destructive(ONE_GO_REPO_URL, repo_dir)
@@ -5009,8 +5193,31 @@ for _d in ("fonts", "styles", "video_styles"):
     (Path(active_app_root) / _d).mkdir(parents=True, exist_ok=True)
 Path(ONE_GO_OUTPUT_DIR).mkdir(parents=True, exist_ok=True)
 
-# 4. Self-extract baked Studio UI bundle into temp_projects/<project_id>/
-work_dir_path = Path(active_app_root) / "temp_projects" / ONE_GO_PROJECT_ID
+# 3b. Clone Drive fonts into local Colab SSD (~/.fonts + /content/_eq_ass_fonts) and refresh fontconfig
+# Fixes Google Drive FUSE font lookup failures for BOTH Music Player and VHS styles.
+LOCAL_FONTS_DIR = Path("/content/_eq_ass_fonts")
+_home_fonts = Path.home() / ".fonts"
+_home_fonts.mkdir(parents=True, exist_ok=True)
+LOCAL_FONTS_DIR.mkdir(parents=True, exist_ok=True)
+_copied_fonts = 0
+_drive_fonts_src = Path(active_app_root) / "fonts"
+if _drive_fonts_src.exists():
+    for _fp in _drive_fonts_src.rglob("*"):
+        if _fp.is_file() and _fp.suffix.lower() in {".ttf", ".otf", ".ttc", ".woff", ".woff2"}:
+            try:
+                shutil.copy2(str(_fp), str(_home_fonts / _fp.name))
+                shutil.copy2(str(_fp), str(LOCAL_FONTS_DIR / _fp.name))
+                _copied_fonts += 1
+            except Exception:
+                pass
+if _copied_fonts > 0 and shutil.which("fc-cache"):
+    subprocess.run(["fc-cache", "-f"], capture_output=True)
+print(f"[ONE-GO FONTS] Cloned {_copied_fonts} font(s) -> {_home_fonts} & {LOCAL_FONTS_DIR} (fc-cache refreshed)")
+
+# 4. Self-extract baked Studio UI bundle into FAST LOCAL Colab /content/temp_projects/<project_id>/
+# (Copied back to Drive temp_projects/<project_id>/ automatically when finished)
+work_dir_path = Path("/content/temp_projects") / ONE_GO_PROJECT_ID
+drive_project_backup = Path(active_app_root) / "temp_projects" / ONE_GO_PROJECT_ID
 work_dir_path.mkdir(parents=True, exist_ok=True)
 for _fname, _b64 in ONE_GO_BUNDLE_B64.items():
     _dest = work_dir_path / _fname
@@ -5037,8 +5244,9 @@ print(f"[ONE-GO] Output MP4 -> {output_mp4_name}")
 CONFIG = ${oneGoCfg}
 CONFIG.update({
     "app_root": active_app_root,
+    "fonts_dir": str(LOCAL_FONTS_DIR),
     "project_id": ONE_GO_PROJECT_ID,
-    "work_dir": str(Path("temp_projects") / ONE_GO_PROJECT_ID),
+    "work_dir": str(work_dir_path),
     "main_video_path": resolved_main_path,
     "audio_or_video_path": resolved_main_path,
     "custom_bg_path": resolved_bg_path,
@@ -5064,6 +5272,15 @@ else:
 
 final_mp4 = run_shorts_render(CONFIG)
 print(f"[ONE-GO DONE] Final video saved -> {Path(final_mp4).resolve()}")
+
+# 8. Clean scratch intermediates & copy completed local /content project folder back to Drive
+try:
+    shutil.rmtree(str(work_dir_path / "_tmp"), ignore_errors=True)
+    drive_project_backup.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copytree(str(work_dir_path), str(drive_project_backup), dirs_exist_ok=True)
+    print(f"[ONE-GO SYNC] Copied project folder -> {drive_project_backup}")
+except Exception as _sync_err:
+    print(f"[ONE-GO SYNC] Backup warning: {_sync_err}")
 `;
 
   // Guarantee zero Colab form parameter tags and 100% pure ASCII output.

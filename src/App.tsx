@@ -618,19 +618,9 @@ export default function App() {
         blur: Number((config.blur * sc).toFixed(2)),
         radialInnerRadius: Math.max(40, Math.round(config.radialInnerRadius * sc)),
       };
-      // Channel handle below EQ: dedicated Style + one Dialogue line in the EQ .ass,
-      // positioned at (canvas center, handleY) and spanning the whole video duration.
-      const handleText = targetTemplate.handleText?.trim();
-      const channelHandle = handleText
-        ? {
-            text: handleText,
-            enabled: Boolean(targetTemplate.showHandle),
-            x: Math.round(targetTemplate.width / 2),
-            y: Math.round(targetTemplate.handleY),
-            durationSec: Math.max(0, durationSec ?? pcm.duration),
-          }
-        : undefined;
-      return generateAssDocument(frames, shortsEqConfig, pcm.summary.name, { channelHandle });
+      // Channel handle now ships as its own standalone channel.ass file and is merged
+      // into merged_eq_and_subs.ass — keeping eq.ass strictly pure equalizer events.
+      return generateAssDocument(frames, shortsEqConfig, pcm.summary.name);
     },
     [frames, config, activeTemplate, pcm.summary.name, pcm.duration],
   );

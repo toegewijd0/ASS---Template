@@ -434,8 +434,10 @@ print("ALL PYTHON ENGINE CHECKS PASSED")
   assert.doesNotMatch(script, /format=rgba\[bgv\]/);
   assert.doesNotMatch(script, /format=rgba\[bgraw\]/);
   assert.doesNotMatch(script, /format=rgba\[mainclip\]/);
-  assert.match(script, /"handle_font": "Terminal Greek 737 \(437G\)"/);
-  assert.match(script, /"handle_size": 67/);
+  assert.match(script, /"handle_font": "Georgia"/);
+  assert.match(script, /"handle_top_line": "@far"/);
+  assert.match(script, /"handle_x": 540/);
+  assert.match(script, /"handle_size": 32/);
   assert.match(script, /"handle_bold": True/);
   assert.match(script, /"handle_y": 1660/);
   try {
@@ -576,4 +578,46 @@ test('generateColabOneGoEngine omits background download/generation code when bg
   assert.doesNotMatch(script, /https:\/\/example\.com\/stock_bg\.mp4/);
 });
 
+test('generateColabOneGoEngine and generateColabRenderEngine never emit /app/applet/fonts and clone fonts locally into ~/.fonts + fc-cache', () => {
+  const oneGo = generateColabOneGoEngine(
+    DEFAULT_CONFIG,
+    { ...DEFAULT_SHORTS_TEMPLATE, showHandle: true, handleTopLine: '@far', handleText: 'Masaf Fars' },
+    {
+      fontsDir: '/app/applet/fonts',
+      projectId: 'proj_mxzzcdc7jkdn5n',
+      mainFilename: '06_china_bus_bluetooth_noheh.mp4',
+      mainDriveColabPath: '/content/drive/MyDrive/ai_video_pipeline/Heyat/06_china_bus_bluetooth_noheh/06_china_bus_bluetooth_noheh.mp4',
+    },
+  );
+  const colab = generateColabRenderEngine(
+    DEFAULT_CONFIG,
+    { ...DEFAULT_SHORTS_TEMPLATE, showHandle: true, handleTopLine: '@far', handleText: 'Masaf Fars' },
+    {
+      fontsDir: '/app/applet/fonts',
+      projectId: 'proj_mxzzcdc7jkdn5n',
+      mainFilename: '06_china_bus_bluetooth_noheh.mp4',
+      mainDriveColabPath: '/content/drive/MyDrive/ai_video_pipeline/Heyat/06_china_bus_bluetooth_noheh/06_china_bus_bluetooth_noheh.mp4',
+    },
+  );
 
+  for (const [label, script] of [
+    ['ONE-GO', oneGo],
+    ['Colab', colab],
+  ] as const) {
+    assert.ok(!script.includes('/app/applet/fonts'), `${label} must never leak /app/applet/fonts`);
+    assert.match(script, /\.fonts/, `${label} must copy fonts into ~/.fonts`);
+    assert.match(script, /_eq_ass_fonts/, `${label} must copy fonts into local /content/_eq_ass_fonts`);
+    assert.match(script, /fc-cache/, `${label} must rebuild fontconfig cache`);
+    assert.match(script, /\/content\/temp_projects\//, `${label} must process inside /content/temp_projects/`);
+    assert.match(script, /build_channel_ass/, `${label} must emit standalone channel.ass builder`);
+    assert.match(script, /"handle_top_line":\s*"@far"/, `${label} must include @far top line in CONFIG`);
+    assert.match(script, /copytree/, `${label} must sync finished temp project back to Drive`);
+  }
+
+  assert.match(
+    oneGo,
+    /\/content\/temp_projects\/06_china_bus_bluetooth_noheh/,
+    'ONE-GO must derive project folder from the main video folder instead of random proj_ ID',
+  );
+  assert.doesNotMatch(oneGo, /proj_mxzzcdc7jkdn5n/);
+});

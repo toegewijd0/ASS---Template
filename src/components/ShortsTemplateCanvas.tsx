@@ -21,6 +21,7 @@ import {
 } from '../utils/assSubtitlePreview';
 import type { VideoStyleBlueprint } from '../types/videoStyle';
 import { renderVhsBlueprintScene } from '../utils/vhsSceneRenderer';
+import type { ChannelAssPreset } from '../utils/channelAss';
 
 export interface MediaSourceHandle {
   type: 'image' | 'video';
@@ -58,6 +59,9 @@ interface ShortsTemplateCanvasProps {
   effectiveDuration?: number;
   videoStyle?: VideoStyleBlueprint | null;
   finalizedSubtitleAss?: string | null;
+  previewMergedAss?: boolean;
+  mergedAssText?: string | null;
+  channelPreset?: ChannelAssPreset | null;
   subtitleFontRevision?: number;
   onMediaMeta?: (slot: 'bg' | 'main', meta: MediaDimensions) => void;
   onMediaError?: (slot: 'bg' | 'main', error: string) => void;
@@ -320,6 +324,9 @@ function renderShortsScene(
   motionTimeSec: number,
   mode: 'preview' | 'overlay',
   subtitleDoc: ParsedPreviewSubtitleDoc | null = null,
+  previewMergedAss = false,
+  mergedDoc: ParsedPreviewSubtitleDoc | null = null,
+  channelPreset: ChannelAssPreset | null = null,
 ) {
   const { width, height } = tpl;
   const layout = computeShortsCardLayout(tpl);
@@ -695,6 +702,13 @@ function renderShortsScene(
     ctx.restore();
   }
 
+  // When "Preview: merged.ass" switch is ON, display the exact merged.ass (EQ + channel.ass + subtitles)
+  // directly on the player screen instead of the app's live EQ/channel/subtitle UI layers.
+  if (mode === 'preview' && previewMergedAss && mergedDoc) {
+    drawAssSubtitlesAtTime(ctx, mergedDoc, currentTime, width, height);
+    return;
+  }
+
   // 6. Live Equalizer (preview mode renders live FFT; overlay PNG omits animated bars because they go in .ass!)
   if (mode === 'preview' && tpl.showEqualizer) {
     ctx.save();
@@ -709,29 +723,64 @@ function renderShortsScene(
     drawAssSubtitlesAtTime(ctx, subtitleDoc, currentTime, width, height);
   }
 
-  // 7. Handle / Watermark text (overlay PNG omits it: the handle is written as its
-  // own Style + Dialogue line inside the EQ .ass and burned by libass instead)
-  if (mode === 'preview' && tpl.showHandle && tpl.handleText.trim()) {
-    const text = tpl.handleText.trim();
-    ctx.save();
-    ctx.fillStyle = tpl.handleColor;
-    ctx.globalAlpha = tpl.handleOpacity;
-    ctx.font = `500 ${tpl.handleSize}px ${tpl.handleFont}`;
-    ctx.textAlign = 'center';
-    ctx.textBaseline = 'middle';
-    if (tpl.handleSpacing > 0 && typeof ctx.measureText === 'function') {
-      const chars = Array.from(text);
-      const widths = chars.map((ch) => ctx.measureText(ch).width);
-      const total = widths.reduce((sum, v) => sum + v, 0) + tpl.handleSpacing * Math.max(0, chars.length - 1);
-      let cursor = width / 2 - total / 2;
-      for (let i = 0; i < chars.length; i++) {
-        ctx.fillText(chars[i], cursor + widths[i] / 2, tpl.handleY);
-        cursor += widths[i] + tpl.handleSpacing;
+  // 7. Standalone Channel Handle preview (all preset lines move rigidly together around Group X/Y)
+  if (mode === 'preview' && tpl.showHandle) {
+    const gx = Math.round(tpl.handleX ?? width / 2);
+    const gy = Math.round(tpl.handleY);
+    const drawTrackedLine = (text: string, x: number, y: number, fontSize: number, spacing: number, fontFamily: string) => {
+      ctx.font = `600 ${fontSize}px ${fontFamily || 'Georgia, serif'}`;
+      if (spacing > 0 && typeof ctx.measureText === 'function') {
+        const chars = Array.from(text);
+        const widths = chars.map((ch) => ctx.measureText(ch).width);
+        const total = widths.reduce((sum, v) => sum + v, 0) + spacing * Math.max(0, chars.length - 1);
+        let cursor = x - total / 2;
+        for (let i = 0; i < chars.length; i++) {
+          ctx.fillText(chars[i], cursor + widths[i] / 2, y);
+          cursor += widths[i] + spacing;
+        }
+      } else {
+        ctx.fillText(text, x, y);
       }
-    } else {
-      ctx.fillText(text, width / 2, tpl.handleY);
+    };
+    const presetLines = channelPreset?.lines?.length ? channelPreset.lines : null;
+    if (presetLines && channelPreset) {
+      const sx = width / Math.max(1, channelPreset.playResX || width);
+      const sy = height / Math.max(1, channelPreset.playResY || height);
+      ctx.save();
+      ctx.fillStyle = tpl.handleColor;
+      ctx.globalAlpha = tpl.handleOpacity;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      for (const ln of presetLines) {
+        let text = ln.text;
+        if (ln.role === 'top' && tpl.handleTopLine !== undefined) text = tpl.handleTopLine.trim();
+        else if (ln.role === 'main' && tpl.handleText !== undefined) text = tpl.handleText.trim();
+        if (!text) continue;
+        const px = Math.round(gx + ln.dx * sx);
+        const py = Math.round(gy + ln.dy * sy);
+        const fontSize =
+          ln.role === 'main' ? tpl.handleSize : Math.max(14, Math.round(tpl.handleSize * 0.82));
+        const spacing = ln.role === 'main' ? tpl.handleSpacing : Math.max(0, tpl.handleSpacing * 0.5);
+        drawTrackedLine(text, px, py, fontSize, spacing, tpl.handleFont || channelPreset.defaultFont);
+      }
+      ctx.restore();
+    } else if (tpl.handleText.trim() || (tpl.handleTopLine ?? '').trim()) {
+      const topLine = (tpl.handleTopLine ?? '@far').trim();
+      const mainLine = tpl.handleText.trim();
+      const gap = Math.round(height * (56 / 1920));
+      ctx.save();
+      ctx.fillStyle = tpl.handleColor;
+      ctx.globalAlpha = tpl.handleOpacity;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      if (topLine) {
+        drawTrackedLine(topLine, gx, gy - gap, Math.max(14, Math.round(tpl.handleSize * 0.85)), Math.max(0, tpl.handleSpacing * 0.5), tpl.handleFont);
+      }
+      if (mainLine) {
+        drawTrackedLine(mainLine, gx, gy, tpl.handleSize, tpl.handleSpacing, tpl.handleFont);
+      }
+      ctx.restore();
     }
-    ctx.restore();
   }
 }
 
@@ -750,6 +799,9 @@ export const ShortsTemplateCanvas = forwardRef<ShortsTemplateCanvasHandle, Short
       effectiveDuration = 12,
       videoStyle,
       finalizedSubtitleAss,
+      previewMergedAss = false,
+      mergedAssText,
+      channelPreset = null,
       subtitleFontRevision,
       onMediaMeta,
       onMediaError,
@@ -759,6 +811,10 @@ export const ShortsTemplateCanvas = forwardRef<ShortsTemplateCanvasHandle, Short
     const parsedSubDoc = useMemo(
       () => (finalizedSubtitleAss ? parseAssForPreview(finalizedSubtitleAss) : null),
       [finalizedSubtitleAss],
+    );
+    const parsedMergedDoc = useMemo(
+      () => (previewMergedAss && mergedAssText ? parseAssForPreview(mergedAssText) : null),
+      [previewMergedAss, mergedAssText],
     );
     const canvasRef = useRef<HTMLCanvasElement | null>(null);
     const bgElRef = useRef<HTMLImageElement | HTMLVideoElement | null>(null);
@@ -982,6 +1038,8 @@ export const ShortsTemplateCanvas = forwardRef<ShortsTemplateCanvasHandle, Short
             effectiveDuration,
             mode: 'preview',
             subtitleDoc: parsedSubDoc,
+            previewMergedAss,
+            mergedDoc: parsedMergedDoc,
           });
         } else {
           renderShortsScene(
@@ -997,6 +1055,9 @@ export const ShortsTemplateCanvas = forwardRef<ShortsTemplateCanvasHandle, Short
             motionTimeRef.current,
             'preview',
             parsedSubDoc,
+            previewMergedAss,
+            parsedMergedDoc,
+            channelPreset,
           );
         }
         ctx.restore();
@@ -1015,6 +1076,9 @@ export const ShortsTemplateCanvas = forwardRef<ShortsTemplateCanvasHandle, Short
       bgMedia,
       mainMedia,
       parsedSubDoc,
+      previewMergedAss,
+      parsedMergedDoc,
+      channelPreset,
       subtitleFontRevision,
     ]);
 

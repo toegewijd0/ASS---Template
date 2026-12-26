@@ -351,6 +351,7 @@ function extractAssSections(content: string): { styles: string[]; events: string
  */
 export function mergeAssDocuments(params: {
   eqAss: string;
+  channelAss?: string;
   subtitleAss: string;
   playResX: number;
   playResY: number;
@@ -358,12 +359,13 @@ export function mergeAssDocuments(params: {
   const rx = Math.round(params.playResX);
   const ry = Math.round(params.playResY);
   const eqSec = extractAssSections(params.eqAss);
+  const chSec = params.channelAss ? extractAssSections(params.channelAss) : { styles: [], events: [] };
   const subSec = extractAssSections(params.subtitleAss);
 
   // Deduplicate styles by Name
   const seenStyles = new Set<string>();
   const combinedStyles: string[] = [];
-  for (const line of [...eqSec.styles, ...subSec.styles]) {
+  for (const line of [...eqSec.styles, ...chSec.styles, ...subSec.styles]) {
     const name = line.replace(/^Style:\s*/i, '').split(',')[0].trim().toLowerCase();
     if (!seenStyles.has(name)) {
       seenStyles.add(name);
@@ -373,7 +375,7 @@ export function mergeAssDocuments(params: {
 
   const header = [
     '[Script Info]',
-    '; Merged EQ + Subtitles by ASS EQ Studio',
+    '; Merged EQ + Channel + Subtitles by ASS EQ Studio',
     'ScriptType: v4.00+',
     `PlayResX: ${rx}`,
     `PlayResY: ${ry}`,
@@ -390,6 +392,6 @@ export function mergeAssDocuments(params: {
     'Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text',
   ];
 
-  const events = [...eqSec.events, ...subSec.events];
+  const events = [...eqSec.events, ...chSec.events, ...subSec.events];
   return `${header.join('\n')}\n${events.join('\n')}${events.length ? '\n' : ''}`;
 }

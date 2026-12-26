@@ -84,6 +84,13 @@ import {
   type SubtitleStyleTemplate,
 } from '../utils/subtitles';
 import {
+  buildChannelAssDocument,
+  buildDefaultChannelPreset,
+  type ChannelAssPreset,
+  loadChannelPresetsFromStorage,
+  saveChannelPresetsToStorage,
+} from '../utils/channelAss';
+import {
   type MediaDimensions,
   type MediaSourceHandle,
   ShortsTemplateCanvas,
@@ -380,6 +387,43 @@ export function ShortsTemplateView({
     BUILT_IN_SUBTITLE_STYLES[0].id,
   );
   const [includeSubtitles, setIncludeSubtitles] = useState(false);
+  const [previewMergedAss, setPreviewMergedAss] = useState(false);
+  const [customChannelPresets, setCustomChannelPresets] = useState<ChannelAssPreset[]>(() =>
+    typeof window !== 'undefined' ? loadChannelPresetsFromStorage() : [],
+  );
+  const defaultChannelPreset = useMemo(
+    () => buildDefaultChannelPreset(template.width, template.height),
+    [template.width, template.height],
+  );
+  const channelPresets = useMemo(
+    () => [defaultChannelPreset, ...customChannelPresets],
+    [defaultChannelPreset, customChannelPresets],
+  );
+  const activeChannelPreset = useMemo(
+    () =>
+      channelPresets.find((p) => p.id === template.channelPresetId) ?? defaultChannelPreset,
+    [channelPresets, template.channelPresetId, defaultChannelPreset],
+  );
+
+  useEffect(() => {
+    let active = true;
+    fetch('/api/channel-presets')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data: { presets?: ChannelAssPreset[] } | null) => {
+        if (!active || !Array.isArray(data?.presets)) return;
+        const byId = new Map<string, ChannelAssPreset>();
+        for (const p of loadChannelPresetsFromStorage()) byId.set(p.id, p);
+        for (const p of data.presets) byId.set(p.id, p);
+        const merged = Array.from(byId.values()).filter((p) => !p.isBuiltIn);
+        setCustomChannelPresets(merged);
+        saveChannelPresetsToStorage(merged);
+      })
+      .catch(() => undefined);
+    return () => {
+      active = false;
+    };
+  }, []);
+
   const [rtlCorrectionAllLines, setRtlCorrectionAllLines] = useState<boolean>(() => {
     try {
       return window.localStorage.getItem('ass_eq_rtl_correction_v1') === '1';
@@ -1504,17 +1548,58 @@ export function ShortsTemplateView({
     [srtText, activeSubtitleStyle, template.width, template.height, eqConfig.layer, rtlCorrectionAllLines],
   );
 
-  // Lazy on-demand EQ+Subtitle merge — never rebuilds multi-MB EQ .ass on UI slider/playback ticks.
+  // Standalone channel.ass document (all preset lines relocated rigidly around Group X / Group Y)
+  const channelAssText = useMemo(
+    () =>
+      buildChannelAssDocument({
+        preset: activeChannelPreset,
+        width: template.width,
+        height: template.height,
+        durationSec: effectiveDuration,
+        showHandle: Boolean(template.showHandle),
+        groupX: template.handleX ?? Math.round(template.width / 2),
+        groupY: template.handleY,
+        topLineText: template.handleTopLine ?? '@far',
+        mainLineText: template.handleText,
+        fontOverride: template.handleFont,
+        mainSizeOverride: template.handleSize,
+        colorOverride: template.handleColor,
+        spacingOverride: template.handleSpacing,
+      }),
+    [
+      activeChannelPreset,
+      template.width,
+      template.height,
+      effectiveDuration,
+      template.showHandle,
+      template.handleX,
+      template.handleY,
+      template.handleTopLine,
+      template.handleText,
+      template.handleFont,
+      template.handleSize,
+      template.handleColor,
+      template.handleSpacing,
+    ],
+  );
+
+  // Lazy on-demand EQ + Channel + Subtitle merge — never rebuilds multi-MB EQ .ass on slider/playback ticks.
   const computeMergedAssText = useCallback(() => {
     const eqAss = getShortsEqAssText(effectiveDuration);
-    if (subtitleAssResult.cueCount === 0) return eqAss;
     return mergeAssDocuments({
       eqAss,
-      subtitleAss: subtitleAssResult.fullAss,
+      channelAss: template.showHandle ? channelAssText : undefined,
+      subtitleAss: subtitleAssResult.cueCount > 0 ? subtitleAssResult.fullAss : '',
       playResX: template.width,
       playResY: template.height,
     });
-  }, [getShortsEqAssText, subtitleAssResult, template.width, template.height, effectiveDuration]);
+  }, [getShortsEqAssText, template.showHandle, channelAssText, subtitleAssResult, template.width, template.height, effectiveDuration]);
+
+  // Built only when the user toggles "Preview: merged.ass" ON.
+  const mergedPreviewAssText = useMemo(
+    () => (previewMergedAss ? computeMergedAssText() : null),
+    [previewMergedAss, computeMergedAssText],
+  );
 
   const progressRatio = effectiveDuration > 0 ? Math.max(0, Math.min(1, currentTime / effectiveDuration)) : 0;
   const layout = computeShortsCardLayout(template);
@@ -1592,10 +1677,16 @@ export function ShortsTemplateView({
       includeSubtitlesInRender: includeSubtitles && subtitleAssResult.cueCount > 0 && burnSubtitlesSelected,
       overlayFilename: `${formatSlug}_card_overlay_transparent.png`,
       assFilename: eqAssFilename,
+      channelAssFilename: 'channel.ass',
       subtitleAssFilename: 'subtitle.ass',
       mergedAssFilename: 'merged_eq_and_subs.ass',
       outputFilename: `${formatSlug}_final_render.mp4`,
-      projectId: activeProjectId ?? undefined,
+      projectId:
+        activeProjectId && !/^proj_/i.test(activeProjectId)
+          ? activeProjectId
+          : deriveProjectIdFromMainVideo(drivePaths.main || savedMediaPaths.main, mainMedia?.name) ||
+            activeProjectId ||
+            undefined,
       outputDir: template.outputDir || 'output',
       bgMusicFilename: bgMusic?.name,
       bgMusicSavedPath: bgMusic?.savedPath,
@@ -1619,6 +1710,13 @@ export function ShortsTemplateView({
       // Never bake multi-MB EQ .ass or merged .ass into the pasted ONE-GO Colab snippet.
       // Colab generates EQ.ass natively from ONE_GO_MAIN_DRIVE_PATH in seconds, keeping the snippet ~150-350 KB.
       embeddedEqAssText: undefined,
+      embeddedChannelAssText: template.showHandle ? channelAssText : undefined,
+      channelTopLine: template.handleTopLine ?? '@far',
+      channelGroupX: template.handleX ?? Math.round(template.width / 2),
+      channelPresetLines: activeChannelPreset.lines,
+      channelPresetStyleLines: activeChannelPreset.styleLines,
+      channelPresetPlayResX: activeChannelPreset.playResX,
+      channelPresetPlayResY: activeChannelPreset.playResY,
       embeddedSubtitleAssText:
         hasRealAudio &&
         includeSubtitles &&
@@ -1672,6 +1770,12 @@ export function ShortsTemplateView({
       template.videoOffsetY,
       template.videoZoom,
       template.faceHeadroomBias,
+      template.showHandle,
+      template.handleTopLine,
+      template.handleX,
+      template.width,
+      channelAssText,
+      activeChannelPreset,
       faceTrack,
       recordedFaceTrack,
       includeAssInRender,
@@ -2397,7 +2501,7 @@ export function ShortsTemplateView({
     }
   };
 
-  /** Explicit EQ .ass generation: writes the EQ .ass (incl. Channel handle line) into the temp project folder. */
+  /** Explicit EQ .ass generation: writes clean eq.ass + standalone channel.ass into the temp project folder. */
   const handleGenerateEqAss = async () => {
     setIsGeneratingEqAss(true);
     setEqAssStatus(null);
@@ -2406,8 +2510,15 @@ export function ShortsTemplateView({
       if (!saved) {
         throw new Error('Could not save the EQ .ass file.');
       }
+      if (template.showHandle) {
+        await saveFileToTemp('channel.ass', channelAssText, 'utf8', activeProjectId);
+      }
       setEqAssSavedPath(saved);
-      setEqAssStatus('EQ .ass generated (equalizer Dialogue lines + dedicated Channel handle line) and saved into the temp project folder.');
+      setEqAssStatus(
+        template.showHandle
+          ? 'EQ .ass (pure equalizer) and standalone channel.ass saved into the temp project folder.'
+          : 'Pure EQ .ass generated and saved into the temp project folder.',
+      );
       showToast(`EQ .ass saved: ${saved}`);
     } catch (err) {
       setEqAssStatus(err instanceof Error ? err.message : 'EQ .ass generation failed.');
@@ -2456,7 +2567,7 @@ export function ShortsTemplateView({
         throw new Error('Could not save merged_eq_and_subs.ass into the temp project folder.');
       }
       setMergedAssSavedPath(saved);
-      setMergedAssStatus('merged_eq_and_subs.ass generated (EQ + subtitles combined) and saved into the temp project folder.');
+      setMergedAssStatus('merged_eq_and_subs.ass generated (EQ + channel.ass + subtitles combined) and saved into the temp project folder.');
       showToast(`merged_eq_and_subs.ass saved: ${saved}`);
     } catch (err) {
       setMergedAssStatus(err instanceof Error ? err.message : 'merged_eq_and_subs.ass generation failed.');
@@ -2566,6 +2677,10 @@ export function ShortsTemplateView({
       if (burnEq) {
         const eqSaved = await saveFileToTemp(eqAssFilename, getShortsEqAssText(effectiveDuration), 'utf8', activeProjectId);
         if (eqSaved) saved.push(eqSaved);
+      }
+      if (template.showHandle) {
+        const chSaved = await saveFileToTemp('channel.ass', channelAssText, 'utf8', activeProjectId);
+        if (chSaved) saved.push(chSaved);
       }
       if (burnSub) {
         const subSaved = await saveFileToTemp('subtitle.ass', subtitleAssResult.fullAss, 'utf8', activeProjectId);
@@ -2748,8 +2863,8 @@ export function ShortsTemplateView({
             {isYoutubeMode ? 'YouTube 16:9 Template Studio' : 'Phase 2: Shorts Glass Card Template'}
           </h1>
           <p className="mt-0.5 text-xs text-[#8B939E]">
-            The live preview stays pinned as you scroll the right sidebar. Switch whole-video styles in{' '}
-            <span className="font-mono text-[#CBD2DC]">Styles</span>, pick a{' '}
+            The live preview stays pinned as you scroll the right sidebar. Switch whole-video themes in{' '}
+            <span className="font-mono text-[#CBD2DC]">Themes</span>, pick a{' '}
             <span className="font-mono text-[#CBD2DC]">Motion Graphic</span> background or upload media,
             and adjust <span className="font-mono text-[#CBD2DC]">EQ X/Y</span> placement or format resolution anytime.
           </p>
@@ -2841,6 +2956,9 @@ export function ShortsTemplateView({
             effectiveDuration={effectiveDuration}
             videoStyle={activeVideoStyle}
             finalizedSubtitleAss={includeSubtitles ? finalizedAssText : null}
+            previewMergedAss={previewMergedAss}
+            mergedAssText={mergedPreviewAssText}
+            channelPreset={activeChannelPreset}
             subtitleFontRevision={subtitleFontRevision}
             onMediaMeta={handleMediaMeta}
             onMediaError={handleMediaError}
@@ -2849,7 +2967,7 @@ export function ShortsTemplateView({
           {/* Media slots & transport bar */}
           <div className="rounded-lg border border-[#262A30] bg-[#181B1F] p-4 space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
                 <button
                   type="button"
                   onClick={onTogglePlay}
@@ -2862,6 +2980,34 @@ export function ShortsTemplateView({
                   )}
                   <span>{isPlaying ? 'Pause preview' : 'Play synced preview'}</span>
                 </button>
+                <div
+                  role="group"
+                  aria-label="Preview overlay source"
+                  className="inline-flex h-9 items-center rounded-md border border-[#2F353F] bg-[#111315] p-0.5 text-[11px]"
+                >
+                  <button
+                    type="button"
+                    onClick={() => setPreviewMergedAss(false)}
+                    className={`h-8 rounded px-2.5 font-medium transition-colors ${
+                      !previewMergedAss
+                        ? 'bg-[#2A3038] text-[#E6E9ED]'
+                        : 'text-[#8B939E] hover:text-[#CBD2DC]'
+                    }`}
+                  >
+                    Live
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setPreviewMergedAss(true)}
+                    className={`h-8 rounded px-2.5 font-mono font-medium transition-colors ${
+                      previewMergedAss
+                        ? 'bg-[#E86A33] text-[#111315]'
+                        : 'text-[#8B939E] hover:text-[#CBD2DC]'
+                    }`}
+                  >
+                    merged.ass
+                  </button>
+                </div>
                 <span className="font-mono text-xs text-[#8B939E] tabular-nums">
                   {formatShortDur(currentTime)} / {formatShortDur(effectiveDuration)}
                 </span>
@@ -3518,6 +3664,79 @@ export function ShortsTemplateView({
           onCreateFaceTrackJson={() => void handleCreateFaceTrackJson()}
           isCreatingFaceJson={isCreatingFaceJson}
           faceJsonStatus={faceJsonStatus}
+          channelPresets={channelPresets}
+          activeChannelPreset={activeChannelPreset}
+          onSelectChannelPreset={(presetId) => {
+            const found = channelPresets.find((p) => p.id === presetId);
+            if (!found) return;
+            const topLn = found.lines.find((l) => l.role === 'top')?.text;
+            const mainLn = found.lines.find((l) => l.role === 'main')?.text;
+            const sx = template.width / Math.max(1, found.playResX || template.width);
+            const sy = template.height / Math.max(1, found.playResY || template.height);
+            onTemplateChange({
+              channelPresetId: found.id,
+              handleFont: found.defaultFont || template.handleFont,
+              handleX: Math.round(found.anchorX * sx),
+              handleY: Math.round(found.anchorY * sy),
+              ...(topLn !== undefined ? { handleTopLine: topLn } : {}),
+              ...(mainLn !== undefined ? { handleText: mainLn } : {}),
+            });
+            showToast(`Applied channel preset "${found.name}".`);
+          }}
+          onSaveChannelPreset={async (preset) => {
+            setCustomChannelPresets((prev) => {
+              const next = [...prev.filter((p) => p.id !== preset.id), preset];
+              saveChannelPresetsToStorage(next);
+              return next;
+            });
+            try {
+              const resp = await fetch('/api/channel-presets', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(preset),
+              });
+              if (resp.ok) {
+                const data = (await resp.json()) as { presets?: ChannelAssPreset[] };
+                if (Array.isArray(data.presets)) {
+                  const clean = data.presets.filter((p) => !p.isBuiltIn);
+                  setCustomChannelPresets(clean);
+                  saveChannelPresetsToStorage(clean);
+                }
+              }
+            } catch {
+              // Saved in localStorage fallback
+            }
+            const topLn = preset.lines.find((l) => l.role === 'top')?.text;
+            const mainLn = preset.lines.find((l) => l.role === 'main')?.text;
+            const sx = template.width / Math.max(1, preset.playResX || template.width);
+            const sy = template.height / Math.max(1, preset.playResY || template.height);
+            onTemplateChange({
+              channelPresetId: preset.id,
+              handleFont: preset.defaultFont || template.handleFont,
+              handleX: Math.round(preset.anchorX * sx),
+              handleY: Math.round(preset.anchorY * sy),
+              ...(topLn !== undefined ? { handleTopLine: topLn } : {}),
+              ...(mainLn !== undefined ? { handleText: mainLn } : {}),
+            });
+            showToast(`Saved universal channel preset "${preset.name}".`);
+          }}
+          onDeleteChannelPreset={async (presetId) => {
+            setCustomChannelPresets((prev) => {
+              const next = prev.filter((p) => p.id !== presetId);
+              saveChannelPresetsToStorage(next);
+              return next;
+            });
+            try {
+              await fetch(`/api/channel-presets/${encodeURIComponent(presetId)}`, { method: 'DELETE' });
+            } catch {
+              // ignore offline delete error
+            }
+            if (template.channelPresetId === presetId) {
+              onTemplateChange({ channelPresetId: 'builtin-default-channel' });
+            }
+            showToast('Deleted channel preset.');
+          }}
+          onDownloadChannelAss={() => downloadTextFile(channelAssText, 'channel.ass')}
           faceJsonError={faceJsonError}
           faceJsonSavedPath={faceJsonSavedPath}
           faceJobPercent={faceJobPercent}
