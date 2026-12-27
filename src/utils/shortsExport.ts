@@ -43,6 +43,8 @@ export interface ShortsExportMeta {
   /** Background music track file (mixed under the main audio). */
   bgMusicFilename?: string;
   bgMusicSavedPath?: string;
+  bgMusicDriveColabPath?: string;
+  bgMusicDriveFileId?: string;
   /** Which .ass file gets burned in: merged (EQ+subs), EQ only, subtitles only, or none. */
   assBurnMode?: AssBurnMode;
   /** When true, emit section "Main Video Framing" #@param controls in the generated Colab cell (default false = hidden). */
@@ -485,13 +487,14 @@ export function generateShortsFfmpegCommand(
 
   // Composite main clip underneath the transparent overlay PNG cutout
   const fontsDirEsc = escapeFilterValue(meta.fontsDir || 'fonts');
-  const isVhs = meta.videoStyle?.rendererKind === 'vhs-grunge';
+  const isVhs = meta.videoStyle?.rendererKind === 'vhs-grunge' || meta.videoStyle?.rendererKind === 'vhs2';
+  const isVhs1 = meta.videoStyle?.rendererKind === 'vhs-grunge';
   const vhsFx = isVhs ? buildBlueprintFfmpegFilters(meta.videoStyle, w, h) : null;
   const vhsExtras: string[] = [];
   if (vhsFx) {
     vhsExtras.push(...vhsFx.gradeFilters);
-    if (vhsFx.scanlineFilter) vhsExtras.push(vhsFx.scanlineFilter);
-    if (vhsFx.filmBorderHeightPx > 0) {
+    if (isVhs1 && vhsFx.scanlineFilter) vhsExtras.push(vhsFx.scanlineFilter);
+    if (isVhs1 && vhsFx.filmBorderHeightPx > 0) {
       const hex = vhsFx.filmBorderColor.replace('#', '0x');
       vhsExtras.push(
         `drawbox=x=0:y=0:w=iw:h=${vhsFx.filmBorderHeightPx}:color=${hex}:t=fill`,

@@ -19,8 +19,8 @@ import {
   parseAssForPreview,
   type ParsedPreviewSubtitleDoc,
 } from '../utils/assSubtitlePreview';
-import type { VideoStyleBlueprint } from '../types/videoStyle';
-import { renderVhsBlueprintScene } from '../utils/vhsSceneRenderer';
+import { isVhsRendererKind, type VideoStyleBlueprint } from '../types/videoStyle';
+import { renderVhs2BlueprintScene, renderVhsBlueprintScene } from '../utils/vhsSceneRenderer';
 import type { ChannelAssPreset } from '../utils/channelAss';
 
 export interface MediaSourceHandle {
@@ -978,7 +978,7 @@ export const ShortsTemplateCanvas = forwardRef<ShortsTemplateCanvasHandle, Short
     const motionTimeRef = useRef(1.5);
     useEffect(() => {
       if (template.bgMode !== 'motion') return;
-      if (videoStyle?.rendererKind === 'vhs-grunge' && !isPlaying) return;
+      if (isVhsRendererKind(videoStyle?.rendererKind) && !isPlaying) return;
       let raf = 0;
       let lastPerf = performance.now();
       let accum = 0;
@@ -1025,7 +1025,20 @@ export const ShortsTemplateCanvas = forwardRef<ShortsTemplateCanvasHandle, Short
         }
         ctx.save();
         ctx.setTransform(previewScale, 0, 0, previewScale, 0, 0);
-        if (videoStyle && videoStyle.rendererKind === 'vhs-grunge') {
+        if (videoStyle && videoStyle.rendererKind === 'vhs2') {
+          renderVhs2BlueprintScene({
+            ctx,
+            tpl: template,
+            blueprint: videoStyle,
+            eqConfig,
+            frame,
+            mainEl: mainElRef.current,
+            faceTrack,
+            currentTime,
+            effectiveDuration,
+            mode: 'preview',
+          });
+        } else if (videoStyle && videoStyle.rendererKind === 'vhs-grunge') {
           renderVhsBlueprintScene({
             ctx,
             tpl: template,
@@ -1088,7 +1101,20 @@ export const ShortsTemplateCanvas = forwardRef<ShortsTemplateCanvasHandle, Short
       off.height = template.height;
       const ctx = off.getContext('2d');
       if (!ctx) return null;
-      if (videoStyle && videoStyle.rendererKind === 'vhs-grunge') {
+      if (videoStyle && videoStyle.rendererKind === 'vhs2') {
+        renderVhs2BlueprintScene({
+          ctx,
+          tpl: template,
+          blueprint: videoStyle,
+          eqConfig,
+          frame,
+          mainEl: mainElRef.current,
+          faceTrack,
+          currentTime,
+          effectiveDuration,
+          mode,
+        });
+      } else if (videoStyle && videoStyle.rendererKind === 'vhs-grunge') {
         renderVhsBlueprintScene({
           ctx,
           tpl: template,

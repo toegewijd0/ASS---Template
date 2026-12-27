@@ -6,6 +6,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { DEFAULT_CONFIG } from '../types/equalizer';
 import { DEFAULT_SHORTS_TEMPLATE } from '../types/template';
+import { VHS_RED_GRUNGE_STYLE, VHS2_FILM_STRIP_STYLE } from '../types/videoStyle';
 import { computeVideoCropRect } from './faceFraming';
 import { MOTION_BG_PRESETS } from './motionBackgrounds';
 import {
@@ -621,3 +622,131 @@ test('generateColabOneGoEngine and generateColabRenderEngine never emit /app/app
   );
   assert.doesNotMatch(oneGo, /proj_mxzzcdc7jkdn5n/);
 });
+
+test('Colab & ONE-GO scripts emit pure-ASCII FFmpeg progress bar with ETA time remaining', () => {
+  const oneGo = generateColabOneGoEngine(
+    DEFAULT_CONFIG,
+    DEFAULT_SHORTS_TEMPLATE,
+    {
+      mainFilename: 'demo.mp4',
+      mainDriveColabPath: '/content/drive/MyDrive/demo/demo.mp4',
+    },
+  );
+  assert.match(oneGo, /def _run_ffmpeg_with_progress\(/);
+  assert.match(oneGo, /"-progress", "pipe:1"/);
+  assert.match(oneGo, /ETA \{eta_str\}/);
+  assert.match(oneGo, /_run_ffmpeg_with_progress\(ff_args, dur, label="Render"\)/);
+  assert.ok(/^[\x00-\x7F]*$/.test(oneGo), 'ONE-GO script must stay pure ASCII');
+});
+
+test('VHS Red Grunge emits tall film-strip window, sprocket overlay builder, skips glass card, and guards Drive mount', () => {
+  const staleCardPng = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
+  const vhsTpl = {
+    ...DEFAULT_SHORTS_TEMPLATE,
+    width: 1080,
+    height: 1920,
+    videoStyleId: VHS_RED_GRUNGE_STYLE.id,
+  };
+  const oneGo = generateColabOneGoEngine(DEFAULT_CONFIG, vhsTpl, {
+    mainFilename: 'speaker.mp4',
+    mainDriveColabPath: '/content/drive/MyDrive/demo/speaker.mp4',
+    videoStyle: VHS_RED_GRUNGE_STYLE,
+    embeddedOverlayPngDataUrl: staleCardPng,
+  });
+  const colab = generateColabRenderEngine(DEFAULT_CONFIG, vhsTpl, {
+    mainFilename: 'speaker.mp4',
+    mainDriveColabPath: '/content/drive/MyDrive/demo/speaker.mp4',
+    videoStyle: VHS_RED_GRUNGE_STYLE,
+  });
+
+  // Exact VHS film-strip window matching vhsSceneRenderer.ts (1080x1920, borderRatio=0.12)
+  assert.match(oneGo, /"video_style_renderer":\s*"vhs-grunge"/);
+  assert.match(oneGo, /"video_rect":\s*\[\s*27,\s*249,\s*1026,\s*1422\s*\]/);
+  assert.match(oneGo, /"show_player_controls":\s*False/);
+  assert.match(oneGo, /"card_blur":\s*0/);
+  assert.match(oneGo, /"film_strip_sprockets":\s*14/);
+  assert.match(oneGo, /"overlay_png_path":\s*"[^"]*overlay_vhs-grunge\.png"/);
+  assert.ok(oneGo.includes('def build_vhs_overlay_png('));
+  assert.ok(oneGo.includes('if renderer == "vhs-grunge":'));
+  // Must NOT embed stale Music Player glass-card PNG into ONE-GO bundle
+  assert.ok(!oneGo.includes('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwC'), 'Must never embed stale glass-card PNG in VHS ONE-GO');
+  // Must NOT cover sprocket cutouts with solid drawbox bars
+  assert.ok(!oneGo.includes('drawbox=x=0:y=ih-{bh}'), 'Must not paint solid drawbox over VHS sprocket cutouts');
+  // Pure ASCII & Drive mount guard in both scripts
+  assert.ok(/^[\x00-\x7F]*$/.test(oneGo), 'VHS ONE-GO script must stay pure ASCII');
+  for (const [label, script] of [
+    ['ONE-GO', oneGo],
+    ['Colab', colab],
+  ] as const) {
+    assert.ok(
+      script.includes('if os.path.ismount("/content/drive") or os.path.isdir("/content/drive/MyDrive"):'),
+      `${label} must skip Drive mount when already mounted`,
+    );
+  }
+  // Verify generated Python parses cleanly with python3 py_compile
+  const tmpPy = path.join(os.tmpdir(), `vhs_one_go_${Date.now()}.py`);
+  fs.writeFileSync(tmpPy, oneGo, 'utf8');
+  try {
+    execFileSync('python3', ['-m', 'py_compile', tmpPy], { stdio: 'pipe' });
+  } finally {
+    fs.rmSync(tmpPy, { force: true });
+  }
+});
+
+test('VHS2 emits 8-col sprocket frame, dusty rose colorchannelmixer, optimized smear, dynamic title, Drive bg music, excludes subtitles, and parses in Python 3', () => {
+  const vhs2Tpl = {
+    ...DEFAULT_SHORTS_TEMPLATE,
+    width: 1080,
+    height: 1920,
+    videoStyleId: VHS2_FILM_STRIP_STYLE.id,
+  };
+  const oneGo = generateColabOneGoEngine(DEFAULT_CONFIG, vhs2Tpl, {
+    mainFilename: 'speaker_clip.mp4',
+    mainDriveColabPath: '/content/drive/MyDrive/demo/speaker_clip.mp4',
+    videoStyle: VHS2_FILM_STRIP_STYLE,
+    includeSubtitlesInRender: true,
+    embeddedSubtitleAssText: '[Script Info]\nTitle: ShouldNotBeEmbedded\n',
+    bgMusicFilename: 'bed.mp3',
+    bgMusicDriveColabPath: '/content/drive/MyDrive/EQ_ASS_Music/bed.mp3',
+    bgMusicDriveFileId: 'drive-music-123',
+  });
+  const colab = generateColabRenderEngine(DEFAULT_CONFIG, vhs2Tpl, {
+    mainFilename: 'speaker_clip.mp4',
+    mainDriveColabPath: '/content/drive/MyDrive/demo/speaker_clip.mp4',
+    videoStyle: VHS2_FILM_STRIP_STYLE,
+  });
+
+  // Dynamic #@title contains the main video name (pure ASCII)
+  assert.match(oneGo, /^#@title ASS EQ Studio - speaker_clip \(ONE-GO VHS2\)/);
+  assert.match(oneGo, /"video_style_renderer":\s*"vhs2"/);
+  assert.match(oneGo, /"film_strip_sprockets":\s*8/);
+  assert.ok(oneGo.includes('colorchannelmixer='), 'VHS2 must emit colorchannelmixer dust-rose sepia grade');
+  assert.ok(oneGo.includes('vignette=angle=PI/4.2:eval=init'), 'VHS2 vignette must use eval=init for speed');
+  assert.ok(oneGo.includes('scale=270:480:force_original_aspect_ratio=increase'), 'VHS2 bleed blur must downscale first');
+  assert.ok(!oneGo.includes('s1_smear_src'), 'VHS2 must not use full-duration split=2 smear buffer');
+  assert.ok(oneGo.includes("eof_action=pass:repeatlast=0:enable='between(t,0,"), 'vhs2_intro overlay must guard EOF');
+  assert.ok(oneGo.includes('def build_vhs2_overlay_png('));
+  assert.ok(oneGo.includes('def build_vhs2_scanline_png('));
+  assert.ok(oneGo.includes('def build_vhs2_intro_glitch_clip('));
+  assert.ok(oneGo.includes('def build_vhs2_outro_card_png('));
+  assert.ok(oneGo.includes('want_sub = False if is_vhs2_style else'), 'VHS2 must exclude subtitles in render');
+  assert.ok(oneGo.includes('ONE_GO_HAS_EMBEDDED_SUB = False'), 'VHS2 must not embed subtitle.ass in ONE-GO bundle');
+  assert.match(oneGo, /"burn_subtitles":\s*False/);
+  assert.match(oneGo, /"include_subtitles":\s*False/);
+  assert.ok(!oneGo.includes('"subtitle.ass":'), 'VHS2 ONE-GO bundle must omit subtitle.ass payload');
+  assert.ok(oneGo.includes('ONE_GO_BG_MUSIC_DRIVE_PATH = "/content/drive/MyDrive/EQ_ASS_Music/bed.mp3"'));
+  assert.ok(oneGo.includes('ONE_GO_BG_MUSIC_DRIVE_ID = "drive-music-123"'));
+  assert.ok(oneGo.includes('"bg_music_path": "/content/drive/MyDrive/EQ_ASS_Music/bed.mp3"'));
+  assert.ok(oneGo.includes('overlay_vhs2.png'));
+  assert.ok(colab.includes('build_vhs2_overlay_png'));
+  assert.ok(/^[\x00-\x7F]*$/.test(oneGo), 'VHS2 ONE-GO script must stay pure ASCII');
+
+  const tmpPy = path.join(os.tmpdir(), `vhs2_one_go_${Date.now()}.py`);
+  fs.writeFileSync(tmpPy, oneGo, 'utf8');
+  try {
+    execFileSync('python3', ['-m', 'py_compile', tmpPy], { stdio: 'pipe' });
+  } finally {
+    fs.rmSync(tmpPy, { force: true });
+  }
+});
+

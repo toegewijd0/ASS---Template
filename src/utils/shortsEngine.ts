@@ -2571,8 +2571,9 @@ def run_subs_and_eq_pipeline(cfg):
     eff_dur = max(0.5, raw_main_t if raw_main_t > 0 else (probed_dur if probed_dur > 0.2 else float(cfg.get("duration_sec", 15))))
 
     burn_mode = str(cfg.get("ass_burn_mode") or "merged")
+    _is_vhs2_pipe = str(cfg.get("video_style_renderer") or "") == "vhs2"
     want_eq = burn_mode in ("merged", "eq")
-    want_sub = burn_mode in ("merged", "subs")
+    want_sub = False if _is_vhs2_pipe else (burn_mode in ("merged", "subs"))
     force_sub = bool(cfg.get("force_rebuild_subtitles", False))
 
     def _non_empty(p):
@@ -2974,7 +2975,272 @@ def _draw_speaker(draw, cx, cy, size, high, ccol, cop):
         draw.arc([cx + size * 0.08 - wr, cy - wr, cx + size * 0.08 + wr, cy + wr], start=-48, end=48, fill=col, width=lw)
 
 
+def _draw_vhs_sprocket_row(draw, w, border_h, y_top, count, bg_rgb):
+    safe_count = max(4, min(28, int(round(count))))
+    draw.rectangle([0, y_top, w, y_top + border_h], fill=(*bg_rgb, 255))
+    cell_w = w / float(safe_count)
+    hole_h = max(10, int(round(border_h * 0.48)))
+    hole_w = min(cell_w * 0.56, hole_h * (4.0 / 3.0))
+    hole_r = max(3, int(round(hole_h * 0.16)))
+    hy = y_top + (border_h - hole_h) / 2.0
+    for i in range(safe_count):
+        hx = i * cell_w + (cell_w - hole_w) / 2.0
+        draw.rounded_rectangle(
+            [hx, hy, hx + hole_w, hy + hole_h],
+            radius=hole_r,
+            fill=(9, 5, 4, 255),
+            outline=(210, 155, 130, 46),
+            width=max(1, int(round(w / 720.0))),
+        )
+    rail_y = (border_h - 2) if y_top == 0 else y_top
+    draw.rectangle([0, rail_y, w, rail_y + 2], fill=(201, 138, 122, 31))
+
+
+def build_vhs_overlay_png(out_path, cfg):
+    """Builds the 35mm VHS film-strip overlay mask matching vhsSceneRenderer.ts."""
+    w, h = int(cfg["width"]), int(cfg["height"])
+    bg_rgb = _hex_rgb(cfg.get("film_strip_border_color", "#1a0d0a"))
+    border_h = int(cfg.get("film_strip_border_h") or round(h * 0.12))
+    sprockets = int(cfg.get("film_strip_sprockets") or 14)
+    win_r = int(cfg.get("video_radius") or 6)
+    vx, vy, vw, vh = [int(v) for v in cfg["video_rect"]]
+
+    img = Image.new("RGBA", (w, h), (*bg_rgb, 255))
+    mask = Image.new("L", (w, h), 255)
+    md = ImageDraw.Draw(mask)
+    md.rounded_rectangle([vx, vy, vx + vw, vy + vh], radius=max(0, win_r), fill=0)
+    img.putalpha(mask)
+
+    draw = ImageDraw.Draw(img, "RGBA")
+    _draw_vhs_sprocket_row(draw, w, border_h, 0, sprockets, bg_rgb)
+    _draw_vhs_sprocket_row(draw, w, border_h, h - border_h, sprockets, bg_rgb)
+
+    Path(out_path).parent.mkdir(parents=True, exist_ok=True)
+    img.save(out_path, "PNG")
+    return out_path
+
+
+def build_vhs2_overlay_png(out_path, cfg):
+    """Builds exact reverse-engineered VHS2 8-column translucent sprocket mask."""
+    w, h = int(cfg["width"]), int(cfg["height"])
+    top_h = int(cfg.get("film_strip_border_h") or round(h * 0.145))
+    bot_h = int(cfg.get("film_strip_border_bot_h") or round(h * 0.11))
+    vx, vy, vw, vh = [int(v) for v in cfg["video_rect"]]
+    win_r = int(cfg.get("video_radius") or round(w * 0.024))
+    bleed_alpha = float(cfg.get("vhs2_sprocket_bleed_alpha", 0.78))
+
+    # Opaque pure black frame mask
+    mask = Image.new("L", (w, h), 255)
+    md = ImageDraw.Draw(mask)
+
+    # Punch fully transparent main speaker window
+    md.rounded_rectangle([vx, vy, vx + vw, vy + vh], radius=max(0, win_r), fill=0)
+
+    # Top warm espresso border strip (0 .. 1.8% h) lets dim frame bleed slightly
+    md.rectangle([0, 0, w, max(2, int(round(h * 0.018)))], fill=int(round(255 * 0.35)))
+
+    # 8-column sprocket holes (7 full + 2 edge halves) matching source_vhs.mp4
+    pitch = w / 8.0
+    hole_w = w * 0.082
+    hole_r = max(4, int(round(w * 0.014)))
+    top_hy = int(round(h * 0.026))
+    top_hh = max(16, int(round(top_h - top_hy - h * 0.016)))
+    bot_hy = int(round(h - bot_h + h * 0.012))
+    bot_hh = max(16, int(round(bot_h - h * 0.022)))
+    hole_alpha = max(140, min(225, int(round(255 * (bleed_alpha - 0.12)))))
+    for i in range(-1, 9):
+        cx = (i + 0.5) * pitch
+        hx = cx - hole_w / 2.0
+        if hx + hole_w < 0 or hx > w:
+            continue
+        md.rounded_rectangle([hx, top_hy, hx + hole_w, top_hy + top_hh], radius=hole_r, fill=hole_alpha)
+        md.rounded_rectangle([hx, bot_hy, hx + hole_w, bot_hy + bot_hh], radius=hole_r, fill=hole_alpha)
+
+    img = Image.new("RGBA", (w, h), (3, 1, 1, 255))
+    img.putalpha(mask)
+    Path(out_path).parent.mkdir(parents=True, exist_ok=True)
+    img.save(out_path, "PNG")
+    return out_path
+
+
+def build_vhs2_scanline_png(out_path, cfg):
+    """Generates sinusoidal ~22px (at 1920h) horizontal CRT scanlines for the VHS2 window only."""
+    w, h = int(cfg["width"]), int(cfg["height"])
+    vx, vy, vw, vh = [int(v) for v in cfg["video_rect"]]
+    period = max(8, int(round(h * 0.0117)))
+    opacity = max(0.08, min(0.55, float(cfg.get("vhs2_scanline_opacity", 0.30))))
+
+    arr = np.zeros((h, w, 4), dtype=np.uint8)
+    ys = np.arange(vh, dtype=np.float32)
+    wave = 0.5 + 0.5 * np.cos((ys / float(period)) * (2.0 * np.pi))
+    fine = np.where((ys.astype(np.int32) % 3) == 0, 0.14, 0.0).astype(np.float32)
+    alpha_row = np.clip((wave * opacity + fine) * 255.0, 0, 255).astype(np.uint8)
+    y0, y1 = max(0, vy), min(h, vy + vh)
+    x0, x1 = max(0, vx), min(w, vx + vw)
+    if y1 > y0 and x1 > x0:
+        arr[y0:y1, x0:x1, 0] = 10
+        arr[y0:y1, x0:x1, 1] = 2
+        arr[y0:y1, x0:x1, 2] = 2
+        arr[y0:y1, x0:x1, 3] = alpha_row[: (y1 - y0), None]
+
+    Path(out_path).parent.mkdir(parents=True, exist_ok=True)
+    Image.fromarray(arr, mode="RGBA").save(out_path, "PNG")
+    return out_path
+
+
+def build_vhs2_outro_card_png(out_path, cfg):
+    """Builds exact reverse-engineered VHS2 serrated film-edge 3-tier outro card."""
+    w, h = int(cfg["width"]), int(cfg["height"])
+    img = Image.new("RGB", (w, h), (6, 3, 3))
+    draw = ImageDraw.Draw(img, "RGBA")
+
+    top_band = int(round(h * 0.145))
+    bot_band = int(round(h * 0.13))
+    for y in range(top_band):
+        t = y / float(max(1, top_band))
+        c = (int(30 - 21 * t), int(14 - 10 * t), int(11 - 7 * t))
+        draw.line([(0, y), (w, y)], fill=c)
+    for i in range(bot_band):
+        t = i / float(max(1, bot_band))
+        y = h - bot_band + i
+        c = (int(9 + 29 * t), int(4 + 16 * t), int(4 + 14 * t))
+        draw.line([(0, y), (w, y)], fill=c)
+    draw.rectangle([0, top_band, w, top_band + 2], fill=(205, 145, 130, 62))
+    draw.rectangle([0, h - bot_band, w, h - bot_band + 2], fill=(205, 145, 130, 62))
+
+    # Serrated vertical film teeth on left/right edges
+    tooth_w = max(8, int(round(w * 0.024)))
+    tooth_h = max(4, int(round(h * 0.008)))
+    tooth_gap = max(4, int(round(tooth_h * 0.9)))
+    yy = top_band + 6
+    while yy < h - bot_band - tooth_h:
+        draw.rectangle([0, yy, tooth_w, yy + tooth_h], fill=(130, 75, 65, 62))
+        draw.rectangle([w - tooth_w, yy, w, yy + tooth_h], fill=(130, 75, 65, 62))
+        yy += tooth_h + tooth_gap
+
+    sc = min(w, h) / 1080.0
+    f_small = _find_font(max(22, int(round(52 * sc))), serif=False)
+    f_big = _find_font(max(26, int(round(66 * sc))), serif=False)
+
+    def _draw_centered(text, cy, font, color_rgb):
+        t = str(text or "").strip()
+        if not t:
+            return
+        try:
+            bb = draw.textbbox((0, 0), t, font=font)
+            tw, th = bb[2] - bb[0], bb[3] - bb[1]
+        except Exception:
+            tw, th = len(t) * 20, 40
+        tx, ty = (w - tw) / 2.0, cy - th / 2.0
+        for dx, dy in [(-2, 0), (2, 0), (0, -2), (0, 2)]:
+            draw.text((tx + dx, ty + dy), t, font=font, fill=(color_rgb[0], color_rgb[1], color_rgb[2], 64))
+        draw.text((tx, ty), t, font=font, fill=(*color_rgb, 255))
+
+    _draw_centered(cfg.get("outro_speaker") or "", h * 0.24, f_small, (244, 229, 229))
+    _draw_centered(cfg.get("outro_title") or "", h * 0.44, f_big, (244, 229, 229))
+    _draw_centered(cfg.get("outro_highlight") or "", h * 0.54, f_big, (229, 185, 53))
+    _draw_centered(cfg.get("outro_date") or "", h * 0.74, f_small, (244, 229, 229))
+
+    Path(out_path).parent.mkdir(parents=True, exist_ok=True)
+    img.save(out_path, "PNG")
+    return out_path
+
+
+def _vhs2_audio_envelope(audio_path, num_bins=48, dur_sec=0.55):
+    """Samples normalized opening audio amplitude envelope for dynamic VHS2 glitch reveal."""
+    if not audio_path or not os.path.exists(audio_path):
+        return [0.45 + 0.35 * abs(math.sin(i * 0.55)) for i in range(num_bins)]
+    try:
+        raw = subprocess.check_output(
+            [
+                "ffmpeg", "-v", "error", "-i", str(audio_path),
+                "-t", f"{max(0.25, dur_sec):.3f}",
+                "-ac", "1", "-ar", "8000", "-f", "s16le", "pipe:1",
+            ],
+            stderr=subprocess.DEVNULL,
+        )
+        samples = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
+        if samples.size < num_bins:
+            return [0.45 + 0.35 * abs(math.sin(i * 0.55)) for i in range(num_bins)]
+        chunks = np.array_split(np.abs(samples), num_bins)
+        env = [float(np.mean(c)) for c in chunks]
+        peak = max(env) or 1.0
+        return [max(0.15, min(1.0, v / peak)) for v in env]
+    except Exception:
+        return [0.45 + 0.35 * abs(math.sin(i * 0.55)) for i in range(num_bins)]
+
+
+def build_vhs2_intro_glitch_clip(main_path, audio_path, out_mp4, cfg, fps=30):
+    """Renders dynamic 0.00-0.55s VHS2 vertical audio-reactive column displacement intro."""
+    vx, vy, vw, vh = [int(v) for v in cfg["video_rect"]]
+    intro_dur = max(0.30, float(cfg.get("vhs2_intro_glitch_sec", 0.55)))
+    fade_in = max(0.08, min(intro_dur * 0.45, float(cfg.get("vhs2_intro_fade_sec", 0.18))))
+    n_frames = max(6, int(round(intro_dur * fps)))
+    cols = 48
+    env = _vhs2_audio_envelope(audio_path, num_bins=cols, dur_sec=intro_dur)
+
+    # Extract first speaker frame already cropped & VHS2-graded
+    tmp_f0 = str(Path(out_mp4).with_suffix(".f0.png"))
+    gf = ",".join(str(x) for x in (cfg.get("vhs_grade_filters") or []))
+    vf = f"scale={vw}:{vh}:force_original_aspect_ratio=increase,crop={vw}:{vh}" + (f",{gf}" if gf else "")
+    subprocess.run(
+        ["ffmpeg", "-y", "-v", "error", "-ss", "0.25", "-i", str(main_path), "-vf", vf, "-frames:v", "1", tmp_f0],
+        check=False,
+    )
+    if not os.path.exists(tmp_f0):
+        return None
+    base_arr = np.array(Image.open(tmp_f0).convert("RGB"))
+    try:
+        os.remove(tmp_f0)
+    except Exception:
+        pass
+
+    enc = subprocess.Popen(
+        [
+            "ffmpeg", "-y", "-v", "error",
+            "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{vw}x{vh}", "-r", str(fps), "-i", "pipe:0",
+            "-c:v", "libx264", "-preset", "ultrafast", "-crf", "16", "-pix_fmt", "yuv420p", str(out_mp4),
+        ],
+        stdin=subprocess.PIPE,
+    )
+    try:
+        col_edges = np.linspace(0, vw, cols + 1, dtype=int)
+        for fi in range(n_frames):
+            t = fi / float(max(1, fps))
+            out_arr = np.full((vh, vw, 3), (8, 3, 3), dtype=np.uint8)
+            if t >= fade_in * 0.5:
+                gain = min(1.0, (t - fade_in * 0.5) / max(0.01, fade_in))
+                prog = max(0.0, min(1.0, (t - fade_in) / max(0.01, intro_dur - fade_in)))
+                strength = (1.0 - prog * prog) * vh * 0.40
+                for c in range(cols):
+                    x0, x1 = col_edges[c], col_edges[c + 1]
+                    if x1 <= x0:
+                        continue
+                    arch = math.sin((c / float(max(1, cols - 1))) * math.pi)
+                    wave = math.sin(c * 0.9 + t * 42.0) * 0.65 + math.cos(c * 1.9 - t * 31.0) * 0.35
+                    dy = int(round(wave * (0.35 + env[c] * 0.95) * (0.35 + arch) * strength))
+                    out_arr[:, x0:x1] = np.roll(base_arr[:, x0:x1], dy, axis=0)
+                if gain < 0.99:
+                    out_arr = (out_arr.astype(np.float32) * gain).astype(np.uint8)
+            enc.stdin.write(out_arr.tobytes())
+        enc.stdin.close()
+        enc.wait(timeout=30)
+        return str(out_mp4) if enc.returncode == 0 and os.path.exists(out_mp4) else None
+    except Exception:
+        try:
+            enc.kill()
+        except Exception:
+            pass
+        return None
+
+
 def build_card_overlay_png(out_path, cfg):
+    renderer = str(cfg.get("video_style_renderer") or "glass-card").strip().lower()
+    if renderer == "vhs-grunge":
+        return build_vhs_overlay_png(out_path, cfg)
+    if renderer == "vhs2":
+        return build_vhs2_overlay_png(out_path, cfg)
+
     w, h = int(cfg["width"]), int(cfg["height"])
     cx, cy, cw, ch = cfg["card_rect"]
     vx, vy, vw, vh = cfg["video_rect"]
@@ -3426,6 +3692,125 @@ def _render_framed_main_video(main_path, usable, vw, vh, fps, transition_mode, w
             pass
 
 
+def _fmt_eta_sec(sec):
+    s = max(0, int(round(float(sec or 0.0))))
+    h, rem = divmod(s, 3600)
+    m, sec_i = divmod(rem, 60)
+    if h > 0:
+        return f"{h:02d}:{m:02d}:{sec_i:02d}"
+    return f"{m:02d}:{sec_i:02d}"
+
+
+def _run_ffmpeg_with_progress(ff_args, total_dur_sec, label="Render"):
+    import sys as _sys
+    import time as _time
+    import threading as _threading
+
+    dur = max(0.1, float(total_dur_sec or 0.1))
+    cmd = [ff_args[0], "-progress", "pipe:1", "-nostats", "-loglevel", "warning"] + list(ff_args[1:])
+    t0 = _time.monotonic()
+    stderr_lines = []
+
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        bufsize=1,
+        universal_newlines=True,
+    )
+
+    def _drain_stderr():
+        try:
+            for ln in proc.stderr:
+                stderr_lines.append(ln)
+                if len(stderr_lines) > 200:
+                    del stderr_lines[:100]
+        except Exception:
+            pass
+
+    err_t = _threading.Thread(target=_drain_stderr, daemon=True)
+    err_t.start()
+
+    cur_sec = 0.0
+    speed_txt = ""
+    fps_txt = ""
+    last_draw = 0.0
+    last_pct = -1.0
+    bar_w = 24
+
+    def _draw(done=False):
+        pct = 100.0 if done else min(99.9, max(0.0, (cur_sec / dur) * 100.0))
+        filled = int(round((pct / 100.0) * bar_w))
+        bar = "#" * filled + "-" * (bar_w - filled)
+        elapsed = max(0.01, _time.monotonic() - t0)
+        if done:
+            eta_str = "00:00"
+        elif cur_sec > 0.2:
+            rate = cur_sec / elapsed
+            eta_str = _fmt_eta_sec(max(0.0, (dur - cur_sec) / max(1e-4, rate)))
+        else:
+            eta_str = "--:--"
+        extra = ""
+        if speed_txt:
+            extra += f" | {speed_txt}"
+        if fps_txt:
+            extra += f" | {fps_txt}fps"
+        line = (
+            f"\r[{label}] [{bar}] {pct:5.1f}% | "
+            f"{_fmt_eta_sec(cur_sec)}/{_fmt_eta_sec(dur)} | "
+            f"ETA {eta_str}{extra}   "
+        )
+        _sys.stdout.write(line)
+        _sys.stdout.flush()
+
+    try:
+        for raw in proc.stdout:
+            ln = raw.strip()
+            if not ln or "=" not in ln:
+                continue
+            k, v = ln.split("=", 1)
+            v = v.strip()
+            if k in ("out_time_us", "out_time_ms"):
+                try:
+                    us = float(v)
+                    if us >= 0:
+                        cur_sec = max(cur_sec, us / 1_000_000.0)
+                except Exception:
+                    pass
+            elif k == "out_time" and ":" in v:
+                try:
+                    parts = v.split(":")
+                    sec_val = int(parts[0]) * 3600 + int(parts[1]) * 60 + float(parts[2])
+                    cur_sec = max(cur_sec, sec_val)
+                except Exception:
+                    pass
+            elif k == "speed" and v and v != "N/A":
+                speed_txt = v
+            elif k == "fps" and v and v != "0.00":
+                fps_txt = v
+            elif k == "progress":
+                now = _time.monotonic()
+                pct_now = min(100.0, (cur_sec / dur) * 100.0)
+                if v == "end":
+                    _draw(done=True)
+                elif (now - last_draw) >= 0.45 or (pct_now - last_pct) >= 1.0:
+                    _draw(done=False)
+                    last_draw = now
+                    last_pct = pct_now
+    finally:
+        proc.wait()
+        err_t.join(timeout=2.0)
+
+    _sys.stdout.write("\n")
+    _sys.stdout.flush()
+    if proc.returncode != 0:
+        tail = "".join(stderr_lines[-40:]).strip()
+        if tail:
+            print(f"[FFMPEG ERROR]\n{tail}")
+        raise subprocess.CalledProcessError(proc.returncode, cmd)
+
+
 def run_shorts_render(cfg):
     if not shutil.which("ffmpeg"):
         raise RuntimeError("FFmpeg not found on PATH.")
@@ -3471,9 +3856,33 @@ def run_shorts_render(cfg):
         audio_src = main_path
     extracted_audio = extract_audio_to_temp(audio_src, temp_dir=str(work)) if audio_src and os.path.exists(audio_src) else None
 
+    style_renderer = str(cfg.get("video_style_renderer") or "glass-card").strip().lower()
+    is_vhs_style = (style_renderer == "vhs-grunge")
+    is_vhs2_style = (style_renderer == "vhs2")
     raw_ov = str(cfg.get("overlay_png_path") or "temp_audio/shorts_card_overlay_transparent.png").strip()
     overlay_png = resolve_media_path(raw_ov, app_root, work)
-    if not overlay_png or not os.path.exists(overlay_png):
+    vhs2_scan_png = None
+    vhs2_outro_png = None
+    vhs2_intro_mp4 = None
+    # Non-glass-card themes always regenerate their exact theme overlay PNG so a stale
+    # Music Player glass card PNG can never leak into VHS / VHS2 (or future theme) renders.
+    if is_vhs2_style:
+        overlay_png = str(work / "overlay_vhs2.png")
+        build_vhs2_overlay_png(overlay_png, cfg)
+        vhs2_scan_png = str(work / "vhs2_scanlines.png")
+        build_vhs2_scanline_png(vhs2_scan_png, cfg)
+        if dur > 5.0:
+            vhs2_outro_png = str(work / "vhs2_outro.png")
+            build_vhs2_outro_card_png(vhs2_outro_png, cfg)
+        if has_main and main_is_video and dur > 1.5:
+            cand_intro = str(work / "_vhs2_intro_glitch.mp4")
+            vhs2_intro_mp4 = build_vhs2_intro_glitch_clip(main_path, extracted_audio, cand_intro, cfg, fps=fps)
+        print(f"[THEME] Using VHS2 reverse-engineered film-strip overlay -> {overlay_png}")
+    elif is_vhs_style:
+        overlay_png = str(work / f"overlay_{style_renderer}.png")
+        build_card_overlay_png(overlay_png, cfg)
+        print(f"[THEME] Using {style_renderer} film-strip overlay -> {overlay_png}")
+    elif not overlay_png or not os.path.exists(overlay_png):
         overlay_png = str(work / "shorts_card_overlay_transparent.png")
         build_card_overlay_png(overlay_png, cfg)
 
@@ -3481,7 +3890,27 @@ def run_shorts_render(cfg):
     raw_bg = str(cfg.get("custom_bg_path") or "").strip()
     custom_bg = resolve_media_path(raw_bg, app_root, work) if raw_bg else ""
     bg_is_video = False
-    if bg_mode == "none" or cfg.get("disable_background"):
+    if is_vhs2_style:
+        base_hex = str(cfg.get("film_strip_border_color") or "#1c0d0b")
+        base_rgb = _hex_rgb(base_hex)
+        bg_path = str(work / "_vhs2_base.png")
+        try:
+            from PIL import Image as _PILImage
+            _PILImage.new("RGB", (w, h), base_rgb).save(bg_path, "PNG")
+        except Exception:
+            subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-f", "lavfi", "-i", f"color=c={base_hex.replace('#', '0x')}:s={w}x{h}:d=1", "-frames:v", "1", bg_path], check=False)
+        bg_is_video = False
+    elif is_vhs_style:
+        base_hex = str(cfg.get("film_strip_border_color") or "#1a0d0a")
+        base_rgb = _hex_rgb(base_hex)
+        bg_path = str(work / f"_{style_renderer}_base.png")
+        try:
+            from PIL import Image as _PILImage
+            _PILImage.new("RGB", (w, h), base_rgb).save(bg_path, "PNG")
+        except Exception:
+            subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-f", "lavfi", "-i", f"color=c={base_hex.replace('#', '0x')}:s={w}x{h}:d=1", "-frames:v", "1", bg_path], check=False)
+        bg_is_video = False
+    elif bg_mode == "none" or cfg.get("disable_background"):
         bg_path = str(work / "_black_bg.png")
         try:
             from PIL import Image as _PILImage
@@ -3560,6 +3989,20 @@ def run_shorts_render(cfg):
             else:
                 ff_args += ["-loop", "1", "-t", f"{dur:.2f}", "-i", main_path]
 
+        vhs2_scan_idx = None
+        vhs2_intro_idx = None
+        vhs2_outro_idx = None
+        if is_vhs2_style:
+            if vhs2_scan_png and os.path.exists(vhs2_scan_png):
+                vhs2_scan_idx = len([x for x in ff_args if x == "-i"])
+                ff_args += ["-loop", "1", "-t", f"{dur:.2f}", "-i", vhs2_scan_png]
+            if vhs2_intro_mp4 and os.path.exists(vhs2_intro_mp4):
+                vhs2_intro_idx = len([x for x in ff_args if x == "-i"])
+                ff_args += ["-i", vhs2_intro_mp4]
+            if vhs2_outro_png and os.path.exists(vhs2_outro_png):
+                vhs2_outro_idx = len([x for x in ff_args if x == "-i"])
+                ff_args += ["-loop", "1", "-t", f"{dur:.2f}", "-i", vhs2_outro_png]
+
         filters = []
         bg_fit = cfg.get("bg_fit", "cover")
         bg_scale = (f"scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:black"
@@ -3575,7 +4018,7 @@ def run_shorts_render(cfg):
         filters.append("[blackbase][bgv]overlay=0:0:eof_action=pass[bgraw]")
 
         cx, cy, cw, ch = cfg["card_rect"]
-        if float(cfg.get("card_blur", 0)) > 0:
+        if not is_vhs_style and not is_vhs2_style and float(cfg.get("card_blur", 0)) > 0:
             sigma = max(1, round(float(cfg["card_blur"]) * 0.65))
             filters += [
                 "[bgraw]split=2[bgbase][bgforblur]",
@@ -3585,33 +4028,75 @@ def run_shorts_render(cfg):
         else:
             filters.append("[bgraw]copy[stage0]")
 
+        vhs_main_filters = []
+        if is_vhs_style or is_vhs2_style:
+            for gf in (cfg.get("vhs_grade_filters") or []):
+                vhs_main_filters.append(str(gf))
+            if is_vhs_style:
+                sc_flt = str(cfg.get("vhs_scanline_filter") or "").strip()
+                if sc_flt:
+                    vhs_main_filters.append(sc_flt)
+        vhs_main_part = ("," + ",".join(vhs_main_filters)) if vhs_main_filters else ""
+
         if has_main:
             if framed_main_path:
-                filters.append(f"[{main_idx}:v]fps={fps},setsar=1,format=yuv420p[mainclip]")
+                filters.append(f"[{main_idx}:v]fps={fps},setsar=1{vhs_main_part},format=yuv420p[mainclip_raw]")
             elif cfg.get("video_fit") == "contain":
-                filters.append(f"[{main_idx}:v]scale={vw}:{vh}:force_original_aspect_ratio=decrease,pad={vw}:{vh}:(ow-iw)/2:(oh-ih)/2:black,fps={fps},setsar=1,format=yuv420p[mainclip]")
+                filters.append(f"[{main_idx}:v]scale={vw}:{vh}:force_original_aspect_ratio=decrease,pad={vw}:{vh}:(ow-iw)/2:(oh-ih)/2:black,fps={fps},setsar=1{vhs_main_part},format=yuv420p[mainclip_raw]")
             elif single_scene_item is not None:
                 st, en = float(single_scene_item["st"]), float(single_scene_item["en"])
                 sx, sy, sw, sh = single_scene_item["crop"]
                 trim_prefix = f"trim=start={st:.3f}:end={en:.3f},setpts=PTS-STARTPTS," if st > 0.05 else ""
                 filters.append(
                     f"[{main_idx}:v]{trim_prefix}crop=w={sw}:h={sh}:x={sx}:y={sy},"
-                    f"scale={vw}:{vh}:flags=lanczos,fps={fps},setsar=1,format=yuv420p[mainclip]"
+                    f"scale={vw}:{vh}:flags=lanczos,fps={fps},setsar=1{vhs_main_part},format=yuv420p[mainclip_raw]"
                 )
             elif main_is_video and cfg.get("video_frame_mode") == "auto-face":
-                filters.append(f"[{main_idx}:v]scale={vw}:{vh}:force_original_aspect_ratio=increase,crop={vw}:{vh},fps={fps},setsar=1,format=yuv420p[mainclip]")
+                filters.append(f"[{main_idx}:v]scale={vw}:{vh}:force_original_aspect_ratio=increase,crop={vw}:{vh},fps={fps},setsar=1{vhs_main_part},format=yuv420p[mainclip_raw]")
             else:
                 ox = (max(-100, min(100, float(cfg.get("video_offset_x", 0)))) + 100.0) / 200.0
                 oy = (max(-100, min(100, float(cfg.get("video_offset_y", 0)))) + 100.0) / 200.0
                 cw_e = f"if(gt(iw/ih\\,{ratio:.4f})\\,ih*{ratio:.4f}/{zoom:.2f}\\,iw/{zoom:.2f})"
                 ch_e = f"if(gt(iw/ih\\,{ratio:.4f})\\,ih/{zoom:.2f}\\,iw/{ratio:.4f}/{zoom:.2f})"
-                filters.append(f"[{main_idx}:v]crop=w='{cw_e}':h='{ch_e}':x='(iw-ow)*{ox:.3f}':y='(ih-oh)*{oy:.3f}',scale={vw}:{vh},fps={fps},setsar=1,format=yuv420p[mainclip]")
-            filters.append(f"[stage0][mainclip]overlay={vx}:{vy}:eof_action=repeat[stage1]")
+                filters.append(f"[{main_idx}:v]crop=w='{cw_e}':h='{ch_e}':x='(iw-ow)*{ox:.3f}':y='(ih-oh)*{oy:.3f}',scale={vw}:{vh},fps={fps},setsar=1{vhs_main_part},format=yuv420p[mainclip_raw]")
+
+            if is_vhs2_style:
+                # Split graded speaker video: downscaled blurred dark copy bleeds through translucent sprocket cutouts (16x faster & tiny RAM!).
+                filters.append("[mainclip_raw]split=2[mc_win][mc_bleed_src]")
+                filters.append(f"[mc_bleed_src]scale=270:480:force_original_aspect_ratio=increase,crop=270:480,gblur=sigma=5,eq=brightness=-0.18:saturation=0.90,scale={w}:{h}:flags=fast_bilinear[mc_bleed]")
+                filters.append("[stage0][mc_bleed]overlay=0:0:eof_action=repeat[stage0_b]")
+                intro_dur_v2 = float(cfg.get("vhs2_intro_glitch_sec", 0.55))
+                smear_dur_v2 = float(cfg.get("vhs2_smear_sec", 0.70))
+                outro_dur_v2 = float(cfg.get("vhs2_outro_sec", 2.90))
+                if vhs2_intro_idx is not None:
+                    filters.append(f"[{vhs2_intro_idx}:v]fps={fps},setsar=1,format=yuv420p[vhs2_intro]")
+                    filters.append(f"[stage0_b][mc_win]overlay={vx}:{vy}:eof_action=repeat[stage1_pre]")
+                    filters.append(f"[stage1_pre][vhs2_intro]overlay={vx}:{vy}:eof_action=pass:repeatlast=0:enable='between(t,0,{intro_dur_v2:.3f})'[stage1]")
+                else:
+                    filters.append(f"[stage0_b][mc_win]overlay={vx}:{vy}:eof_action=repeat[stage1]")
+                if vhs2_outro_idx is not None and dur > 5.0:
+                    smear_st = max(intro_dur_v2 + 0.5, dur - outro_dur_v2 - smear_dur_v2)
+                    outro_st = max(smear_st + 0.2, dur - outro_dur_v2)
+                    # Inline timeline-enabled smear avoids full-duration split=2 buffers that crash/hang Colab on long videos.
+                    filters.append(
+                        f"[stage1]gblur=sigma=24:steps=1:enable='between(t,{smear_st:.3f},{outro_st:.3f})',"
+                        f"eq=brightness=-0.22:saturation=1.25:enable='between(t,{smear_st:.3f},{outro_st:.3f})',"
+                        f"drawbox=x=0:y=0:w=iw:h=ih:color=0x3a0808@0.42:t=fill:enable='between(t,{smear_st:.3f},{outro_st:.3f})'[stage1_sm]"
+                    )
+                else:
+                    filters.append("[stage1]copy[stage1_sm]")
+                if vhs2_scan_idx is not None:
+                    filters.append(f"[stage1_sm][{vhs2_scan_idx}:v]overlay=0:0:shortest=1[stage1_sc]")
+                else:
+                    filters.append("[stage1_sm]copy[stage1_sc]")
+            else:
+                filters.append("[mainclip_raw]copy[mainclip]")
+                filters.append(f"[stage0][mainclip]overlay={vx}:{vy}:eof_action=repeat[stage1_sc]")
         else:
-            filters.append("[stage0]copy[stage1]")
+            filters.append("[stage0]copy[stage1_sc]")
 
         want_eq = bool(cfg.get("burn_eq_ass", cfg.get("include_ass", True)))
-        want_sub = bool(cfg.get("burn_subtitles", cfg.get("include_subtitles", False)))
+        want_sub = False if is_vhs2_style else bool(cfg.get("burn_subtitles", cfg.get("include_subtitles", False)))
         raw_eq_ass = str(cfg.get("eq_ass_path") or "").strip() if want_eq else ""
         raw_sub_ass = str(cfg.get("subtitle_ass_path") or "").strip() if want_sub else ""
         raw_merged_ass = str(cfg.get("merged_ass_path") or "temp_audio/merged_eq_and_subs.ass").strip()
@@ -3647,23 +4132,14 @@ def run_shorts_render(cfg):
             print(f"[ASS STATS] Burning EQ={_b_eq} | Channel={_b_ch} | SUB={_b_sub} active Dialogue(s) from {burn_ass}")
             _warn_missing_ass_fonts(_b_st, fonts_dir, _b_ev)
 
-        vhs_extras = []
-        if str(cfg.get("video_style_renderer") or "") == "vhs-grunge":
-            for gf in (cfg.get("vhs_grade_filters") or []):
-                vhs_extras.append(str(gf))
-            sc_flt = str(cfg.get("vhs_scanline_filter") or "").strip()
-            if sc_flt:
-                vhs_extras.append(sc_flt)
-            bh = int(cfg.get("film_strip_border_h") or 0)
-            if bh > 0:
-                bcol = str(cfg.get("film_strip_border_color") or "#1a0d0a").replace("#", "0x")
-                vhs_extras.append(f"drawbox=x=0:y=0:w=iw:h={bh}:color={bcol}:t=fill")
-                vhs_extras.append(f"drawbox=x=0:y=ih-{bh}:w=iw:h={bh}:color={bcol}:t=fill")
-        vhs_part = ("," + ",".join(vhs_extras)) if vhs_extras else ""
-
         fonts_part = f":fontsdir='{escape_ass_filter_path(fonts_dir)}'" if fonts_dir.exists() else ""
         ass_part = f",ass='{escape_ass_filter_path(burn_ass)}'{fonts_part}" if burn_ass else ""
-        filters.append(f"[stage1][{ov_idx}:v]overlay=0:0:shortest=1{vhs_part}{ass_part},format=yuv420p[vout]")
+        if is_vhs2_style and vhs2_outro_idx is not None and dur > 5.0:
+            outro_st = max(1.0, dur - float(cfg.get("vhs2_outro_sec", 2.90)))
+            filters.append(f"[stage1_sc][{ov_idx}:v]overlay=0:0:shortest=1[stage_ov]")
+            filters.append(f"[stage_ov][{vhs2_outro_idx}:v]overlay=0:0:enable='gte(t,{outro_st:.3f})'{ass_part},format=yuv420p[vout]")
+        else:
+            filters.append(f"[stage1_sc][{ov_idx}:v]overlay=0:0:shortest=1{ass_part},format=yuv420p[vout]")
 
         audio_input_idx = None
         if use_external_audio or not (has_main and main_is_video):
@@ -3727,13 +4203,18 @@ def run_shorts_render(cfg):
             "-t", f"{dur:.2f}", "-movflags", "+faststart", out_mp4,
         ]
         print(f"Rendering final MP4 ({main_preset}, CRF {main_crf}, -t {dur:.2f}s) -> {out_mp4}")
-        subprocess.check_call(ff_args)
+        _run_ffmpeg_with_progress(ff_args, dur, label="Render")
         print(f"DONE -> {out_mp4}")
         return out_mp4
     finally:
         if framed_main_path and os.path.exists(framed_main_path):
             try:
                 os.remove(framed_main_path)
+            except Exception:
+                pass
+        if vhs2_intro_mp4 and os.path.exists(vhs2_intro_mp4):
+            try:
+                os.remove(vhs2_intro_mp4)
             except Exception:
                 pass
 
@@ -3758,9 +4239,21 @@ def render_preview_frame(cfg, preview_time_sec=0.0, out_png=None):
     dur = max(0.5, raw_main_t if raw_main_t > 0 else (probed_main_dur if probed_main_dur > 0.2 else float(cfg.get("duration_sec", 15))))
     t_sec = max(0.0, min(max(0.0, dur - 0.05), float(preview_time_sec or 0.0)))
 
+    style_renderer = str(cfg.get("video_style_renderer") or "glass-card").strip().lower()
+    is_vhs_style = (style_renderer == "vhs-grunge")
+    is_vhs2_style = (style_renderer == "vhs2")
     raw_ov = str(cfg.get("overlay_png_path") or "temp_audio/shorts_card_overlay_transparent.png").strip()
     overlay_png = resolve_media_path(raw_ov, app_root, work)
-    if not overlay_png or not os.path.exists(overlay_png):
+    vhs2_scan_png = None
+    if is_vhs2_style:
+        overlay_png = str(work / "overlay_vhs2.png")
+        build_vhs2_overlay_png(overlay_png, cfg)
+        vhs2_scan_png = str(work / "vhs2_scanlines.png")
+        build_vhs2_scanline_png(vhs2_scan_png, cfg)
+    elif is_vhs_style:
+        overlay_png = str(work / f"overlay_{style_renderer}.png")
+        build_card_overlay_png(overlay_png, cfg)
+    elif not overlay_png or not os.path.exists(overlay_png):
         overlay_png = str(work / "shorts_card_overlay_transparent.png")
         build_card_overlay_png(overlay_png, cfg)
 
@@ -3769,7 +4262,17 @@ def render_preview_frame(cfg, preview_time_sec=0.0, out_png=None):
     custom_bg = resolve_media_path(raw_bg, app_root, work) if raw_bg else ""
     bg_is_video = False
     bg_blank = False
-    if bg_mode == "none" or cfg.get("disable_background"):
+    if is_vhs_style or is_vhs2_style:
+        base_hex = str(cfg.get("film_strip_border_color") or ("#1c0d0b" if is_vhs2_style else "#1a0d0a"))
+        base_rgb = _hex_rgb(base_hex)
+        tmp_bg_png = str(work / f"_preview_{style_renderer}_base.png")
+        try:
+            from PIL import Image as _PILImage
+            _PILImage.new("RGB", (w, h), base_rgb).save(tmp_bg_png, "PNG")
+        except Exception:
+            subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-f", "lavfi", "-i", f"color=c={base_hex.replace('#', '0x')}:s={w}x{h}:d=1", "-frames:v", "1", tmp_bg_png], check=False)
+        bg_path = tmp_bg_png
+    elif bg_mode == "none" or cfg.get("disable_background"):
         tmp_bg_png = str(work / "_preview_bg_black.png")
         try:
             from PIL import Image as _PILImage
@@ -3794,7 +4297,7 @@ def render_preview_frame(cfg, preview_time_sec=0.0, out_png=None):
         bg_path = tmp_bg_png
 
     want_eq = bool(cfg.get("burn_eq_ass", cfg.get("include_ass", True)))
-    want_sub = bool(cfg.get("burn_subtitles", cfg.get("include_subtitles", False)))
+    want_sub = False if is_vhs2_style else bool(cfg.get("burn_subtitles", cfg.get("include_subtitles", False)))
     raw_eq_ass = str(cfg.get("eq_ass_path") or "").strip() if want_eq else ""
     raw_sub_ass = str(cfg.get("subtitle_ass_path") or "").strip() if want_sub else ""
     raw_merged_ass = str(cfg.get("merged_ass_path") or "temp_audio/merged_eq_and_subs.ass").strip()
@@ -3836,6 +4339,10 @@ def render_preview_frame(cfg, preview_time_sec=0.0, out_png=None):
     if has_main:
         main_idx = 2
         ff_args += (["-ss", f"{t_sec:.3f}", "-i", main_path] if main_is_video else ["-i", main_path])
+    vhs2_scan_idx = None
+    if is_vhs2_style and vhs2_scan_png and os.path.exists(vhs2_scan_png):
+        vhs2_scan_idx = len([x for x in ff_args if x == "-i"])
+        ff_args += ["-i", vhs2_scan_png]
 
     filters = []
     bg_fit = cfg.get("bg_fit", "cover")
@@ -3850,7 +4357,7 @@ def render_preview_frame(cfg, preview_time_sec=0.0, out_png=None):
     filters.append(f"[0:v]{bg_scale},setsar=1" + ("," + ",".join(bg_ex) if bg_ex else "") + ",format=yuv420p[bgraw]")
 
     cx, cy, cw, ch = cfg["card_rect"]
-    if float(cfg.get("card_blur", 0)) > 0:
+    if not is_vhs_style and not is_vhs2_style and float(cfg.get("card_blur", 0)) > 0:
         sigma = max(1, round(float(cfg["card_blur"]) * 0.65))
         filters += [
             "[bgraw]split=2[bgbase][bgforblur]",
@@ -3859,6 +4366,16 @@ def render_preview_frame(cfg, preview_time_sec=0.0, out_png=None):
         ]
     else:
         filters.append("[bgraw]copy[stage0]")
+
+    vhs_main_filters = []
+    if is_vhs_style or is_vhs2_style:
+        for gf in (cfg.get("vhs_grade_filters") or []):
+            vhs_main_filters.append(str(gf))
+        if is_vhs_style:
+            sc_flt = str(cfg.get("vhs_scanline_filter") or "").strip()
+            if sc_flt:
+                vhs_main_filters.append(sc_flt)
+    vhs_main_part = ("," + ",".join(vhs_main_filters)) if vhs_main_filters else ""
 
     vx, vy, vw, vh = cfg["video_rect"]
     ratio = vw / max(1, vh)
@@ -3876,7 +4393,7 @@ def render_preview_frame(cfg, preview_time_sec=0.0, out_png=None):
         transition_mode = str(cfg.get("face_transition_mode") or "cut")
 
         if cfg.get("video_fit") == "contain":
-            filters.append(f"[{main_idx}:v]scale={vw}:{vh}:force_original_aspect_ratio=decrease,pad={vw}:{vh}:(ow-iw)/2:(oh-ih)/2:black,setsar=1,format=yuv420p[mainclip]")
+            filters.append(f"[{main_idx}:v]scale={vw}:{vh}:force_original_aspect_ratio=decrease,pad={vw}:{vh}:(ow-iw)/2:(oh-ih)/2:black,setsar=1{vhs_main_part},format=yuv420p[mainclip]")
         elif targets:
             kf_list = []
             for tr in targets:
@@ -3895,36 +4412,32 @@ def render_preview_frame(cfg, preview_time_sec=0.0, out_png=None):
                 if src_w <= 0 or src_h <= 0:
                     src_w, src_h = 1920, 1080
                 cx_p, cy_p, cw_p, ch_p = _compute_exact_scene_crop(pcx, pcy, pz, phr, src_w, src_h, vw, vh)
-                filters.append(f"[{main_idx}:v]crop={cw_p}:{ch_p}:{cx_p}:{cy_p},scale={vw}:{vh}:flags=lanczos,setsar=1,format=yuv420p[mainclip]")
+                filters.append(f"[{main_idx}:v]crop={cw_p}:{ch_p}:{cx_p}:{cy_p},scale={vw}:{vh}:flags=lanczos,setsar=1{vhs_main_part},format=yuv420p[mainclip]")
             else:
-                filters.append(f"[{main_idx}:v]scale={vw}:{vh}:force_original_aspect_ratio=increase,crop={vw}:{vh},setsar=1,format=yuv420p[mainclip]")
+                filters.append(f"[{main_idx}:v]scale={vw}:{vh}:force_original_aspect_ratio=increase,crop={vw}:{vh},setsar=1{vhs_main_part},format=yuv420p[mainclip]")
         else:
             ox = (max(-100, min(100, float(cfg.get("video_offset_x", 0)))) + 100.0) / 200.0
             oy = (max(-100, min(100, float(cfg.get("video_offset_y", 0)))) + 100.0) / 200.0
             cw_e = f"if(gt(iw/ih\\,{ratio:.4f})\\,ih*{ratio:.4f}/{zoom:.2f}\\,iw/{zoom:.2f})"
             ch_e = f"if(gt(iw/ih\\,{ratio:.4f})\\,ih/{zoom:.2f}\\,iw/{ratio:.4f}/{zoom:.2f})"
-            filters.append(f"[{main_idx}:v]crop=w='{cw_e}':h='{ch_e}':x='(iw-ow)*{ox:.3f}':y='(ih-oh)*{oy:.3f}',scale={vw}:{vh},setsar=1,format=yuv420p[mainclip]")
-        filters.append(f"[stage0][mainclip]overlay={vx}:{vy}[stage1]")
+            filters.append(f"[{main_idx}:v]crop=w='{cw_e}':h='{ch_e}':x='(iw-ow)*{ox:.3f}':y='(ih-oh)*{oy:.3f}',scale={vw}:{vh},setsar=1{vhs_main_part},format=yuv420p[mainclip]")
+        if is_vhs2_style:
+            filters.append("[mainclip]split=2[mc_win][mc_bleed_src]")
+            filters.append(f"[mc_bleed_src]scale=270:480:force_original_aspect_ratio=increase,crop=270:480,gblur=sigma=5,eq=brightness=-0.18:saturation=0.90,scale={w}:{h}:flags=fast_bilinear[mc_bleed]")
+            filters.append("[stage0][mc_bleed]overlay=0:0[stage0_b]")
+            filters.append(f"[stage0_b][mc_win]overlay={vx}:{vy}[stage1_pre]")
+            if vhs2_scan_idx is not None:
+                filters.append(f"[stage1_pre][{vhs2_scan_idx}:v]overlay=0:0[stage1]")
+            else:
+                filters.append("[stage1_pre]copy[stage1]")
+        else:
+            filters.append(f"[stage0][mainclip]overlay={vx}:{vy}[stage1]")
     else:
         filters.append("[stage0]copy[stage1]")
 
-    vhs_extras = []
-    if str(cfg.get("video_style_renderer") or "") == "vhs-grunge":
-        for gf in (cfg.get("vhs_grade_filters") or []):
-            vhs_extras.append(str(gf))
-        sc_flt = str(cfg.get("vhs_scanline_filter") or "").strip()
-        if sc_flt:
-            vhs_extras.append(sc_flt)
-        bh = int(cfg.get("film_strip_border_h") or 0)
-        if bh > 0:
-            bcol = str(cfg.get("film_strip_border_color") or "#1a0d0a").replace("#", "0x")
-            vhs_extras.append(f"drawbox=x=0:y=0:w=iw:h={bh}:color={bcol}:t=fill")
-            vhs_extras.append(f"drawbox=x=0:y=ih-{bh}:w=iw:h={bh}:color={bcol}:t=fill")
-    vhs_part = ("," + ",".join(vhs_extras)) if vhs_extras else ""
-
     fonts_part = f":fontsdir='{escape_ass_filter_path(fonts_dir)}'" if fonts_dir.exists() else ""
-    ass_part = f",setpts=PTS+{t_sec:.3f}/TB,ass='{escape_ass_filter_path(burn_ass)}'{fonts_part}" if burn_ass else ""
-    filters.append(f"[stage1][1:v]overlay=0:0{vhs_part}{ass_part},format=rgb24[vout]")
+    ass_part = f",setpts=PTS+{t_sec:.3f}/TB,ass='{escape_ass_filter_path(burn_ass)}'{fonts_part}" if (burn_ass and not is_vhs2_style) else ""
+    filters.append(f"[stage1][1:v]overlay=0:0{ass_part},format=rgb24[vout]")
 
     target_png = str(out_png or (work / "colab_frame_preview.png"))
     Path(target_png).parent.mkdir(parents=True, exist_ok=True)
@@ -3951,11 +4464,17 @@ function buildPythonConfigDict(
   const burnMode: 'merged' | 'eq' | 'subs' | 'none' =
     meta.assBurnMode ??
     (legacyBurnEq && legacyBurnSub ? 'merged' : legacyBurnEq ? 'eq' : legacyBurnSub ? 'subs' : 'none');
+  const isVhs2 = meta.videoStyle?.rendererKind === 'vhs2';
   const burnEq = (burnMode === 'merged' || burnMode === 'eq') && Boolean(tpl.showEqualizer);
-  const burnSub = (burnMode === 'merged' || burnMode === 'subs') && legacyBurnSub;
+  const burnSub = isVhs2 ? false : (burnMode === 'merged' || burnMode === 'subs') && legacyBurnSub;
+  const effectiveBurnMode: 'merged' | 'eq' | 'subs' | 'none' = isVhs2
+    ? burnEq
+      ? 'eq'
+      : 'none'
+    : burnMode;
   const mainPath = meta.savedMainPath || meta.mainFilename || '';
   const bgPath = meta.savedBgPath || meta.bgFilename || '';
-  const isVhs = meta.videoStyle?.rendererKind === 'vhs-grunge';
+  const isVhs = meta.videoStyle?.rendererKind === 'vhs-grunge' || isVhs2;
   const vhsFx = isVhs ? buildBlueprintFfmpegFilters(meta.videoStyle, tpl.width, tpl.height) : null;
   // Temp project folder: generated assets (.ass, overlay, saved media) live in
   // temp_projects/<projectId>/ instead of the shared temp_audio/.
@@ -3970,8 +4489,15 @@ function buildPythonConfigDict(
     vhs_grade_filters: vhsFx ? vhsFx.gradeFilters : [],
     vhs_scanline_filter: vhsFx?.scanlineFilter || '',
     film_strip_border_h: vhsFx?.filmBorderHeightPx || 0,
-    film_strip_border_color: vhsFx?.filmBorderColor || '#1a0d0a',
+    film_strip_border_bot_h: vhsFx?.filmBorderBottomPx || 0,
+    film_strip_border_color: vhsFx?.filmBorderColor || (meta.videoStyle?.rendererKind === 'vhs2' ? '#1c0d0b' : '#1a0d0a'),
     film_strip_sprockets: vhsFx?.sprocketCount || 0,
+    vhs2_sprocket_bleed_alpha: 0.78,
+    vhs2_scanline_opacity: 0.30,
+    vhs2_intro_glitch_sec: 0.55,
+    vhs2_intro_fade_sec: 0.18,
+    vhs2_smear_sec: 0.70,
+    vhs2_outro_sec: 2.90,
     outro_speaker: tpl.outroSpeaker || '',
     outro_title: tpl.outroTitle || '',
     outro_highlight: tpl.outroHighlight || '',
@@ -3996,14 +4522,14 @@ function buildPythonConfigDict(
     bg_fit: tpl.bgFit,
     bg_blur: tpl.bgBlur,
     bg_dim: Number(tpl.bgDim.toFixed(2)),
-    card_rect: [layout.card.x, layout.card.y, layout.card.w, layout.card.h],
-    card_radius: tpl.cardRadius,
+    card_rect: isVhs && vhsFx ? [0, 0, tpl.width, tpl.height] : [layout.card.x, layout.card.y, layout.card.w, layout.card.h],
+    card_radius: isVhs ? 0 : tpl.cardRadius,
     card_tint: tpl.cardTint,
-    card_opacity: Number(tpl.cardOpacity.toFixed(2)),
-    card_blur: tpl.cardBlur,
-    card_border_opacity: Number(tpl.cardBorderOpacity.toFixed(2)),
-    video_rect: [layout.video.x, layout.video.y, layout.video.w, layout.video.h],
-    video_radius: tpl.videoRadius,
+    card_opacity: isVhs ? 0 : Number(tpl.cardOpacity.toFixed(2)),
+    card_blur: isVhs ? 0 : tpl.cardBlur,
+    card_border_opacity: isVhs ? 0 : Number(tpl.cardBorderOpacity.toFixed(2)),
+    video_rect: isVhs && vhsFx ? [vhsFx.filmWinX, vhsFx.filmWinY, vhsFx.filmWinW, vhsFx.filmWinH] : [layout.video.x, layout.video.y, layout.video.w, layout.video.h],
+    video_radius: isVhs && vhsFx ? vhsFx.filmWinRadiusPx : tpl.videoRadius,
     video_fit: tpl.videoFit,
     video_frame_mode: tpl.videoFrameMode,
     video_zoom: Number(tpl.videoZoom.toFixed(2)),
@@ -4018,7 +4544,7 @@ function buildPythonConfigDict(
     face_scale_sensitivity: Number(tpl.faceScaleSensitivity.toFixed(2)),
     face_transition_mode: tpl.faceTransitionMode,
     recorded_face_keyframes: meta.recordedFaceTrack?.keyframes ?? [],
-    show_player_controls: tpl.showPlayerControls,
+    show_player_controls: isVhs ? false : tpl.showPlayerControls,
     device_label: tpl.deviceLabel,
     show_airplay_icon: tpl.showAirplayIcon,
     airplay_center: [layout.airplayCenter.x, layout.airplayCenter.y, layout.airplayCenter.r],
@@ -4128,11 +4654,13 @@ function buildPythonConfigDict(
     burn_eq_ass: burnEq,
     include_subtitles: burnSub,
     burn_subtitles: burnSub,
-    ass_burn_mode: burnMode,
+    ass_burn_mode: effectiveBurnMode,
     audio_or_video_path: mainPath || meta.audioFilename || '',
     custom_bg_path: bgPath,
     main_video_path: mainPath,
-    bg_music_path: meta.bgMusicSavedPath || meta.bgMusicFilename || '',
+    bg_music_path: meta.bgMusicDriveColabPath || meta.bgMusicSavedPath || meta.bgMusicFilename || '',
+    bg_music_drive_path: meta.bgMusicDriveColabPath || '',
+    bg_music_drive_id: meta.bgMusicDriveFileId || '',
     bg_music_volume: Number(tpl.bgMusicVolume.toFixed(2)),
     main_audio_volume: Number(tpl.mainAudioVolume.toFixed(2)),
     bg_music_fade_in: Number(tpl.bgMusicFadeInSec.toFixed(2)),
@@ -4396,11 +4924,14 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 if mount_google_drive:
-    try:
-        from google.colab import drive as _gdrive
-        _gdrive.mount("/content/drive")
-    except Exception as _drive_err:
-        print("Drive mount skipped:", _drive_err)
+    if os.path.ismount("/content/drive") or os.path.isdir("/content/drive/MyDrive"):
+        print("[DRIVE] Google Drive already mounted at /content/drive -> skipping mount.")
+    else:
+        try:
+            from google.colab import drive as _gdrive
+            _gdrive.mount("/content/drive")
+        except Exception as _drive_err:
+            print("Drive mount skipped:", _drive_err)
 
 if not shutil.which("ffmpeg"):
     print("Installing FFmpeg...")
@@ -4848,9 +5379,18 @@ export function generateColabOneGoEngine(
       ? rawOut
       : '/content/drive/MyDrive/ai/EQ_ASS_Output';
 
-  const burnMode = meta.assBurnMode || 'merged';
-  const burnEq = (burnMode === 'merged' || burnMode === 'eq') && tpl.showEqualizer;
-  const burnSub = (burnMode === 'merged' || burnMode === 'subs') && Boolean(meta.includeSubtitlesInRender || meta.embeddedSubtitleAssText);
+  const isVhs2Theme = (meta.videoStyle?.rendererKind || 'glass-card') === 'vhs2';
+  const rawBurnMode = meta.assBurnMode || 'merged';
+  const burnEq = (rawBurnMode === 'merged' || rawBurnMode === 'eq') && tpl.showEqualizer;
+  const burnSub = isVhs2Theme
+    ? false
+    : (rawBurnMode === 'merged' || rawBurnMode === 'subs') &&
+      Boolean(meta.includeSubtitlesInRender || meta.embeddedSubtitleAssText);
+  const burnMode: 'merged' | 'eq' | 'subs' | 'none' = isVhs2Theme
+    ? burnEq
+      ? 'eq'
+      : 'none'
+    : rawBurnMode;
 
   const aiBgUrl = (meta.aiBgDirectUrl || '').trim();
   const aiBgKind = meta.aiBgSelectedKind === 'image' ? 'image' : 'video';
@@ -4927,6 +5467,8 @@ export function generateColabOneGoEngine(
       bg_music_fade_out: tpl.bgMusicFadeOutSec,
       bg_music_loop: tpl.bgMusicLoop,
       bg_music_filename: meta.bgMusicFilename || '',
+      bg_music_drive_colab_path: meta.bgMusicDriveColabPath || '',
+      bg_music_drive_file_id: meta.bgMusicDriveFileId || '',
     },
     equalizer: {
       enabled: tpl.showEqualizer,
@@ -4963,12 +5505,17 @@ export function generateColabOneGoEngine(
       meta.embeddedEqAssText.length <= MAX_EMBED_ASS_BYTES,
   );
   const hasSubAss = Boolean(
-    meta.embeddedSubtitleAssText &&
+    !isVhs2Theme &&
+      burnSub &&
+      meta.embeddedSubtitleAssText &&
       meta.embeddedSubtitleAssText.trim().length > 0 &&
       meta.embeddedSubtitleAssText.length <= MAX_EMBED_SUB_BYTES,
   );
   const hasMergedAss = Boolean(
-    meta.embeddedMergedAssText &&
+    !isVhs2Theme &&
+      burnEq &&
+      burnSub &&
+      meta.embeddedMergedAssText &&
       meta.embeddedMergedAssText.trim().length > 0 &&
       meta.embeddedMergedAssText.length <= MAX_EMBED_ASS_BYTES,
   );
@@ -4977,8 +5524,9 @@ export function generateColabOneGoEngine(
       meta.embeddedFaceJsonText.trim().length > 0 &&
       meta.embeddedFaceJsonText.length <= MAX_EMBED_JSON_BYTES,
   );
+  const isGlassCardTheme = (meta.videoStyle?.rendererKind || 'glass-card') === 'glass-card';
   const overlayB64 =
-    meta.embeddedOverlayPngDataUrl && meta.embeddedOverlayPngDataUrl.includes('base64,')
+    isGlassCardTheme && meta.embeddedOverlayPngDataUrl && meta.embeddedOverlayPngDataUrl.includes('base64,')
       ? extractDataUrlBase64(meta.embeddedOverlayPngDataUrl)
       : '';
   const hasOverlayPng = overlayB64.length > 0 && overlayB64.length <= MAX_EMBED_PNG_B64_LEN;
@@ -5006,9 +5554,15 @@ export function generateColabOneGoEngine(
     ([fname, b64]) => `    ${JSON.stringify(fname)}: ${JSON.stringify(b64)},`,
   );
 
-  const bgDisabled = tpl.bgMode === 'none';
+  const bgDisabled = tpl.bgMode === 'none' || !isGlassCardTheme;
   const mainPathCandidate = meta.mainDriveColabPath || meta.mainFilename || '';
   const bgPathCandidate = bgDisabled ? '' : (meta.bgDriveColabPath || meta.bgFilename || '');
+  const bgMusicPathCandidate = (meta.bgMusicDriveColabPath || meta.bgMusicSavedPath || meta.bgMusicFilename || '').trim();
+  const safeTitleStem = toPureAsciiString(mainStem).replace(/[^A-Za-z0-9._ -]+/g, ' ').replace(/\s+/g, ' ').trim() || 'video';
+  const safeStyleTag = toPureAsciiString(meta.videoStyle?.name || meta.videoStyle?.rendererKind || 'Studio')
+    .replace(/[^A-Za-z0-9._ -]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim() || 'Studio';
   const oneGoCfg = toAsciiPythonLiteral({
     ...cfg,
     app_root: '',
@@ -5020,7 +5574,7 @@ export function generateColabOneGoEngine(
     bg_mode: bgDisabled ? 'none' : cfg.bg_mode,
     disable_background: bgDisabled,
     custom_bg_path: bgPathCandidate,
-    overlay_png_path: hasOverlayPng ? `${workDir}/${overlayName}` : `${workDir}/${overlayName}`,
+    overlay_png_path: isGlassCardTheme ? `${workDir}/${overlayName}` : `${workDir}/overlay_${meta.videoStyle?.rendererKind || 'theme'}.png`,
     channel_ass_path: tpl.showHandle ? `${workDir}/${chAssName}` : '',
     eq_ass_path: burnEq ? `${workDir}/${eqAssName}` : '',
     subtitle_ass_path: burnSub ? `${workDir}/${subAssName}` : '',
@@ -5039,6 +5593,9 @@ export function generateColabOneGoEngine(
     force_rebuild_subtitles: false,
     ai_bg_direct_url: bgDisabled ? '' : aiBgUrl,
     ai_bg_provider: bgDisabled ? '' : (meta.aiBgSelectedProvider || meta.aiBgProvider || tpl.aiBgProvider || 'coverr'),
+    bg_music_path: bgMusicPathCandidate,
+    bg_music_drive_path: (meta.bgMusicDriveColabPath || '').trim(),
+    bg_music_drive_id: (meta.bgMusicDriveFileId || '').trim(),
   });
 
   const bgConstantsBlock = bgDisabled
@@ -5083,7 +5640,7 @@ if ONE_GO_AI_BG_URL:
 `;
 
   // Ensure the entire emitted script is pure ASCII and has zero Colab form-param markers.
-  const rawScript = `#@title ASS EQ Studio - ONE-GO Self-Contained Renderer (Zero-Edit) { display-mode: "code" }
+  const rawScript = `#@title ASS EQ Studio - ${safeTitleStem} (ONE-GO ${safeStyleTag}) { display-mode: "code" }
 # Press Play and wait for the finished MP4. Zero parameters, zero prompts, zero manual edits.
 # Main video is NEVER embedded - Colab reads it directly from ONE_GO_MAIN_DRIVE_PATH on Drive.
 # Large EQ .ass files are generated natively on Colab so this snippet stays tiny (~100-350 KB).
@@ -5099,6 +5656,8 @@ ONE_GO_APP_ROOT = ${JSON.stringify(colabAppRoot)}
 ONE_GO_OUTPUT_DIR = ${JSON.stringify(colabOutputDir)}
 ONE_GO_MAIN_DRIVE_PATH = ${JSON.stringify(mainPathCandidate)}
 ONE_GO_MAIN_DRIVE_ID = ${JSON.stringify(meta.mainDriveFileId || '')}
+ONE_GO_BG_MUSIC_DRIVE_PATH = ${JSON.stringify((meta.bgMusicDriveColabPath || '').trim())}
+ONE_GO_BG_MUSIC_DRIVE_ID = ${JSON.stringify((meta.bgMusicDriveFileId || '').trim())}
 ${bgConstantsBlock}ONE_GO_HAS_EMBEDDED_EQ = ${hasEqAss ? 'True' : 'False'}
 ONE_GO_HAS_EMBEDDED_SUB = ${hasSubAss ? 'True' : 'False'}
 ONE_GO_HAS_EMBEDDED_MERGED = ${hasMergedAss ? 'True' : 'False'}
@@ -5112,12 +5671,15 @@ ONE_GO_BUNDLE_B64 = {
 ${bundleLines.join('\n')}
 }
 
-# 1. Mount Google Drive silently
-try:
-    from google.colab import drive as _gdrive
-    _gdrive.mount("/content/drive")
-except Exception as _drive_err:
-    print("[ONE-GO] Drive mount skipped:", _drive_err)
+# 1. Mount Google Drive silently (skip if already mounted)
+if os.path.ismount("/content/drive") or os.path.isdir("/content/drive/MyDrive"):
+    print("[DRIVE] Google Drive already mounted at /content/drive -> skipping mount.")
+else:
+    try:
+        from google.colab import drive as _gdrive
+        _gdrive.mount("/content/drive")
+    except Exception as _drive_err:
+        print("[ONE-GO] Drive mount skipped:", _drive_err)
 
 # 2. Ensure FFmpeg is installed
 if not shutil.which("ffmpeg"):
@@ -5242,6 +5804,14 @@ output_mp4_name = _derive_output_mp4_name(resolved_main_path, ONE_GO_MAIN_CRF, f
 print(f"[ONE-GO] Output MP4 -> {output_mp4_name}")
 
 CONFIG = ${oneGoCfg}
+resolved_bg_music_path = ONE_GO_BG_MUSIC_DRIVE_PATH or str(CONFIG.get("bg_music_path") or "")
+if resolved_bg_music_path and not Path(resolved_bg_music_path).exists():
+    _bgm_fb = work_dir_path / Path(resolved_bg_music_path).name
+    if _bgm_fb.exists():
+        resolved_bg_music_path = str(_bgm_fb)
+    elif ONE_GO_BG_MUSIC_DRIVE_ID:
+        print(f"[ONE-GO] Background music not found at {resolved_bg_music_path} (Drive ID: {ONE_GO_BG_MUSIC_DRIVE_ID}).")
+
 CONFIG.update({
     "app_root": active_app_root,
     "fonts_dir": str(LOCAL_FONTS_DIR),
@@ -5251,6 +5821,7 @@ CONFIG.update({
     "audio_or_video_path": resolved_main_path,
     "custom_bg_path": resolved_bg_path,
     "bg_mode": resolved_bg_mode,
+    "bg_music_path": resolved_bg_music_path,
     "output_mp4": output_mp4_name,
     "output_dir": ONE_GO_OUTPUT_DIR,
     "general_data_json_path": (
@@ -5317,13 +5888,16 @@ port = 3000 #@param {type:"integer"}
 import os, re, shutil, subprocess, time, urllib.request
 from pathlib import Path
 
-# 1. Mount Google Drive
+# 1. Mount Google Drive (skip if already mounted)
 if mount_google_drive:
-    try:
-        from google.colab import drive as _gdrive
-        _gdrive.mount("/content/drive")
-    except Exception as _e:
-        print("[DRIVE] Mount skipped:", _e)
+    if os.path.ismount("/content/drive") or os.path.isdir("/content/drive/MyDrive"):
+        print("[DRIVE] Google Drive already mounted at /content/drive -> skipping mount.")
+    else:
+        try:
+            from google.colab import drive as _gdrive
+            _gdrive.mount("/content/drive")
+        except Exception as _e:
+            print("[DRIVE] Mount skipped:", _e)
 
 # 2. Ensure FFmpeg is installed
 if not shutil.which("ffmpeg"):

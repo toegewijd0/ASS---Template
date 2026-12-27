@@ -8,7 +8,10 @@ import {
 } from 'firebase/auth';
 import firebaseConfig from '../../firebase-applet-config.json';
 
-export const DRIVE_SCOPES = ['https://www.googleapis.com/auth/drive.readonly'] as const;
+export const DRIVE_SCOPES = [
+  'https://www.googleapis.com/auth/drive.readonly',
+  'https://www.googleapis.com/auth/drive.file',
+] as const;
 
 const app = initializeApp(firebaseConfig);
 const auth = getAuth(app);
@@ -257,4 +260,133 @@ export async function resolveDriveFileColabPath(
     // Fall back gracefully to MyDrive root + filename
   }
   return `/content/drive/MyDrive/${parts.join('/')}`;
+}
+
+export async function getDriveFileParentId(
+  accessToken: string,
+  fileId: string,
+): Promise<string | null> {
+  if (!fileId.trim()) return null;
+  const resp = await fetch(
+    `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?fields=parents&supportsAllDrives=true`,
+    { headers: { Authorization: `Bearer ${accessToken}` } },
+  );
+  if (resp.status === 401) {
+    cachedAccessToken = null;
+    throw new DriveAuthError();
+  }
+  if (!resp.ok) return null;
+  const data = (await resp.json()) as { parents?: string[] };
+  return Array.isArray(data.parents) && data.parents.length > 0 ? data.parents[0] : null;
+}
+
+export async function ensureDriveMusicFolder(
+  accessToken: string,
+  folderName = 'EQ_ASS_Music',
+): Promise<string | null> {
+  const q = `mimeType = 'application/vnd.google-apps.folder' and name = '${escapeDriveQuery(folderName)}' and trashed = false`;
+  const searchParams = new URLSearchParams({
+    q,
+    fields: 'files(id,name)',
+    pageSize: '5',
+    supportsAllDrives: 'true',
+    includeItemsFromAllDrives: 'true',
+  });
+  const searchResp = await fetch(`https://www.googleapis.com/drive/v3/files?${searchParams.toString()}`, {
+    headers: { Authorization: `Bearer ${accessToken}` },
+  });
+  if (searchResp.status === 401) {
+    cachedAccessToken = null;
+    throw new DriveAuthError();
+  }
+  if (searchResp.ok) {
+    const data = (await searchResp.json()) as { files?: Array<{ id?: string }> };
+    if (data.files && data.files[0]?.id) {
+      return data.files[0].id;
+    }
+  }
+
+  const createResp = await fetch('https://www.googleapis.com/drive/v3/files?fields=id', {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${accessToken}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      name: folderName,
+      mimeType: 'application/vnd.google-apps.folder',
+    }),
+  });
+  if (createResp.status === 401) {
+    cachedAccessToken = null;
+    throw new DriveAuthError();
+  }
+  if (createResp.status === 403) {
+    throw new DriveAuthError('Google Drive upload permission is required. Please sign in again to allow saving music to Drive.');
+  }
+  if (!createResp.ok) return null;
+  const created = (await createResp.json()) as { id?: string };
+  return created.id || null;
+}
+
+export async function uploadAudioFileToGoogleDrive(
+  accessToken: string,
+  options: {
+    blob: Blob;
+    filename: string;
+    mimeType?: string;
+    preferredParentId?: string | null;
+  },
+): Promise<{ id: string; name: string; colabPath: string }> {
+  const safeName = options.filename.trim() || 'bg_music.mp3';
+  const mimeType = options.mimeType || options.blob.type || 'audio/mpeg';
+
+  let parentId: string | null = options.preferredParentId || null;
+  if (!parentId) {
+    parentId = await ensureDriveMusicFolder(accessToken, 'EQ_ASS_Music').catch(() => null);
+  }
+
+  const doUpload = async (targetParentId: string | null) => {
+    const metadata: Record<string, unknown> = { name: safeName, mimeType };
+    if (targetParentId) metadata.parents = [targetParentId];
+    const form = new FormData();
+    form.append('metadata', new Blob([JSON.stringify(metadata)], { type: 'application/json' }));
+    form.append('file', options.blob, safeName);
+    return fetch(
+      'https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id,name,parents&supportsAllDrives=true',
+      {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${accessToken}` },
+        body: form,
+      },
+    );
+  };
+
+  let resp = await doUpload(parentId);
+  // If user's main video parent folder isn't writable with drive.file, fall back to EQ_ASS_Music / My Drive root.
+  if (resp.status === 403 && parentId && options.preferredParentId) {
+    const fallbackFolder = await ensureDriveMusicFolder(accessToken, 'EQ_ASS_Music').catch(() => null);
+    resp = await doUpload(fallbackFolder);
+  }
+  if (resp.status === 401) {
+    cachedAccessToken = null;
+    throw new DriveAuthError();
+  }
+  if (resp.status === 403) {
+    throw new DriveAuthError('Google Drive upload permission is required. Please sign in again to allow saving music to Drive.');
+  }
+  if (!resp.ok) {
+    const errText = await resp.text().catch(() => '');
+    throw new Error(`Google Drive upload failed (HTTP ${resp.status})${errText ? `: ${errText.slice(0, 140)}` : '.'}`);
+  }
+
+  const created = (await resp.json()) as { id?: string; name?: string };
+  if (!created.id) {
+    throw new Error('Google Drive upload did not return a file ID.');
+  }
+  const uploadedName = created.name || safeName;
+  const colabPath = await resolveDriveFileColabPath(accessToken, created.id, uploadedName).catch(
+    () => `/content/drive/MyDrive/${uploadedName}`,
+  );
+  return { id: created.id, name: uploadedName, colabPath };
 }

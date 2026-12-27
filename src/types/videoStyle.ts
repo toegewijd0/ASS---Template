@@ -16,7 +16,7 @@ export interface VideoStyleBlueprint {
   blueprint_name: string;
   subtitle?: string;
   isBuiltIn?: boolean;
-  rendererKind: 'glass-card' | 'vhs-grunge' | 'blueprint';
+  rendererKind: 'glass-card' | 'vhs-grunge' | 'vhs2' | 'blueprint';
   sourceType?: 'builtin' | 'json' | 'zip';
   zipAssets?: string[];
   pacing_rules?: {
@@ -208,9 +208,126 @@ export const VHS_RED_GRUNGE_STYLE: VideoStyleBlueprint = {
     'Built for locked-off documentary/talkhead clips with analog VHS red-sepia texture, strong highlight-bar captions, and crisp outro framing.',
 };
 
+export const VHS2_FILM_STRIP_STYLE: VideoStyleBlueprint = {
+  id: 'vhs2_film_strip_talkhead',
+  name: 'VHS2',
+  blueprint_name: 'vhs2_film_strip_talkhead',
+  subtitle: 'Reverse-engineered 35mm translucent sprocket frame, dusty rose-sepia grade, 22px CRT scanlines, audio-reactive glitch intro, red-smear dissolve & serrated 3-tier outro (no subtitles)',
+  isBuiltIn: true,
+  rendererKind: 'vhs2',
+  sourceType: 'builtin',
+  pacing_rules: {
+    target_avg_cut_interval_sec: 12.0,
+    j_cut_lead_sec: 0.25,
+    camera_motion: 'locked_off_static_tripod',
+  },
+  motion_and_vfx_palette: [
+    {
+      id: 'film_strip_frame_mask',
+      layer: 'foreground_mask',
+      render_type: 'static_overlay',
+      description: '8-column 35mm film-strip bars with translucent blurred video bleed-through sprocket holes and soft rounded inner window corners.',
+      parameters: {
+        border_height_ratio: 0.145,
+        border_bottom_ratio: 0.11,
+        window_x_ratio: 0.028,
+        sprocket_holes_per_row: 8,
+        sprocket_bleed_alpha: 0.78,
+        border_color: '#1c0d0b',
+        frame_bar_color: '#030101',
+        footage_window_corner_radius_px: 26,
+      },
+      motion: 'static',
+    },
+    {
+      id: 'red_sepia_crush_grade',
+      layer: 'color_grade',
+      render_type: 'ffmpeg_filter',
+      description: 'Measured dusty crimson-sepia matrix that neutralizes greens/blues into warm terracotta highlights (#a05041), chocolate mids (#402221), and deep burgundy shadows (#231516).',
+      parameters: {
+        color_matrix: 'rr=0.82:rg=0.32:rb=0.14:gr=0.22:gg=0.38:gb=0.10:br=0.18:bg=0.18:bb=0.30',
+        tint_shadows: '#231516',
+        tint_highlights: '#a05041',
+        eq_contrast: 1.22,
+        eq_saturation: 0.88,
+        eq_gamma: 0.92,
+        eq_brightness: -0.04,
+        vignette_angle: 'PI/4.2',
+        grain_intensity: 0.08,
+      },
+    },
+    {
+      id: 'crt_scanline_overlay',
+      layer: 'texture_overlay',
+      render_type: 'procedural_png',
+      description: 'Visible sinusoidal horizontal analog CRT scanline bands (period ~22px @ 1920h, plus fine secondary raster) inside the footage window only.',
+      parameters: {
+        line_period_ratio: 0.0117,
+        line_opacity: 0.30,
+        blend_mode: 'multiply',
+      },
+    },
+    {
+      id: 'audio_waveform_cold_open',
+      trigger: 'intro_0.0_to_0.55s',
+      layer: 'intro_card',
+      render_type: 'dynamic_audio_glitch',
+      description: 'Dark fade-in (0.00-0.18s) followed by dynamic audio-reactive vertical column displacement glitch driven by the main video waveform envelope (0.18-0.55s).',
+      parameters: {
+        fade_in_sec: 0.18,
+        duration_sec: 0.55,
+        background: '#080303',
+        waveform_color: '#d29a8a',
+      },
+      timing: '0.0s - 0.55s (dynamic per video audio)',
+    },
+    {
+      id: 'pre_outro_crt_smear',
+      trigger: 'pre_outro_0.7s',
+      layer: 'transition_vfx',
+      render_type: 'transient_effect',
+      description: 'Horizontal dark red-crimson CRT tracking blur smear dissolving speaker frame into black before the outro card.',
+      parameters: {
+        duration_sec: 0.70,
+        blur_sigma: 35,
+      },
+      timing: '0.70s immediately before outro card',
+    },
+    {
+      id: 'outro_title_card',
+      trigger: 'final_2.9s',
+      layer: 'outro_card',
+      render_type: 'static_title_card',
+      description: 'Deep black outro card with serrated vertical film teeth on left/right edges, warm dim espresso top/bottom bands, and glowing 3-tier white/gold typography.',
+      parameters: {
+        duration_sec: 2.9,
+        dark_lead_sec: 0.25,
+        background: '#060303',
+        rail_color: '#1e0e0b',
+        tier1_color: '#f4e5e5',
+        tier2_highlight_color: '#e5b935',
+        tier2_base_color: '#f4e5e5',
+        tier3_color: '#f4e5e5',
+      },
+      timing: 'Final 2.9s',
+    },
+  ],
+  transition_palette: [
+    { type: 'audio_vertical_glitch_reveal', duration_sec: 0.55, at: 'intro' },
+    { type: 'horizontal_red_crt_smear', duration_sec: 0.70, before: 'outro_title_card' },
+  ],
+  analysis_notes:
+    'Reverse-engineered directly from Source-VHS (720x1280). Scales dynamically to any main video resolution, duration, and audio waveform. Subtitles are intentionally excluded so you can burn them separately.',
+};
+
+export function isVhsRendererKind(kind: VideoStyleBlueprint['rendererKind'] | string | undefined): boolean {
+  return kind === 'vhs-grunge' || kind === 'vhs2';
+}
+
 export const BUILT_IN_VIDEO_STYLES: VideoStyleBlueprint[] = [
   MUSIC_PLAYER_EQ_STYLE,
   VHS_RED_GRUNGE_STYLE,
+  VHS2_FILM_STRIP_STYLE,
 ];
 
 /** Extracts typed parameters object for a palette item id if present */
@@ -348,11 +465,18 @@ export function buildBlueprintFfmpegFilters(
   gradeFilters: string[];
   scanlineFilter: string | null;
   filmBorderHeightPx: number;
+  filmBorderBottomPx: number;
   filmBorderColor: string;
   sprocketCount: number;
+  filmWinRadiusPx: number;
+  filmWinX: number;
+  filmWinY: number;
+  filmWinW: number;
+  filmWinH: number;
   grainIntensity: number;
   vignetteExpr: string | null;
 } {
+  const isVhs2 = blueprint?.rendererKind === 'vhs2';
   const grade = getPaletteParams(blueprint, 'red_sepia_crush_grade');
   const scan = getPaletteParams(blueprint, 'crt_scanline_overlay');
   const strip = getPaletteParams(blueprint, 'film_strip_frame_mask');
@@ -362,30 +486,41 @@ export function buildBlueprintFfmpegFilters(
   let grainIntensity = 0;
 
   if (grade) {
-    const contrast = Number(grade.eq_contrast ?? 1.25);
-    const saturation = Number(grade.eq_saturation ?? 0.75);
-    const gamma = Number(grade.eq_gamma ?? 0.9);
+    const contrast = Number(grade.eq_contrast ?? (isVhs2 ? 1.22 : 1.25));
+    const saturation = Number(grade.eq_saturation ?? (isVhs2 ? 0.88 : 0.75));
+    const gamma = Number(grade.eq_gamma ?? (isVhs2 ? 0.92 : 0.9));
     const blackCrush = Number(grade.black_crush_level ?? 18);
-    const sh = hexToRgbTuple(String(grade.tint_shadows ?? '#3a1410'), [58, 20, 16]);
-    const hi = hexToRgbTuple(String(grade.tint_highlights ?? '#c98a7a'), [201, 138, 122]);
-    grainIntensity = Math.max(0, Math.min(0.6, Number(grade.grain_intensity ?? 0.12)));
+    const sh = hexToRgbTuple(String(grade.tint_shadows ?? (isVhs2 ? '#231516' : '#3a1410')), [58, 20, 16]);
+    const hi = hexToRgbTuple(String(grade.tint_highlights ?? (isVhs2 ? '#a05041' : '#c98a7a')), [201, 138, 122]);
+    grainIntensity = Math.max(0, Math.min(0.6, Number(grade.grain_intensity ?? (isVhs2 ? 0.08 : 0.12))));
 
-    gradeFilters.push(
-      `eq=contrast=${contrast.toFixed(2)}:saturation=${saturation.toFixed(2)}:gamma=${gamma.toFixed(2)}:brightness=${(-blackCrush / 255 * 0.25).toFixed(3)}`,
-    );
-    // Color balance pushing shadows toward tint_shadows & highlights toward tint_highlights
-    const rs = ((sh[0] - 32) / 255 * 0.55).toFixed(3);
-    const gs = ((sh[1] - 32) / 255 * 0.55).toFixed(3);
-    const bs = ((sh[2] - 32) / 255 * 0.55).toFixed(3);
-    const rh = ((hi[0] - 180) / 255 * 0.45).toFixed(3);
-    const gh = ((hi[1] - 180) / 255 * 0.45).toFixed(3);
-    const bh = ((hi[2] - 180) / 255 * 0.45).toFixed(3);
-    gradeFilters.push(`colorbalance=rs=${rs}:gs=${gs}:bs=${bs}:rh=${rh}:gh=${gh}:bh=${bh}`);
+    if (isVhs2) {
+      const mx = String(
+        grade.color_matrix ?? 'rr=0.82:rg=0.32:rb=0.14:gr=0.22:gg=0.38:gb=0.10:br=0.18:bg=0.18:bb=0.30',
+      );
+      const bright = Number(grade.eq_brightness ?? -0.04);
+      gradeFilters.push(`colorchannelmixer=${mx}`);
+      gradeFilters.push(
+        `eq=contrast=${contrast.toFixed(2)}:saturation=${saturation.toFixed(2)}:gamma=${gamma.toFixed(2)}:brightness=${bright.toFixed(3)}`,
+      );
+      gradeFilters.push('colorbalance=rs=0.06:gs=-0.04:bs=-0.03:rm=0.10:gm=-0.02:bm=-0.03:rh=0.12:gh=-0.02:bh=-0.05');
+    } else {
+      gradeFilters.push(
+        `eq=contrast=${contrast.toFixed(2)}:saturation=${saturation.toFixed(2)}:gamma=${gamma.toFixed(2)}:brightness=${(-blackCrush / 255 * 0.25).toFixed(3)}`,
+      );
+      const rs = ((sh[0] - 32) / 255 * 0.55).toFixed(3);
+      const gs = ((sh[1] - 32) / 255 * 0.55).toFixed(3);
+      const bs = ((sh[2] - 32) / 255 * 0.55).toFixed(3);
+      const rh = ((hi[0] - 180) / 255 * 0.45).toFixed(3);
+      const gh = ((hi[1] - 180) / 255 * 0.45).toFixed(3);
+      const bh = ((hi[2] - 180) / 255 * 0.45).toFixed(3);
+      gradeFilters.push(`colorbalance=rs=${rs}:gs=${gs}:bs=${bs}:rh=${rh}:gh=${gh}:bh=${bh}`);
+    }
 
-    const vigRaw = String(grade.vignette_angle ?? 'PI/4.5').trim();
+    const vigRaw = String(grade.vignette_angle ?? (isVhs2 ? 'PI/4.2' : 'PI/4.5')).trim();
     if (vigRaw) {
       vignetteExpr = vigRaw;
-      gradeFilters.push(`vignette=angle=${vigRaw}:eval=frame`);
+      gradeFilters.push(`vignette=angle=${vigRaw}:eval=init`);
     }
     if (grainIntensity > 0) {
       const alls = Math.max(2, Math.round(grainIntensity * 110));
@@ -394,23 +529,42 @@ export function buildBlueprintFfmpegFilters(
   }
 
   let scanlineFilter: string | null = null;
-  if (scan) {
+  if (scan && !isVhs2) {
     const period = Math.max(2, Math.round(Number(scan.line_period_px ?? 3.5)));
     const opacity = Math.max(0.02, Math.min(0.6, Number(scan.line_opacity ?? 0.18)));
     scanlineFilter = `drawgrid=w=${width}:h=${period}:t=1:c=black@${opacity.toFixed(2)}`;
   }
 
-  const borderRatio = strip ? Math.max(0, Math.min(0.28, Number(strip.border_height_ratio ?? 0.12))) : 0;
+  const borderRatio = strip ? Math.max(0.05, Math.min(0.24, Number(strip.border_height_ratio ?? (isVhs2 ? 0.145 : 0.12)))) : isVhs2 ? 0.145 : 0.12;
+  const botRatio = isVhs2 ? Math.max(0.05, Math.min(0.24, Number(strip?.border_bottom_ratio ?? 0.11))) : borderRatio;
   const filmBorderHeightPx = Math.round(height * borderRatio);
-  const filmBorderColor = strip ? String(strip.border_color ?? '#1a0d0a') : '#1a0d0a';
-  const sprocketCount = strip ? Math.max(4, Math.min(28, Number(strip.sprocket_holes_per_row ?? 14))) : 0;
+  const filmBorderBottomPx = Math.round(height * botRatio);
+  const filmBorderColor = strip ? String(strip.border_color ?? (isVhs2 ? '#1c0d0b' : '#1a0d0a')) : isVhs2 ? '#1c0d0b' : '#1a0d0a';
+  const sprocketCount = strip ? Math.max(4, Math.min(28, Number(strip.sprocket_holes_per_row ?? (isVhs2 ? 8 : 14)))) : isVhs2 ? 8 : 14;
+  const filmWinRadiusPx = strip
+    ? Math.max(0, Math.round(Number(strip.footage_window_corner_radius_px ?? (isVhs2 ? Math.round(width * 0.024) : 6))))
+    : isVhs2
+      ? Math.round(width * 0.024)
+      : 6;
+  const filmWinX = Math.round(width * (isVhs2 ? Number(strip?.window_x_ratio ?? 0.028) : 0.025));
+  const filmWinY = isVhs2 ? filmBorderHeightPx : filmBorderHeightPx + Math.round(height * 0.01);
+  const filmWinW = Math.max(2, width - filmWinX * 2);
+  const filmWinH = isVhs2
+    ? Math.max(2, height - filmBorderHeightPx - filmBorderBottomPx)
+    : Math.max(2, height - (filmBorderHeightPx + Math.round(height * 0.01)) * 2);
 
   return {
     gradeFilters,
     scanlineFilter,
     filmBorderHeightPx,
+    filmBorderBottomPx,
     filmBorderColor,
     sprocketCount,
+    filmWinRadiusPx,
+    filmWinX,
+    filmWinY,
+    filmWinW,
+    filmWinH,
     grainIntensity,
     vignetteExpr,
   };

@@ -1,4 +1,4 @@
-import { AlertTriangle, Camera, Check, ChevronDown, ChevronRight, Copy, Download, FileArchive, FileJson, FolderOpen, Link2, Loader2, Plus, RotateCcw, Search, Sparkles, Trash2, Upload } from 'lucide-react';
+import { AlertTriangle, Camera, Check, ChevronDown, ChevronRight, Copy, Download, FileArchive, FileJson, FolderOpen, Link2, Loader2, Music, Plus, RotateCcw, Search, Sparkles, Trash2, Upload } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   adaptTemplateForResolution,
@@ -11,7 +11,7 @@ import {
   X264_PRESETS,
   type X264Preset,
 } from '../types/template';
-import type { VideoStyleBlueprint } from '../types/videoStyle';
+import { isVhsRendererKind, type VideoStyleBlueprint } from '../types/videoStyle';
 import type { ParsedFaceTrack, RecordedFaceTrackPlan } from '../utils/faceFraming';
 import { extractSrtFromJsonText, type ExtractedSrtResult } from '../utils/jsonSrtExtractor';
 import {
@@ -55,6 +55,19 @@ export interface FinalizedSubtitleInfo {
   rescaledFrom?: { x: number; y: number };
   requiredFonts?: string[];
   missingFonts?: string[];
+}
+
+export interface BgMusicAiPlan {
+  conceptSummary: string;
+  mood: string;
+  genre: string;
+  bpmRange: string;
+  instruments: string[];
+  mozartPrompt: string;
+  searchQueries: string[];
+  source?: string;
+  updatedAt?: string;
+  videoTitle?: string;
 }
 
 interface ShortsTemplateInspectorProps {
@@ -101,7 +114,20 @@ interface ShortsTemplateInspectorProps {
   mergedAssSavedPath?: string | null;
   // Background music (Audio sub-tab)
   bgMusicName?: string | null;
+  bgMusicDriveColabPath?: string | null;
+  onBgMusicDrivePathChange?: (path: string) => void;
+  isUploadingBgMusicToDrive?: boolean;
+  bgMusicDriveStatus?: string | null;
+  bgMusicDriveError?: string | null;
+  onUploadBgMusicToDrive?: () => void;
+  bgMusicPlan?: BgMusicAiPlan | null;
+  bgMusicPlanPath?: string | null;
+  isAnalyzingBgMusic?: boolean;
+  bgMusicPlanError?: string | null;
+  onAnalyzeSrtForBgMusic?: () => void;
+  activeProjectId?: string | null;
   onUploadBgMusic?: (file: File) => void;
+  onAttachGeneratedBgMusic?: (item: { name: string; savedPath: string }) => void;
   onClearBgMusic?: () => void;
   onLoadSrtFromJson?: (srtText: string, sourceField: string, cueCount: number) => void;
   mainMediaName?: string | null;
@@ -230,7 +256,20 @@ export function ShortsTemplateInspector({
   mergedAssStatus,
   mergedAssSavedPath,
   bgMusicName,
+  bgMusicDriveColabPath,
+  onBgMusicDrivePathChange,
+  isUploadingBgMusicToDrive = false,
+  bgMusicDriveStatus,
+  bgMusicDriveError,
+  onUploadBgMusicToDrive,
+  bgMusicPlan,
+  bgMusicPlanPath,
+  isAnalyzingBgMusic = false,
+  bgMusicPlanError,
+  onAnalyzeSrtForBgMusic,
+  activeProjectId,
   onUploadBgMusic,
+  onAttachGeneratedBgMusic,
   onClearBgMusic,
   onLoadSrtFromJson,
   mainMediaName,
@@ -469,6 +508,121 @@ export function ShortsTemplateInspector({
   const [fontUrlInput, setFontUrlInput] = useState('');
   const [isDraggingFont, setIsDraggingFont] = useState(false);
 
+  // Mozart AI background music generation state
+  const [mozartConfigured, setMozartConfigured] = useState<boolean | null>(null);
+  const [mozartPrompt, setMozartPrompt] = useState('dark moody VHS ambient analog synth drone, slow warm tape texture, subtle low pulse');
+  const [mozartInstrumental, setMozartInstrumental] = useState(true);
+  const [mozartBusy, setMozartBusy] = useState(false);
+  const [mozartStatus, setMozartStatus] = useState<string | null>(null);
+  const [mozartError, setMozartError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (subTab !== 'audio') return;
+    let cancelled = false;
+    fetch('/api/mozart/status')
+      .then((r) => r.json())
+      .then((d: { configured?: boolean }) => {
+        if (!cancelled) setMozartConfigured(Boolean(d?.configured));
+      })
+      .catch(() => {
+        if (!cancelled) setMozartConfigured(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [subTab]);
+
+  // Auto-populate Mozart AI prompt (strictly instrumental) when a new AI music plan is generated.
+  const lastPlanUpdatedRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!bgMusicPlan?.mozartPrompt) return;
+    const stamp = bgMusicPlan.updatedAt || bgMusicPlan.mozartPrompt;
+    if (lastPlanUpdatedRef.current === stamp) return;
+    lastPlanUpdatedRef.current = stamp;
+    setMozartPrompt(bgMusicPlan.mozartPrompt);
+    setMozartInstrumental(true);
+  }, [bgMusicPlan]);
+
+  const handleGenerateMozartMusic = async () => {
+    const prompt = mozartPrompt.trim();
+    if (!prompt) {
+      setMozartError('Enter a music prompt first.');
+      return;
+    }
+    setMozartBusy(true);
+    setMozartError(null);
+    setMozartStatus('Submitting generation request to Mozart AI…');
+    try {
+      const startResp = await fetch('/api/mozart/generate', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ prompt, instrumental: mozartInstrumental, model: 'hans-2' }),
+      });
+      const startData = (await startResp.json().catch(() => ({}))) as {
+        jobId?: string;
+        songIds?: string[];
+        error?: string;
+      };
+      if (!startResp.ok) {
+        if (startResp.status === 503) setMozartConfigured(false);
+        throw new Error(startData.error || 'Could not start Mozart AI generation.');
+      }
+      let songId = startData.songIds?.[0] || '';
+      const jobId = startData.jobId || '';
+      if (!songId && jobId) {
+        for (let attempt = 1; attempt <= 9; attempt += 1) {
+          setMozartStatus(`Composing instrumental track (step ${attempt}/9)…`);
+          const waitResp = await fetch('/api/mozart/wait', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ jobId, waitSeconds: 20 }),
+          });
+          const waitData = (await waitResp.json().catch(() => ({}))) as {
+            status?: string;
+            songIds?: string[];
+            error?: string | null;
+          };
+          if (!waitResp.ok) {
+            throw new Error(waitData.error || 'Polling Mozart AI failed.');
+          }
+          if (waitData.status === 'failed' || waitData.status === 'error') {
+            throw new Error(waitData.error || 'Mozart AI generation failed.');
+          }
+          if (waitData.songIds?.length) {
+            songId = waitData.songIds[0];
+          }
+          if (waitData.status === 'complete' || waitData.status === 'completed' || waitData.status === 'succeeded') {
+            break;
+          }
+        }
+      }
+      if (!songId) {
+        throw new Error('Mozart AI finished without returning a song ID. Try again.');
+      }
+      setMozartStatus('Downloading MP3 into project & cache…');
+      const dlResp = await fetch('/api/mozart/download', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ songId, title: prompt.slice(0, 32), projectId: activeProjectId || '' }),
+      });
+      const dlData = (await dlResp.json().catch(() => ({}))) as {
+        filename?: string;
+        savedPath?: string;
+        error?: string;
+      };
+      if (!dlResp.ok || !dlData.filename || !dlData.savedPath) {
+        throw new Error(dlData.error || 'Failed to download generated MP3.');
+      }
+      onAttachGeneratedBgMusic?.({ name: dlData.filename, savedPath: dlData.savedPath });
+      setMozartStatus(`Saved & attached "${dlData.filename}".`);
+    } catch (err) {
+      setMozartError(err instanceof Error ? err.message : 'Music generation failed.');
+      setMozartStatus(null);
+    } finally {
+      setMozartBusy(false);
+    }
+  };
+
   // Extract SRT from JSON state
   const [jsonSrtInput, setJsonSrtInput] = useState('');
   const [jsonSrtResult, setJsonSrtResult] = useState<ExtractedSrtResult | null>(null);
@@ -568,7 +722,7 @@ export function ShortsTemplateInspector({
   const [addVideoStyleOpen, setAddVideoStyleOpen] = useState(false);
   const [videoStyleJsonInput, setVideoStyleJsonInput] = useState('');
   const activeVideoStyle = videoStyles.find((s) => s.id === template.videoStyleId) ?? videoStyles[0];
-  const isVhsStyle = activeVideoStyle?.rendererKind === 'vhs-grunge';
+  const isVhsStyle = isVhsRendererKind(activeVideoStyle?.rendererKind);
 
   // Custom motion style entry state
   const [customOpen, setCustomOpen] = useState(false);
@@ -748,13 +902,15 @@ export function ShortsTemplateInspector({
                             {st.name}
                           </span>
                           <span className="shrink-0 rounded bg-[#1E2228] px-1.5 py-0.5 font-mono text-[9px] text-[#9AA2AE]">
-                            {st.rendererKind === 'vhs-grunge'
-                              ? 'VHS'
-                              : st.rendererKind === 'glass-card'
-                                ? 'CARD'
-                                : st.sourceType === 'zip'
-                                  ? 'ZIP'
-                                  : 'JSON'}
+                            {st.rendererKind === 'vhs2'
+                              ? 'VHS2'
+                              : st.rendererKind === 'vhs-grunge'
+                                ? 'VHS'
+                                : st.rendererKind === 'glass-card'
+                                  ? 'CARD'
+                                  : st.sourceType === 'zip'
+                                    ? 'ZIP'
+                                    : 'JSON'}
                           </span>
                         </div>
                         {st.subtitle && (
@@ -1063,12 +1219,19 @@ export function ShortsTemplateInspector({
             )}
           </div>
 
-          {activeVideoStyle && activeVideoStyle.rendererKind === 'vhs-grunge' && (
+          {isVhsStyle && (
             <div className="p-4 space-y-2.5">
               <div className="flex items-center justify-between gap-2">
-                <h3 className="text-xs font-semibold text-[#E6E9ED]">Outro title card (final 2.8s)</h3>
+                <h3 className="text-xs font-semibold text-[#E6E9ED]">
+                  {activeVideoStyle?.rendererKind === 'vhs2' ? 'Outro title card (final 2.9s)' : 'Outro title card (final 2.8s)'}
+                </h3>
                 <SectionDefaultButton onClick={() => onResetSection?.('outro')} />
               </div>
+              {activeVideoStyle?.rendererKind === 'vhs2' && (
+                <p className="text-[10px] leading-relaxed text-[#8B939E]">
+                  Subtitles are intentionally excluded in VHS2 so you can burn them separately.
+                </p>
+              )}
               <label className="block text-[11px] text-[#9AA2AE]">
                 <span className="mb-1 block">Tier 1 · Speaker / Channel</span>
                 <input
@@ -3024,16 +3187,50 @@ export function ShortsTemplateInspector({
               }}
             />
             {bgMusicName ? (
-              <div className="flex items-center justify-between gap-2 rounded-md border border-[#2E4D3B] bg-[#14231A] px-2.5 py-2 text-xs text-[#9CE3B8]">
-                <span className="min-w-0 truncate font-medium">{bgMusicName}</span>
-                <button
-                  type="button"
-                  onClick={() => onClearBgMusic?.()}
-                  className="shrink-0 rounded p-1 text-[#8B939E] hover:text-[#F4A6A3]"
-                  aria-label="Remove background music"
-                >
-                  <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-                </button>
+              <div className="space-y-2">
+                <div className="flex items-center justify-between gap-2 rounded-md border border-[#2E4D3B] bg-[#14231A] px-2.5 py-2 text-xs text-[#9CE3B8]">
+                  <span className="min-w-0 truncate font-medium">{bgMusicName}</span>
+                  <button
+                    type="button"
+                    onClick={() => onClearBgMusic?.()}
+                    className="shrink-0 rounded p-1 text-[#8B939E] hover:text-[#F4A6A3]"
+                    aria-label="Remove background music"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                  </button>
+                </div>
+                <div className="space-y-1.5 rounded-md border border-[#2A2F38] bg-[#121519] p-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[10px] font-medium text-[#CBD2DC]">Google Drive (for ONE-GO)</span>
+                    <button
+                      type="button"
+                      disabled={isUploadingBgMusicToDrive || !onUploadBgMusicToDrive}
+                      onClick={() => onUploadBgMusicToDrive?.()}
+                      className="inline-flex h-6 items-center gap-1 rounded border border-[#E86A33]/60 bg-[#E86A33]/15 px-2 text-[10px] font-medium text-[#F6B86B] hover:bg-[#E86A33]/25 disabled:opacity-50"
+                    >
+                      {isUploadingBgMusicToDrive ? (
+                        <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
+                      ) : (
+                        <Upload className="h-3 w-3" aria-hidden="true" />
+                      )}
+                      <span>{isUploadingBgMusicToDrive ? 'Uploading…' : bgMusicDriveColabPath ? 'Re-upload' : 'Upload to Drive'}</span>
+                    </button>
+                  </div>
+                  <input
+                    type="text"
+                    value={bgMusicDriveColabPath || ''}
+                    onChange={(e) => onBgMusicDrivePathChange?.(e.target.value)}
+                    placeholder="/content/drive/MyDrive/EQ_ASS_Music/track.mp3"
+                    aria-label="Background music Google Drive Colab path"
+                    className="h-7 w-full rounded border border-[#2F353F] bg-[#0D1014] px-2 font-mono text-[10px] text-[#E6E9ED] placeholder-[#5D6572] focus:border-[#E86A33] focus:outline-none"
+                  />
+                  {bgMusicDriveStatus && !bgMusicDriveError && (
+                    <div className="text-[9.5px] text-[#9CE3B8]">{bgMusicDriveStatus}</div>
+                  )}
+                  {bgMusicDriveError && (
+                    <div role="alert" className="text-[9.5px] text-[#F4A6A3]">{bgMusicDriveError}</div>
+                  )}
+                </div>
               </div>
             ) : (
               <button
@@ -3093,6 +3290,187 @@ export function ShortsTemplateInspector({
               <span>Loop music to fill the main video duration</span>
               <input type="checkbox" checked={template.bgMusicLoop} onChange={(e) => onChange({ bgMusicLoop: e.target.checked })} className="h-4 w-4 accent-[#E86A33]" />
             </label>
+          </div>
+
+          {/* AI SRT-based Vocalless Background Music Finder */}
+          <div className="p-4 space-y-2.5">
+            <label className="flex cursor-pointer items-center justify-between gap-2">
+              <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#E6E9ED]">
+                <Sparkles className="h-3.5 w-3.5 text-[#E86A33]" aria-hidden="true" />
+                <span>AI Music Finder (Vocalless)</span>
+              </span>
+              <input
+                type="checkbox"
+                checked={template.bgMusicAiEnabled !== false}
+                onChange={(e) => onChange({ bgMusicAiEnabled: e.target.checked })}
+                className="h-4 w-4 accent-[#E86A33]"
+                aria-label="Enable AI vocalless background music finder"
+              />
+            </label>
+            {template.bgMusicAiEnabled !== false ? (
+              <div className="space-y-2.5">
+                <p className="text-[10px] leading-relaxed text-[#8B939E]">
+                  Reads the SRT in the <span className="font-medium text-[#CBD2DC]">Subs</span> tab to suggest strictly instrumental (vocalless) background music. Runs automatically after <span className="font-medium text-[#CBD2DC]">Generate via Gemini</span>; click below for pasted/uploaded SRT.
+                </p>
+                <button
+                  type="button"
+                  disabled={isAnalyzingBgMusic || !srtText.trim()}
+                  onClick={() => onAnalyzeSrtForBgMusic?.()}
+                  className="inline-flex h-8 w-full items-center justify-center gap-1.5 rounded-md border border-[#E86A33]/60 bg-[#E86A33]/15 px-3 text-xs font-medium text-[#F6B86B] hover:bg-[#E86A33]/25 disabled:opacity-45"
+                >
+                  {isAnalyzingBgMusic ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                  ) : (
+                    <Search className="h-3.5 w-3.5" aria-hidden="true" />
+                  )}
+                  <span>
+                    {isAnalyzingBgMusic
+                      ? 'Analyzing SRT…'
+                      : srtText.trim()
+                        ? 'Analyze SRT & suggest vocalless music'
+                        : 'Add SRT in Subs tab first'}
+                  </span>
+                </button>
+                {bgMusicPlanError && (
+                  <div role="alert" className="rounded border border-[#5A2D2C] bg-[#241414] px-2 py-1.5 text-[10px] text-[#F4A6A3]">
+                    {bgMusicPlanError}
+                  </div>
+                )}
+                {bgMusicPlan && (
+                  <div className="space-y-2 rounded-md border border-[#2E343D] bg-[#121519] p-2.5 text-[10px]">
+                    <div className="flex flex-wrap items-center justify-between gap-1">
+                      <span className="font-semibold text-[#F6B86B]">{bgMusicPlan.mood}</span>
+                      <span className="font-mono text-[9.5px] text-[#8B939E]">
+                        {bgMusicPlan.bpmRange}
+                      </span>
+                    </div>
+                    <p className="leading-relaxed text-[#CBD2DC]">{bgMusicPlan.conceptSummary}</p>
+                    <div className="flex flex-wrap gap-1 text-[9.5px] text-[#9AA2AE]">
+                      <span className="rounded border border-[#2E343D] bg-[#181B1F] px-1.5 py-0.5">{bgMusicPlan.genre}</span>
+                      {bgMusicPlan.instruments.slice(0, 4).map((inst) => (
+                        <span key={inst} className="rounded border border-[#2E343D] bg-[#181B1F] px-1.5 py-0.5">
+                          {inst}
+                        </span>
+                      ))}
+                    </div>
+                    {bgMusicPlan.searchQueries.length > 0 && (
+                      <div className="space-y-1 pt-1">
+                        <div className="text-[9.5px] font-medium text-[#8B939E]">Search vocalless royalty-free tracks:</div>
+                        <div className="space-y-1">
+                          {bgMusicPlan.searchQueries.map((q) => (
+                            <div key={q} className="flex items-center justify-between gap-1.5 rounded border border-[#262B33] bg-[#0E1115] px-2 py-1">
+                              <span className="min-w-0 truncate text-[#E6E9ED]">{q}</span>
+                              <div className="flex shrink-0 items-center gap-1">
+                                <a
+                                  href={`https://pixabay.com/music/search/${encodeURIComponent(q)}/`}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  className="rounded border border-[#323842] bg-[#181B1F] px-1.5 py-0.5 text-[9px] text-[#9CE3B8] hover:border-[#9CE3B8]"
+                                >
+                                  Pixabay
+                                </a>
+                                <a
+                                  href={`https://freesound.org/search/?q=${encodeURIComponent(q)}`}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  className="rounded border border-[#323842] bg-[#181B1F] px-1.5 py-0.5 text-[9px] text-[#CBD2DC] hover:border-[#E86A33]"
+                                >
+                                  Freesound
+                                </a>
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+                    {bgMusicPlanPath && (
+                      <div className="truncate font-mono text-[9px] text-[#6E7785]">
+                        Saved: {bgMusicPlanPath}
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+            ) : (
+              <p className="text-[10px] text-[#6E7785]">
+                AI SRT music analysis is disabled. Toggle on to auto-analyze generated or pasted SRT scripts.
+              </p>
+            )}
+          </div>
+
+          <div className="p-4 space-y-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <h2 className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#E6E9ED]">
+                <Music className="h-3.5 w-3.5 text-[#E86A33]" aria-hidden="true" />
+                <span>Generate with Mozart AI</span>
+              </h2>
+              {mozartConfigured === false && (
+                <span className="rounded bg-[#3A2218] px-1.5 py-0.5 font-mono text-[9px] text-[#F6B86B]">
+                  Key needed
+                </span>
+              )}
+            </div>
+            <p className="text-[10px] leading-relaxed text-[#8B939E]">
+              Creates an AI background soundtrack via Mozart AI (<span className="font-mono">mozartai.com</span>), saves it into <span className="font-mono">bg_cache/</span> &amp; your active project, and attaches it automatically.
+              {mozartConfigured === false && (
+                <> Add <span className="font-mono text-[#F6B86B]">MOZART_AI_API_KEY</span> under Settings &gt; Secrets.</>
+              )}
+            </p>
+            <textarea
+              rows={2}
+              value={mozartPrompt}
+              onChange={(e) => setMozartPrompt(e.target.value)}
+              placeholder="Describe the mood, instruments, and tempo..."
+              className="w-full rounded-md border border-[#2F353F] bg-[#111315] px-2.5 py-1.5 text-[11px] text-[#E6E9ED] focus:border-[#E86A33] focus:outline-none"
+            />
+            <div className="flex flex-wrap gap-1">
+              {[
+                { label: 'VHS dark drone', prompt: 'dark moody VHS ambient analog synth drone, slow warm tape texture, subtle low pulse' },
+                { label: 'Soft oud / nasheed', prompt: 'solemn warm ambient pads with gentle distant oud resonance, reflective emotional mood, slow tempo' },
+                { label: 'Cinematic tension', prompt: 'deep cinematic low string drone with subtle atmospheric swell, documentary talkhead underscore' },
+              ].map((preset) => (
+                <button
+                  key={preset.label}
+                  type="button"
+                  onClick={() => setMozartPrompt(preset.prompt)}
+                  className="rounded border border-[#2E343D] bg-[#121417] px-2 py-0.5 text-[9.5px] text-[#A3ABB8] hover:border-[#E86A33] hover:text-[#F6B86B]"
+                >
+                  {preset.label}
+                </button>
+              ))}
+            </div>
+            <label className="flex cursor-pointer items-center justify-between text-[11px] text-[#9AA2AE]">
+              <span>Instrumental only (no vocals)</span>
+              <input
+                type="checkbox"
+                checked={mozartInstrumental}
+                onChange={(e) => setMozartInstrumental(e.target.checked)}
+                className="h-3.5 w-3.5 accent-[#E86A33]"
+              />
+            </label>
+            <button
+              type="button"
+              disabled={mozartBusy}
+              onClick={() => void handleGenerateMozartMusic()}
+              className="inline-flex h-8 w-full items-center justify-center gap-1.5 rounded-md border border-[#E86A33]/60 bg-[#E86A33]/15 px-3 text-xs font-medium text-[#F6B86B] hover:bg-[#E86A33]/25 disabled:opacity-50"
+            >
+              {mozartBusy ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+              ) : (
+                <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
+              )}
+              <span>{mozartBusy ? 'Generating track…' : 'Generate & attach music'}</span>
+            </button>
+            {mozartStatus && (
+              <div className="rounded border border-[#2E4D3B] bg-[#14231A] px-2 py-1.5 text-[10px] text-[#9CE3B8]">
+                {mozartStatus}
+              </div>
+            )}
+            {mozartError && (
+              <div className="rounded border border-[#5A2D2C] bg-[#241414] px-2 py-1.5 text-[10px] text-[#F4A6A3]">
+                {mozartError}
+              </div>
+            )}
           </div>
 
           <div className="p-4 space-y-2">

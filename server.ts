@@ -37,6 +37,8 @@ const FONTS_DIR = path.resolve(process.cwd(), 'fonts');
 const STYLES_DIR = path.resolve(process.cwd(), 'styles');
 const VIDEO_STYLES_DIR = path.resolve(process.cwd(), 'video_styles');
 const PROJECTS_DIR = path.resolve(process.cwd(), 'temp_projects');
+const STYLE_CACHE_DIR = path.resolve(process.cwd(), 'style_cache');
+const BG_CACHE_DIR = path.resolve(process.cwd(), 'bg_cache');
 const OUTPUT_DIR = path.resolve(process.cwd(), 'output');
 const ALLOWED_FONT_EXTS = new Set(['.ttf', '.otf', '.ttc', '.woff', '.woff2']);
 
@@ -46,6 +48,8 @@ fs.mkdirSync(FONTS_DIR, { recursive: true });
 fs.mkdirSync(STYLES_DIR, { recursive: true });
 fs.mkdirSync(VIDEO_STYLES_DIR, { recursive: true });
 fs.mkdirSync(PROJECTS_DIR, { recursive: true });
+fs.mkdirSync(STYLE_CACHE_DIR, { recursive: true });
+fs.mkdirSync(BG_CACHE_DIR, { recursive: true });
 fs.mkdirSync(OUTPUT_DIR, { recursive: true });
 
 /** Resolves a safe directory inside ./temp_projects/ for a given project id (supports folder names). */
@@ -708,7 +712,9 @@ function resolveSafeMediaFilePath(rawPath: string): string | null {
   const abs = path.isAbsolute(cleaned) ? path.resolve(cleaned) : path.resolve(process.cwd(), cleaned);
   if (
     abs.startsWith(EXTRACTED_DIR + path.sep) ||
-    abs.startsWith(PROJECTS_DIR + path.sep)
+    abs.startsWith(PROJECTS_DIR + path.sep) ||
+    abs.startsWith(STYLE_CACHE_DIR + path.sep) ||
+    abs.startsWith(BG_CACHE_DIR + path.sep)
   ) {
     return abs;
   }
@@ -757,6 +763,7 @@ async function startServer() {
     if (
       req.path === '/api/save-temp-file' ||
       req.path === '/api/subtitle-styles' ||
+      req.path === '/api/theme-presets' ||
       req.path === '/api/video-styles' ||
       req.path === '/api/run-render-bat'
     ) {
@@ -892,6 +899,39 @@ async function startServer() {
       res.json({ ok: true, presets: next });
     } catch (err) {
       res.status(500).json({ error: err instanceof Error ? err.message : 'Could not delete channel preset.' });
+    }
+  });
+
+  // Core app theme & sub-style presets persisted on disk inside ./styles/theme_presets.json
+  // so presets travel with the downloaded/cloned repository across browsers & machines.
+  const THEME_PRESETS_PATH = path.resolve(STYLES_DIR, 'theme_presets.json');
+  const readThemePresetsFile = async (): Promise<Record<string, unknown>> => {
+    try {
+      const raw = await fsp.readFile(THEME_PRESETS_PATH, 'utf8');
+      const parsed = JSON.parse(raw);
+      return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+        ? (parsed as Record<string, unknown>)
+        : {};
+    } catch {
+      return {};
+    }
+  };
+  app.get('/api/theme-presets', async (_req, res) => {
+    const store = await readThemePresetsFile();
+    res.json({ ok: true, styles: store });
+  });
+  app.post('/api/theme-presets', express.json({ limit: '5mb' }), async (req, res) => {
+    try {
+      const raw = req.body?.styles ?? req.body;
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+        res.status(400).json({ error: 'Invalid theme presets payload.' });
+        return;
+      }
+      await fsp.mkdir(STYLES_DIR, { recursive: true });
+      await fsp.writeFile(THEME_PRESETS_PATH, JSON.stringify(raw, null, 2), 'utf8');
+      res.json({ ok: true, styles: raw });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Could not save theme presets.' });
     }
   });
 
@@ -1652,8 +1692,7 @@ async function startServer() {
     res.download(target, requested);
   });
 
-  const STYLE_CACHE_DIR = path.resolve(process.cwd(), 'style_cache');
-  fs.mkdirSync(STYLE_CACHE_DIR, { recursive: true });
+  // STYLE_CACHE_DIR is initialized at module top-level.
 
   // Save generated .ass or overlay PNG files straight into ./temp_audio/ so Windows Python finds them immediately
   app.post('/api/save-temp-file', express.json({ limit: '30mb' }), async (req, res) => {
@@ -2790,16 +2829,64 @@ async function startServer() {
       let sourcePath: string | null = uploadedPath || null;
       let sourceLabel = req.file?.originalname || '';
       const rawSavedPath = typeof req.body?.savedPath === 'string' ? req.body.savedPath.trim() : '';
+      const rawProjectId = typeof req.body?.projectId === 'string' ? req.body.projectId.trim() : '';
+      const rawFilename = typeof req.body?.filename === 'string' ? req.body.filename.trim() : '';
 
-      if (!sourcePath && rawSavedPath) {
-        const cleanName = path.basename(rawSavedPath);
-        const resolved = path.resolve(EXTRACTED_DIR, cleanName);
-        if (!resolved.startsWith(EXTRACTED_DIR + path.sep) || !fs.existsSync(resolved)) {
-          res.status(404).json({ error: 'Selected media file was not found in temp_audio/.' });
+      if (!sourcePath && (rawSavedPath || rawFilename)) {
+        const candidates: string[] = [];
+        if (rawSavedPath) {
+          const safeFromRel = resolveSafeMediaFilePath(rawSavedPath);
+          if (safeFromRel) candidates.push(safeFromRel);
+          const cleanRel = rawSavedPath.replace(/\\/g, '/').replace(/^\/+/, '');
+          const cleanName = path.basename(cleanRel);
+          if (rawProjectId) {
+            const pDir = resolveProjectDir(rawProjectId);
+            if (pDir) candidates.push(path.resolve(pDir, cleanName));
+          }
+          candidates.push(path.resolve(EXTRACTED_DIR, cleanName));
+        }
+        if (rawFilename) {
+          const cleanFile = path.basename(rawFilename);
+          if (rawProjectId) {
+            const pDir = resolveProjectDir(rawProjectId);
+            if (pDir) candidates.push(path.resolve(pDir, cleanFile));
+          }
+          candidates.push(path.resolve(EXTRACTED_DIR, cleanFile));
+        }
+        for (const cand of candidates) {
+          const safe = resolveSafeMediaFilePath(cand);
+          if (safe && fs.existsSync(safe) && fs.statSync(safe).isFile()) {
+            sourcePath = safe;
+            sourceLabel = path.basename(safe);
+            break;
+          }
+        }
+        // Fallback: check inside any existing temp_projects/<id>/<basename> folder
+        if (!sourcePath) {
+          const lookupName = path.basename(rawSavedPath || rawFilename);
+          if (lookupName && lookupName !== '.' && lookupName !== '..') {
+            try {
+              const projEntries = await fsp.readdir(PROJECTS_DIR, { withFileTypes: true });
+              for (const ent of projEntries) {
+                if (!ent.isDirectory()) continue;
+                const cand = path.resolve(PROJECTS_DIR, ent.name, lookupName);
+                if (cand.startsWith(PROJECTS_DIR + path.sep) && fs.existsSync(cand) && fs.statSync(cand).isFile()) {
+                  sourcePath = cand;
+                  sourceLabel = lookupName;
+                  break;
+                }
+              }
+            } catch {
+              // ignore directory scan errors
+            }
+          }
+        }
+        if (!sourcePath) {
+          res.status(404).json({
+            error: `Selected media file ("${path.basename(rawSavedPath || rawFilename)}") was not found in temp_audio/ or temp_projects/.`,
+          });
           return;
         }
-        sourcePath = resolved;
-        sourceLabel = cleanName;
       }
 
       if (!sourcePath) {
@@ -3011,6 +3098,16 @@ async function startServer() {
           note: 'High-resolution vertical photography.',
         },
         {
+          id: 'vecteezy',
+          label: 'Vecteezy',
+          supportsVideo: true,
+          supportsImage: true,
+          requiresKey: true,
+          envVar: 'VECTEEZY_API_KEY',
+          configured: hasKey('VECTEEZY_ACCOUNT_ID') && hasKey('VECTEEZY_API_KEY'),
+          note: 'Stock videos & photos via Vecteezy API v2 (set VECTEEZY_ACCOUNT_ID + VECTEEZY_API_KEY).',
+        },
+        {
           id: 'wikimedia',
           label: 'Wikimedia Commons',
           supportsVideo: false,
@@ -3022,6 +3119,161 @@ async function startServer() {
         },
       ],
     });
+  });
+
+  app.get('/api/bg-music-plan', async (req, res) => {
+    try {
+      const rawProjectId = typeof req.query.projectId === 'string' ? req.query.projectId.trim() : '';
+      const projDir = rawProjectId ? resolveProjectDir(rawProjectId) : null;
+      const candidates = [
+        ...(projDir ? [path.join(projDir, 'bg_music_plan.json')] : []),
+        path.join(EXTRACTED_DIR, 'bg_music_plan.json'),
+      ];
+      for (const p of candidates) {
+        try {
+          const raw = await fsp.readFile(p, 'utf8');
+          const parsed = JSON.parse(raw);
+          const rel = path.relative(process.cwd(), p).replace(/\\/g, '/');
+          res.json({ ok: true, plan: parsed, savedPath: rel });
+          return;
+        } catch {
+          // try next candidate
+        }
+      }
+      res.json({ ok: true, plan: null, savedPath: null });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to load saved music plan.' });
+    }
+  });
+
+  app.post('/api/ai/music-plan', async (req, res) => {
+    try {
+      if (!process.env.GEMINI_API_KEY || !process.env.GEMINI_API_KEY.trim()) {
+        res.status(503).json({
+          error: 'GEMINI_API_KEY is not configured on the server. Set it in Settings > Secrets.',
+        });
+        return;
+      }
+      const rawSrt = typeof req.body?.srtText === 'string' ? req.body.srtText.trim() : '';
+      const videoTitle = typeof req.body?.videoTitle === 'string' ? req.body.videoTitle.trim() : '';
+      const styleName = typeof req.body?.styleName === 'string' ? req.body.styleName.trim() : '';
+      const rawProjectId = typeof req.body?.projectId === 'string' ? req.body.projectId.trim() : '';
+      const source = req.body?.source === 'gemini-srt' ? 'gemini-srt' : 'manual';
+
+      // Strip SRT indices and timestamps so Gemini focuses on spoken concepts and tone.
+      const dialogueOnly = rawSrt
+        .replace(/\r\n/g, '\n')
+        .split('\n')
+        .map((line: string) => line.trim())
+        .filter((line: string) => line && !/^\d+$/.test(line) && !/^\d{1,2}:\d{2}:\d{2}[,.]\d{1,3}\s*-->\s*\d{1,2}:\d{2}:\d{2}[,.]\d{1,3}/.test(line))
+        .join(' ')
+        .replace(/\s+/g, ' ')
+        .trim()
+        .slice(0, 7000);
+
+      if (!dialogueOnly) {
+        res.status(400).json({
+          error: 'Add or generate subtitle SRT text in the Subs tab first.',
+        });
+        return;
+      }
+
+      const contextLines = [
+        videoTitle ? `Video title/filename: ${videoTitle}` : '',
+        styleName ? `Visual theme/style: ${styleName}` : '',
+        `Transcript:\n${dialogueOnly}`,
+      ]
+        .filter(Boolean)
+        .join('\n\n');
+
+      const interaction = await geminiAi.interactions.create({
+        model: 'gemini-helium',
+        system_instruction:
+          'You are a film score supervisor selecting strictly INSTRUMENTAL, VOCALLESS background music beds for spoken-word talkhead videos (lectures, commentary, shorts). Never suggest songs with lyrics, humming, chanting, or lead vocals. Return ONLY valid JSON matching the requested schema.',
+        input: [
+          {
+            type: 'text',
+            text:
+              'Read the transcript below, understand its core concept, emotional arc, and pacing, then design a strictly vocalless/instrumental background music bed that supports the speaker without masking speech.\n' +
+              'Return:\n' +
+              '- concept_summary: concise 1-2 sentence English summary of the spoken message & emotional tone\n' +
+              '- mood: 2-4 words (e.g. "solemn reflective dramatic")\n' +
+              '- genre: instrumental style (e.g. "cinematic ambient underscore")\n' +
+              '- bpm_range: e.g. "62-76 BPM"\n' +
+              '- instruments: 3-5 clean, speech-friendly instruments (NO vocals, NO choir, NO chanting)\n' +
+              '- mozart_prompt: a rich English prompt ready for an AI music generator, explicitly ending with "instrumental only, no vocals, no lyrics, no drums drowning speech"\n' +
+              '- search_queries: 4 concise English royalty-free instrumental search queries (3-5 words each, always specifying instrumental/ambient/no vocals)\n\n' +
+              contextLines,
+          },
+        ],
+        response_format: {
+          type: 'text',
+          mime_type: 'application/json',
+          schema: {
+            type: 'object',
+            properties: {
+              concept_summary: { type: 'string' },
+              mood: { type: 'string' },
+              genre: { type: 'string' },
+              bpm_range: { type: 'string' },
+              instruments: { type: 'array', items: { type: 'string' } },
+              mozart_prompt: { type: 'string' },
+              search_queries: { type: 'array', items: { type: 'string' } },
+            },
+            required: ['concept_summary', 'mood', 'genre', 'bpm_range', 'instruments', 'mozart_prompt', 'search_queries'],
+          },
+        },
+        generation_config: {
+          thinking_level: 'low',
+        },
+        store: false,
+      });
+
+      const rawOut = (interaction.output_text ?? '{}').trim();
+      const cleaned = rawOut.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '').trim();
+      const parsed = JSON.parse(cleaned) as {
+        concept_summary?: string;
+        mood?: string;
+        genre?: string;
+        bpm_range?: string;
+        instruments?: string[];
+        mozart_prompt?: string;
+        search_queries?: string[];
+      };
+
+      let mozartPrompt = String(parsed.mozart_prompt || '').trim();
+      if (mozartPrompt && !/\bno vocals?\b/i.test(mozartPrompt)) {
+        mozartPrompt = `${mozartPrompt}, strictly instrumental only, no vocals, no lyrics`;
+      }
+
+      const plan = {
+        conceptSummary: String(parsed.concept_summary || '').trim(),
+        mood: String(parsed.mood || 'reflective ambient').trim(),
+        genre: String(parsed.genre || 'cinematic underscore').trim(),
+        bpmRange: String(parsed.bpm_range || '60-78 BPM').trim(),
+        instruments: Array.isArray(parsed.instruments)
+          ? parsed.instruments.map((x) => String(x || '').trim()).filter(Boolean).slice(0, 6)
+          : [],
+        mozartPrompt,
+        searchQueries: Array.isArray(parsed.search_queries)
+          ? parsed.search_queries.map((x) => String(x || '').trim()).filter(Boolean).slice(0, 5)
+          : [],
+        source,
+        updatedAt: new Date().toISOString(),
+        videoTitle: videoTitle || undefined,
+      };
+
+      const projDir = rawProjectId ? resolveProjectDir(rawProjectId) : null;
+      const targetDir = projDir || EXTRACTED_DIR;
+      await fsp.mkdir(targetDir, { recursive: true });
+      const targetFile = path.join(targetDir, 'bg_music_plan.json');
+      await fsp.writeFile(targetFile, JSON.stringify(plan, null, 2), 'utf8');
+      const savedPath = path.relative(process.cwd(), targetFile).replace(/\\/g, '/');
+
+      res.json({ ok: true, plan, savedPath });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to analyze SRT for background music.' });
+    }
   });
 
   app.post('/api/ai/background-plan', async (req, res) => {
@@ -3135,7 +3387,7 @@ async function startServer() {
 
       type StockCandidate = {
         id: string;
-        provider: 'coverr' | 'pixabay' | 'unsplash' | 'wikimedia';
+        provider: 'coverr' | 'pixabay' | 'unsplash' | 'vecteezy' | 'wikimedia';
         kind: 'video' | 'image';
         title: string;
         previewUrl: string;
@@ -3151,29 +3403,34 @@ async function startServer() {
       const coverrKey = (process.env.COVERR_API_KEY || '').trim();
       const pixabayKey = (process.env.PIXABAY_API_KEY || '').trim();
       const unsplashKey = (process.env.UNSPLASH_ACCESS_KEY || '').trim();
+      const vecteezyAccountId = (process.env.VECTEEZY_ACCOUNT_ID || '').trim();
+      const vecteezyKey = (process.env.VECTEEZY_API_KEY || '').trim();
 
       const wantProvider = (id: string) => rawProvider === 'auto' || rawProvider === id;
 
       // 1. Coverr.co (videos + poster images)
+      // NOTE: Coverr rejects mixing multiple auth methods (e.g. Bearer + ?api_key=) with HTTP 400.
+      // Send a single auth method and include urls=true so download URLs appear in list responses.
       if (wantProvider('coverr') && coverrKey) {
         try {
-          const url = `https://api.coverr.co/videos?query=${encodeURIComponent(query)}&page_size=8&api_key=${encodeURIComponent(coverrKey)}`;
-          let resp = await fetch(url, {
+          const baseUrl = `https://api.coverr.co/videos?query=${encodeURIComponent(query)}&page_size=8&urls=true`;
+          let resp = await fetch(baseUrl, {
             headers: {
               Accept: 'application/json',
-              Authorization: `Bearer ${coverrKey}`,
+              'x-api-key': coverrKey,
               'User-Agent': 'ASS-EQ-Studio/5.0',
             },
             signal: AbortSignal.timeout(15000),
           });
-          if (resp.status === 401 || resp.status === 403) {
-            resp = await fetch(url, {
+          if (resp.status === 400 || resp.status === 401 || resp.status === 403) {
+            resp = await fetch(`${baseUrl}&api_key=${encodeURIComponent(coverrKey)}`, {
               headers: { Accept: 'application/json', 'User-Agent': 'ASS-EQ-Studio/5.0' },
               signal: AbortSignal.timeout(15000),
             });
           }
           if (!resp.ok) {
-            errors.push(`Coverr HTTP ${resp.status}`);
+            const errTxt = (await resp.text().catch(() => '')).replace(/\s+/g, ' ').slice(0, 140);
+            errors.push(`Coverr HTTP ${resp.status}${errTxt ? `: ${errTxt}` : ''}`);
           } else {
             const data = (await resp.json()) as {
               hits?: Array<{
@@ -3351,6 +3608,60 @@ async function startServer() {
         errors.push('UNSPLASH_ACCESS_KEY is not set on the server.');
       }
 
+      // 3b. Vecteezy API v2 (videos & photos; uses server-side VECTEEZY_ACCOUNT_ID + VECTEEZY_API_KEY)
+      if (wantProvider('vecteezy') && vecteezyAccountId && vecteezyKey) {
+        try {
+          const contentType = useImage ? 'photo' : 'video';
+          const url = `https://api.vecteezy.com/v2/${encodeURIComponent(vecteezyAccountId)}/resources?term=${encodeURIComponent(query)}&content_type=${contentType}&per_page=8&page=1`;
+          const resp = await fetch(url, {
+            headers: {
+              Accept: 'application/json',
+              Authorization: `Bearer ${vecteezyKey}`,
+              'User-Agent': 'ASS-EQ-Studio/5.0',
+            },
+            signal: AbortSignal.timeout(15000),
+          });
+          if (!resp.ok) {
+            const errTxt = (await resp.text().catch(() => '')).replace(/\s+/g, ' ').slice(0, 140);
+            errors.push(`Vecteezy HTTP ${resp.status}${errTxt ? `: ${errTxt}` : ''}`);
+          } else {
+            const data = (await resp.json()) as {
+              resources?: Array<{
+                id?: number | string;
+                title?: string | null;
+                content_type?: string;
+                thumbnail_url?: string | null;
+                thumbnail_2x_url?: string | null;
+                preview_url?: string | null;
+                dimensions?: { width?: number; height?: number } | null;
+              }>;
+            };
+            for (const item of data.resources ?? []) {
+              const id = item.id !== undefined && item.id !== null ? String(item.id) : '';
+              const preview = item.preview_url || item.thumbnail_2x_url || item.thumbnail_url || '';
+              if (!id || !preview) continue;
+              candidates.push({
+                id: `vecteezy-${contentType}-${id}`,
+                provider: 'vecteezy',
+                kind: useImage ? 'image' : 'video',
+                title: String(item.title || query),
+                previewUrl: preview,
+                // Resolve signed expiring download URL lazily inside /api/ai/download-background
+                // so searching does not consume Vecteezy download quota.
+                downloadUrl: `vecteezy://${id}`,
+                width: item.dimensions?.width,
+                height: item.dimensions?.height,
+                ext: useImage ? '.jpg' : '.mp4',
+              });
+            }
+          }
+        } catch (err) {
+          errors.push(`Vecteezy: ${err instanceof Error ? err.message : 'failed'}`);
+        }
+      } else if (rawProvider === 'vecteezy' && (!vecteezyAccountId || !vecteezyKey)) {
+        errors.push('VECTEEZY_ACCOUNT_ID and VECTEEZY_API_KEY must be set in server Secrets.');
+      }
+
       // 4. Wikimedia Commons (no-key image fallback)
       if ((rawProvider === 'wikimedia' || (rawProvider === 'auto' && useImage && candidates.length === 0)) && useImage) {
         try {
@@ -3422,8 +3733,43 @@ async function startServer() {
         return;
       }
 
-      await assertSafeExternalUrl(rawUrl);
-      const upstream = await fetchExternalWithSafeRedirects(rawUrl);
+      let resolveUrl = rawUrl;
+      if (resolveUrl.startsWith('vecteezy://')) {
+        const resId = resolveUrl.slice('vecteezy://'.length).trim();
+        if (!/^\d+$/.test(resId)) {
+          res.status(400).json({ error: 'Invalid Vecteezy resource ID.' });
+          return;
+        }
+        const acctId = (process.env.VECTEEZY_ACCOUNT_ID || '').trim();
+        const apiKey = (process.env.VECTEEZY_API_KEY || '').trim();
+        if (!acctId || !apiKey) {
+          res.status(400).json({ error: 'Vecteezy credentials are not set on the server.' });
+          return;
+        }
+        const dlMetaResp = await fetch(
+          `https://api.vecteezy.com/v2/${encodeURIComponent(acctId)}/resources/${encodeURIComponent(resId)}/download`,
+          {
+            headers: {
+              Accept: 'application/json',
+              Authorization: `Bearer ${apiKey}`,
+              'User-Agent': 'ASS-EQ-Studio/5.0',
+            },
+            signal: AbortSignal.timeout(15000),
+          },
+        );
+        if (!dlMetaResp.ok) {
+          const errTxt = (await dlMetaResp.text().catch(() => '')).replace(/\s+/g, ' ').slice(0, 140);
+          throw new Error(`Vecteezy download URL HTTP ${dlMetaResp.status}${errTxt ? `: ${errTxt}` : ''}`);
+        }
+        const dlMeta = (await dlMetaResp.json()) as { url?: string };
+        if (!dlMeta?.url || typeof dlMeta.url !== 'string') {
+          throw new Error('Vecteezy did not return a downloadable URL for this resource.');
+        }
+        resolveUrl = dlMeta.url;
+      }
+
+      await assertSafeExternalUrl(resolveUrl);
+      const upstream = await fetchExternalWithSafeRedirects(resolveUrl);
       if (!upstream.ok || !upstream.body) {
         throw new Error(`Download failed (HTTP ${upstream.status}).`);
       }
@@ -3443,9 +3789,12 @@ async function startServer() {
         .replace(/[^a-z0-9_-]+/g, '_')
         .replace(/^_+|_+$/g, '')
         .slice(0, 40) || 'ai_bg';
+      const saveToCache = Boolean(req.body?.saveToCache);
+      const destDir = saveToCache ? BG_CACHE_DIR : EXTRACTED_DIR;
+      const relPrefix = saveToCache ? 'bg_cache' : 'temp_audio';
       const safeName = `ai_bg_${safeStem}_${Date.now().toString(36)}${ext}`;
-      const targetPath = path.resolve(EXTRACTED_DIR, safeName);
-      if (!targetPath.startsWith(EXTRACTED_DIR + path.sep)) {
+      const targetPath = path.resolve(destDir, safeName);
+      if (!targetPath.startsWith(destDir + path.sep)) {
         throw new Error('Invalid destination path.');
       }
 
@@ -3468,19 +3817,379 @@ async function startServer() {
             ? 'image/webp'
             : 'image/jpeg';
 
+      const savedRelPath = `${relPrefix}/${safeName}`;
       res.json({
         ok: true,
         filename: safeName,
-        savedPath: `temp_audio/${safeName}`,
+        savedPath: savedRelPath,
         mime: resolvedMime,
         kind: isVideo ? 'video' : 'image',
         sizeBytes: arrBuf.byteLength,
-        streamUrl: `/api/temp-audio/${encodeURIComponent(safeName)}`,
+        streamUrl: saveToCache
+          ? `/api/media-stream?path=${encodeURIComponent(savedRelPath)}`
+          : `/api/temp-audio/${encodeURIComponent(safeName)}`,
       });
     } catch (err) {
       res.status(422).json({
         error: err instanceof Error ? err.message : 'Failed to download stock background.',
       });
+    } finally {
+      await unlinkSafe(tempDownloadPath);
+    }
+  });
+
+  // ── Background & Footage Cache Manager (bg_cache/, style_cache/, temp_audio/ ai_bg_*) ──
+  const BG_VIDEO_EXTS = new Set(['.mp4', '.mov', '.webm', '.mkv', '.m4v', '.avi']);
+  const BG_IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif']);
+
+  app.get('/api/bg-cache', async (_req, res) => {
+    try {
+      const scanFolder = async (
+        dir: string,
+        folderLabel: 'bg_cache' | 'style_cache' | 'temp_audio',
+        onlyAiBg = false,
+      ) => {
+        try {
+          const entries = await fsp.readdir(dir, { withFileTypes: true });
+          const out: Array<{
+            id: string;
+            name: string;
+            folder: string;
+            relPath: string;
+            kind: 'video' | 'image';
+            sizeBytes: number;
+            mtimeMs: number;
+            streamUrl: string;
+          }> = [];
+          for (const ent of entries) {
+            if (!ent.isFile()) continue;
+            const ext = path.extname(ent.name).toLowerCase();
+            const isVideo = BG_VIDEO_EXTS.has(ext);
+            const isImage = BG_IMAGE_EXTS.has(ext);
+            if (!isVideo && !isImage) continue;
+            if (onlyAiBg && !ent.name.startsWith('ai_bg_')) continue;
+            const full = path.join(dir, ent.name);
+            const st = await fsp.stat(full).catch(() => null);
+            if (!st || !st.isFile()) continue;
+            const relPath = `${folderLabel}/${ent.name}`;
+            out.push({
+              id: relPath,
+              name: ent.name,
+              folder: folderLabel,
+              relPath,
+              kind: isVideo ? 'video' : 'image',
+              sizeBytes: st.size,
+              mtimeMs: st.mtimeMs,
+              streamUrl: `/api/media-stream?path=${encodeURIComponent(relPath)}`,
+            });
+          }
+          return out;
+        } catch {
+          return [];
+        }
+      };
+
+      const [bgItems, styleItems, tempAiItems] = await Promise.all([
+        scanFolder(BG_CACHE_DIR, 'bg_cache', false),
+        scanFolder(STYLE_CACHE_DIR, 'style_cache', false),
+        scanFolder(EXTRACTED_DIR, 'temp_audio', true),
+      ]);
+      const items = [...bgItems, ...styleItems, ...tempAiItems].sort((a, b) => b.mtimeMs - a.mtimeMs);
+      res.json({ ok: true, items });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to list cached backgrounds.' });
+    }
+  });
+
+  app.post('/api/bg-cache/upload', upload.single('media'), async (req, res) => {
+    const tmpPath = req.file?.path;
+    try {
+      if (!req.file || !tmpPath) {
+        res.status(400).json({ error: 'No media file uploaded.' });
+        return;
+      }
+      const ext = path.extname(req.file.originalname).toLowerCase();
+      if (!BG_VIDEO_EXTS.has(ext) && !BG_IMAGE_EXTS.has(ext)) {
+        res.status(400).json({ error: 'Only video or image files can be stored in the background cache.' });
+        return;
+      }
+      const safeBase = path
+        .basename(req.file.originalname, ext)
+        .replace(/[^a-zA-Z0-9_-]+/g, '_')
+        .replace(/^_+|_+$/g, '')
+        .slice(0, 64) || 'footage';
+      const finalName = `${safeBase}_${Date.now().toString(36)}${ext}`;
+      const dest = path.resolve(BG_CACHE_DIR, finalName);
+      if (!dest.startsWith(BG_CACHE_DIR + path.sep)) {
+        res.status(400).json({ error: 'Invalid destination path.' });
+        return;
+      }
+      await fsp.copyFile(tmpPath, dest);
+      const st = await fsp.stat(dest);
+      const relPath = `bg_cache/${finalName}`;
+      res.json({
+        ok: true,
+        item: {
+          id: relPath,
+          name: finalName,
+          folder: 'bg_cache',
+          relPath,
+          kind: BG_VIDEO_EXTS.has(ext) ? 'video' : 'image',
+          sizeBytes: st.size,
+          mtimeMs: st.mtimeMs,
+          streamUrl: `/api/media-stream?path=${encodeURIComponent(relPath)}`,
+        },
+      });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to upload footage to cache.' });
+    } finally {
+      await unlinkSafe(tmpPath);
+    }
+  });
+
+  app.delete('/api/bg-cache', async (req, res) => {
+    try {
+      const rawPath = String(req.query.path || req.body?.relPath || '').trim().replace(/\\/g, '/');
+      if (!rawPath || rawPath.includes('..')) {
+        res.status(400).json({ error: 'Invalid cache path.' });
+        return;
+      }
+      const isAllowed =
+        rawPath.startsWith('bg_cache/') ||
+        rawPath.startsWith('style_cache/') ||
+        (rawPath.startsWith('temp_audio/ai_bg_'));
+      if (!isAllowed) {
+        res.status(403).json({ error: 'Only cached background files may be deleted here.' });
+        return;
+      }
+      const abs = resolveSafeMediaFilePath(rawPath);
+      if (!abs || !fs.existsSync(abs)) {
+        res.status(404).json({ error: 'Cached file not found.' });
+        return;
+      }
+      await fsp.unlink(abs);
+      res.json({ ok: true, deleted: rawPath });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to delete cached file.' });
+    }
+  });
+
+  // ── Update #8: Mozart AI v1 Background Music Generation Proxy ──
+  const MOZART_API_BASE = 'https://api.mozartai.com/v1';
+  const getMozartKey = () => (process.env.MOZART_AI_API_KEY || '').trim();
+
+  app.get('/api/mozart/status', (_req, res) => {
+    res.json({
+      ok: true,
+      configured: Boolean(getMozartKey()),
+      envVar: 'MOZART_AI_API_KEY',
+      defaultModel: 'hans-2',
+    });
+  });
+
+  app.post('/api/mozart/generate', async (req, res) => {
+    const apiKey = getMozartKey();
+    if (!apiKey) {
+      res.status(503).json({
+        error: 'MOZART_AI_API_KEY is not configured on the server. Add it under Settings > Secrets.',
+      });
+      return;
+    }
+    try {
+      const prompt = String(req.body?.prompt || '').trim().slice(0, 600);
+      if (!prompt) {
+        res.status(400).json({ error: 'Enter a music prompt before generating.' });
+        return;
+      }
+      const instrumental = req.body?.instrumental !== false;
+      const model = String(req.body?.model || 'hans-2').trim().replace(/[^a-zA-Z0-9._-]/g, '') || 'hans-2';
+      const idempotencyKey = crypto.randomUUID();
+      const upstream = await fetch(`${MOZART_API_BASE}/songs`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${apiKey}`,
+          'Content-Type': 'application/json',
+          'Idempotency-Key': idempotencyKey,
+        },
+        body: JSON.stringify({ model, prompt, instrumental }),
+      });
+      const rawText = await upstream.text().catch(() => '');
+      let data: Record<string, unknown> = {};
+      try {
+        data = rawText ? (JSON.parse(rawText) as Record<string, unknown>) : {};
+      } catch {
+        data = {};
+      }
+      if (!upstream.ok) {
+        const msg =
+          typeof data.error === 'string'
+            ? data.error
+            : typeof (data.error as { message?: unknown } | undefined)?.message === 'string'
+              ? String((data.error as { message: string }).message)
+              : rawText.replace(/\s+/g, ' ').slice(0, 180) || `Mozart AI HTTP ${upstream.status}`;
+        res.status(upstream.status >= 400 && upstream.status < 600 ? upstream.status : 502).json({ error: msg });
+        return;
+      }
+      const jobObj = (data.job && typeof data.job === 'object' ? data.job : null) as { id?: string; status?: string } | null;
+      const jobId = String(jobObj?.id || data.job_id || data.id || '').trim();
+      const songIds = Array.isArray(data.song_ids)
+        ? data.song_ids.map((s) => String(s)).filter(Boolean)
+        : Array.isArray(data.songs)
+          ? (data.songs as Array<{ id?: unknown }>).map((s) => String(s?.id || '')).filter(Boolean)
+          : [];
+      res.status(202).json({
+        ok: true,
+        jobId,
+        status: String(jobObj?.status || data.status || 'queued'),
+        songIds,
+        raw: data,
+      });
+    } catch (err) {
+      res.status(502).json({ error: err instanceof Error ? err.message : 'Mozart AI request failed.' });
+    }
+  });
+
+  app.post('/api/mozart/wait', async (req, res) => {
+    const apiKey = getMozartKey();
+    if (!apiKey) {
+      res.status(503).json({
+        error: 'MOZART_AI_API_KEY is not configured on the server. Add it under Settings > Secrets.',
+      });
+      return;
+    }
+    try {
+      const jobId = String(req.body?.jobId || '').trim();
+      if (!jobId) {
+        res.status(400).json({ error: 'Missing jobId.' });
+        return;
+      }
+      const waitSeconds = Math.max(5, Math.min(25, Number(req.body?.waitSeconds) || 20));
+      const upstream = await fetch(`${MOZART_API_BASE}/jobs/wait`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${apiKey}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ job_ids: [jobId], until: 'complete', wait_seconds: waitSeconds }),
+      });
+      const rawText = await upstream.text().catch(() => '');
+      let data: Record<string, unknown> = {};
+      try {
+        data = rawText ? (JSON.parse(rawText) as Record<string, unknown>) : {};
+      } catch {
+        data = {};
+      }
+      if (!upstream.ok) {
+        const msg = rawText.replace(/\s+/g, ' ').slice(0, 180) || `Mozart AI wait HTTP ${upstream.status}`;
+        res.status(upstream.status >= 400 && upstream.status < 600 ? upstream.status : 502).json({ error: msg });
+        return;
+      }
+      const jobsArr = Array.isArray(data.jobs) ? (data.jobs as Array<Record<string, unknown>>) : [];
+      const first = jobsArr[0] || (data.job && typeof data.job === 'object' ? (data.job as Record<string, unknown>) : data);
+      const status = String(first?.status || 'pending').toLowerCase();
+      const songIds = Array.isArray(first?.song_ids)
+        ? (first.song_ids as unknown[]).map((s) => String(s)).filter(Boolean)
+        : Array.isArray(data.song_ids)
+          ? (data.song_ids as unknown[]).map((s) => String(s)).filter(Boolean)
+          : Array.isArray(first?.songs)
+            ? (first.songs as Array<{ id?: unknown }>).map((s) => String(s?.id || '')).filter(Boolean)
+            : [];
+      res.json({
+        ok: true,
+        jobId,
+        status,
+        songIds,
+        error: typeof first?.error === 'string' ? first.error : null,
+      });
+    } catch (err) {
+      res.status(502).json({ error: err instanceof Error ? err.message : 'Mozart AI polling failed.' });
+    }
+  });
+
+  app.post('/api/mozart/download', async (req, res) => {
+    const apiKey = getMozartKey();
+    if (!apiKey) {
+      res.status(503).json({
+        error: 'MOZART_AI_API_KEY is not configured on the server. Add it under Settings > Secrets.',
+      });
+      return;
+    }
+    let tempDownloadPath: string | null = null;
+    try {
+      const songId = String(req.body?.songId || '').trim().replace(/[^a-zA-Z0-9._-]/g, '');
+      const rawTitle = String(req.body?.title || 'mozart_bg_music').trim();
+      const rawProjectId = String(req.body?.projectId || '').trim();
+      if (!songId) {
+        res.status(400).json({ error: 'Missing songId.' });
+        return;
+      }
+      const metaResp = await fetch(`${MOZART_API_BASE}/songs/${encodeURIComponent(songId)}/download`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${apiKey}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ format: 'mp3' }),
+      });
+      const metaText = await metaResp.text().catch(() => '');
+      let metaJson: { url?: string; download_url?: string } = {};
+      try {
+        metaJson = metaText ? (JSON.parse(metaText) as { url?: string; download_url?: string }) : {};
+      } catch {
+        metaJson = {};
+      }
+      const downloadUrl = String(metaJson.url || metaJson.download_url || '').trim();
+      if (!metaResp.ok || !downloadUrl) {
+        throw new Error(metaText.replace(/\s+/g, ' ').slice(0, 180) || `Mozart AI download HTTP ${metaResp.status}`);
+      }
+      await assertSafeExternalUrl(downloadUrl);
+      const audioResp = await fetchExternalWithSafeRedirects(downloadUrl);
+      if (!audioResp.ok) {
+        throw new Error(`Audio download failed (HTTP ${audioResp.status}).`);
+      }
+      const arrBuf = await audioResp.arrayBuffer();
+      const maxBytes = 60 * 1024 * 1024;
+      if (arrBuf.byteLength === 0) throw new Error('Downloaded music file is empty.');
+      if (arrBuf.byteLength > maxBytes) throw new Error('Generated music file exceeds 60 MB limit.');
+
+      const safeStem =
+        rawTitle
+          .toLowerCase()
+          .replace(/[^a-z0-9_-]+/g, '_')
+          .replace(/^_+|_+$/g, '')
+          .slice(0, 42) || 'mozart_bg_music';
+      const filename = `mozart_${safeStem}_${Date.now().toString(36)}.mp3`;
+      tempDownloadPath = safeTempPath('.mp3');
+      await fsp.writeFile(tempDownloadPath, Buffer.from(arrBuf));
+
+      const cacheDest = path.resolve(BG_CACHE_DIR, filename);
+      if (!cacheDest.startsWith(BG_CACHE_DIR + path.sep)) {
+        throw new Error('Invalid cache path.');
+      }
+      await fsp.copyFile(tempDownloadPath, cacheDest);
+      let savedPath = `bg_cache/${filename}`;
+
+      if (rawProjectId && /^[a-zA-Z0-9_-]+$/.test(rawProjectId)) {
+        const projDir = path.resolve(PROJECTS_DIR, rawProjectId);
+        if (projDir.startsWith(PROJECTS_DIR + path.sep) && fs.existsSync(projDir)) {
+          const projDest = path.resolve(projDir, filename);
+          if (projDest.startsWith(projDir + path.sep)) {
+            await fsp.copyFile(tempDownloadPath, projDest);
+            savedPath = `temp_projects/${rawProjectId}/${filename}`;
+          }
+        }
+      }
+
+      res.json({
+        ok: true,
+        filename,
+        savedPath,
+        cachePath: `bg_cache/${filename}`,
+        sizeBytes: arrBuf.byteLength,
+        streamUrl: `/api/media-stream?path=${encodeURIComponent(savedPath)}`,
+      });
+    } catch (err) {
+      res.status(502).json({ error: err instanceof Error ? err.message : 'Failed to download generated music.' });
     } finally {
       await unlinkSafe(tempDownloadPath);
     }

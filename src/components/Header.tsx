@@ -1,10 +1,11 @@
-import { Download } from 'lucide-react';
+import { Download, Film } from 'lucide-react';
 
 export type ActiveTab = 'template' | 'youtube' | 'output' | 'colab' | 'guide' | 'updates';
 
 interface HeaderProps {
   activeTab: ActiveTab;
   onTabChange: (tab: ActiveTab) => void;
+  onOpenBgFootageModal: () => void;
   onDownload: () => void;
   disableDownload: boolean;
 }
@@ -18,7 +19,13 @@ const NAV_ITEMS: Array<{ id: ActiveTab; label: string; mobileLabel?: string }> =
   { id: 'updates', label: 'Updates' },
 ];
 
-export function Header({ activeTab, onTabChange, onDownload, disableDownload }: HeaderProps) {
+export function Header({
+  activeTab,
+  onTabChange,
+  onOpenBgFootageModal,
+  onDownload,
+  disableDownload,
+}: HeaderProps) {
   return (
     <header className="sticky top-0 z-30 border-b border-[#262A30] bg-[#111315]/95 backdrop-blur-sm">
       <div className="mx-auto flex h-14 max-w-[1440px] items-center justify-between gap-4 px-4 sm:gap-8 sm:px-6">
@@ -31,10 +38,10 @@ export function Header({ activeTab, onTabChange, onDownload, disableDownload }: 
           ASS EQ Studio
         </button>
 
-        {/* Zone 2: Primary navigation tabs (desktop) */}
+        {/* Zone 2: Primary navigation tabs + Footage & BG popup button (desktop) */}
         <nav
           aria-label="Workspace views"
-          className="hidden md:flex items-center gap-7"
+          className="hidden md:flex items-center gap-6"
         >
           {NAV_ITEMS.map((item) => {
             const isActive = activeTab === item.id;
@@ -58,6 +65,14 @@ export function Header({ activeTab, onTabChange, onDownload, disableDownload }: 
               </button>
             );
           })}
+          <button
+            type="button"
+            onClick={onOpenBgFootageModal}
+            className="inline-flex h-8 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md border border-[#323842] bg-[#181B1F] px-2.5 text-xs font-medium text-[#CBD2DC] transition-colors hover:border-[#E86A33]/70 hover:text-[#E6E9ED]"
+          >
+            <Film className="h-3.5 w-3.5 text-[#E86A33]" aria-hidden="true" />
+            <span>Footage &amp; BG</span>
+          </button>
         </nav>
 
         {/* Zone 3: Single primary action */}
@@ -101,6 +116,14 @@ export function Header({ activeTab, onTabChange, onDownload, disableDownload }: 
             </button>
           );
         })}
+        <button
+          type="button"
+          onClick={onOpenBgFootageModal}
+          className="inline-flex h-6 shrink-0 items-center gap-1 whitespace-nowrap rounded border border-[#323842] bg-[#181B1F] px-2 text-[11px] font-medium text-[#CBD2DC]"
+        >
+          <Film className="h-3 w-3 text-[#E86A33]" aria-hidden="true" />
+          <span>BG</span>
+        </button>
       </nav>
     </header>
   );

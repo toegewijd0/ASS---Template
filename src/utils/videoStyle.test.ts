@@ -11,13 +11,19 @@ import {
   BUILT_IN_VIDEO_STYLES,
   parseVideoStyleBlueprintJson,
   VHS_RED_GRUNGE_STYLE,
+  VHS2_FILM_STRIP_STYLE,
 } from '../types/videoStyle';
 import { buildShortsSpec, generateShortsFfmpegCommand } from './shortsExport';
 
-test('BUILT_IN_VIDEO_STYLES includes Music Player + EQ Card and VHS Red Grunge Talkhead with all 7 FX items', () => {
-  assert.equal(BUILT_IN_VIDEO_STYLES.length, 2);
+test('BUILT_IN_VIDEO_STYLES includes Music Player + EQ Card, VHS Red Grunge, and VHS2 (no subtitles)', () => {
+  assert.equal(BUILT_IN_VIDEO_STYLES.length, 3);
   assert.equal(VHS_RED_GRUNGE_STYLE.id, 'vhs_red_grunge_locked_off_talkhead');
   assert.equal(VHS_RED_GRUNGE_STYLE.rendererKind, 'vhs-grunge');
+  assert.equal(VHS2_FILM_STRIP_STYLE.id, 'vhs2_film_strip_talkhead');
+  assert.equal(VHS2_FILM_STRIP_STYLE.name, 'VHS2');
+  assert.equal(VHS2_FILM_STRIP_STYLE.rendererKind, 'vhs2');
+  const vhs2Ids = VHS2_FILM_STRIP_STYLE.motion_and_vfx_palette.map((p) => p.id);
+  assert.ok(!vhs2Ids.includes('sentence_subtitles_highlight_bar'), 'VHS2 must exclude subtitles');
   const ids = VHS_RED_GRUNGE_STYLE.motion_and_vfx_palette.map((p) => p.id);
   for (const required of [
     'film_strip_frame_mask',

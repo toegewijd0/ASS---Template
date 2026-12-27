@@ -23,6 +23,7 @@ import type { AudioDataSummary, EqualizerConfig, SpectrumFrame } from '../types/
 import { computeShortsCardLayout, type ShortsTemplateConfig, X264_PRESETS, type X264Preset } from '../types/template';
 import {
   BUILT_IN_VIDEO_STYLES,
+  isVhsRendererKind,
   parseVideoStyleBlueprintJson,
   type VideoStyleBlueprint,
 } from '../types/videoStyle';
@@ -34,12 +35,15 @@ import {
 } from '../utils/faceFraming';
 import {
   downloadDriveFileAsBlobFile,
+  DriveAuthError,
   type DriveMediaFile,
   getCachedDriveToken,
+  getDriveFileParentId,
   listDriveFontFiles,
   listDriveVisualMediaFiles,
   resolveDriveFileColabPath,
   signInToGoogleDrive,
+  uploadAudioFileToGoogleDrive,
 } from '../utils/googleDrive';
 import {
   type CustomMotionBgStyle,
@@ -97,10 +101,12 @@ import {
   type ShortsTemplateCanvasHandle,
 } from './ShortsTemplateCanvas';
 import {
+  type BgMusicAiPlan,
   type FinalizedSubtitleInfo,
   type InstalledCustomFont,
   ShortsTemplateInspector,
 } from './ShortsTemplateInspector';
+import type { AppliedBgSelection } from './BgFootageModal';
 
 interface ShortsTemplateViewProps {
   studioMode?: 'shorts' | 'youtube';
@@ -122,6 +128,8 @@ interface ShortsTemplateViewProps {
   onDownloadShortsEqAss: () => void;
   getShortsEqAssText: (durationSec?: number) => string;
   onOpenColabTab: () => void;
+  externalBgSelection?: AppliedBgSelection | null;
+  onConsumeExternalBg?: () => void;
 }
 
 type ExportScriptTab =
@@ -172,6 +180,8 @@ export function ShortsTemplateView({
   onDownloadShortsEqAss,
   getShortsEqAssText,
   onOpenColabTab,
+  externalBgSelection,
+  onConsumeExternalBg,
 }: ShortsTemplateViewProps) {
   const isYoutubeMode = studioMode === 'youtube' || template.width > template.height;
   const formatSlug = isYoutubeMode ? 'youtube' : 'shorts';
@@ -334,11 +344,51 @@ export function ShortsTemplateView({
   const [mergedAssSavedPath, setMergedAssSavedPath] = useState<string | null>(null);
 
   // Per-style presets (editable Default preset + custom saved JSON presets)
+  // Synced to ./styles/theme_presets.json on disk so presets travel with the core app repo.
   const [stylePresets, setStylePresets] = useState<StylePresetStore>(() =>
     loadStylePresetsFromStorage(),
   );
+  const stylePresetsLoadedRef = useRef(false);
+  useEffect(() => {
+    let active = true;
+    fetch('/api/theme-presets')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data: { styles?: StylePresetStore } | null) => {
+        if (!active) return;
+        const serverStore = data?.styles && typeof data.styles === 'object' ? data.styles : {};
+        const localStore = loadStylePresetsFromStorage();
+        const merged: StylePresetStore = { ...serverStore };
+        for (const [styleId, localBucket] of Object.entries(localStore)) {
+          const srvBucket = merged[styleId] ?? { customPresets: [] };
+          const seenIds = new Set((srvBucket.customPresets ?? []).map((p) => p.id));
+          const missing = (localBucket.customPresets ?? []).filter((p) => !seenIds.has(p.id));
+          merged[styleId] = {
+            defaultPreset: srvBucket.defaultPreset ?? localBucket.defaultPreset,
+            customPresets: [...(srvBucket.customPresets ?? []), ...missing],
+          };
+        }
+        stylePresetsLoadedRef.current = true;
+        setStylePresets(merged);
+        saveStylePresetsToStorage(merged);
+      })
+      .catch(() => {
+        stylePresetsLoadedRef.current = true;
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
   useEffect(() => {
     saveStylePresetsToStorage(stylePresets);
+    if (!stylePresetsLoadedRef.current) return;
+    const timer = window.setTimeout(() => {
+      void fetch('/api/theme-presets', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ styles: stylePresets }),
+      }).catch(() => undefined);
+    }, 250);
+    return () => window.clearTimeout(timer);
   }, [stylePresets]);
 
   // Server app root, fonts dir & media saved inside temp_audio/ for zero-config PC Python runs
@@ -475,6 +525,11 @@ export function ShortsTemplateView({
     headroomBias: number;
   } | null>(null);
   const [oneGoOverlayDataUrl, setOneGoOverlayDataUrl] = useState<string | null>(null);
+  useEffect(() => {
+    // Prevent a cached overlay PNG from a previous theme (e.g. Music Player glass card)
+    // from leaking into ONE-GO bundles after switching themes (e.g. VHS Red Grunge).
+    setOneGoOverlayDataUrl(null);
+  }, [template.videoStyleId]);
 
   // Whole-video style blueprints (built-in + localStorage + ./video_styles/)
   const [customVideoStyles, setCustomVideoStyles] = useState<VideoStyleBlueprint[]>(() => {
@@ -550,6 +605,8 @@ export function ShortsTemplateView({
     faceTrack: ParsedFaceTrack | null;
     bgMusicName?: string;
     bgMusicSavedPath?: string;
+    bgMusicDriveColabPath?: string;
+    bgMusicDriveFileId?: string;
     mainDriveColabPath?: string;
     bgDriveColabPath?: string;
   }
@@ -589,7 +646,20 @@ export function ShortsTemplateView({
   }, []);
 
   // Background music bed (Audio sub-tab)
-  const [bgMusic, setBgMusic] = useState<{ name: string; savedPath?: string; file?: File } | null>(null);
+  const [bgMusic, setBgMusic] = useState<{
+    name: string;
+    savedPath?: string;
+    file?: File;
+    driveColabPath?: string;
+    driveFileId?: string;
+  } | null>(null);
+  const [bgMusicPlan, setBgMusicPlan] = useState<BgMusicAiPlan | null>(null);
+  const [bgMusicPlanPath, setBgMusicPlanPath] = useState<string | null>(null);
+  const [isAnalyzingBgMusic, setIsAnalyzingBgMusic] = useState(false);
+  const [bgMusicPlanError, setBgMusicPlanError] = useState<string | null>(null);
+  const [isUploadingBgMusicToDrive, setIsUploadingBgMusicToDrive] = useState(false);
+  const [bgMusicDriveStatus, setBgMusicDriveStatus] = useState<string | null>(null);
+  const [bgMusicDriveError, setBgMusicDriveError] = useState<string | null>(null);
 
   const buildSnapshot = useCallback(
     (): ProjectSnapshot => ({
@@ -605,6 +675,8 @@ export function ShortsTemplateView({
       faceTrack,
       bgMusicName: bgMusic?.name,
       bgMusicSavedPath: bgMusic?.savedPath,
+      bgMusicDriveColabPath: bgMusic?.driveColabPath,
+      bgMusicDriveFileId: bgMusic?.driveFileId,
       mainDriveColabPath: drivePaths.main,
       bgDriveColabPath: drivePaths.bg,
     }),
@@ -625,7 +697,13 @@ export function ShortsTemplateView({
       setFaceTrack(snap.faceTrack ?? null);
       setBgMusic(
         snap.bgMusicName
-          ? { name: snap.bgMusicName, savedPath: snap.bgMusicSavedPath, file: undefined }
+          ? {
+              name: snap.bgMusicName,
+              savedPath: snap.bgMusicSavedPath,
+              file: undefined,
+              driveColabPath: snap.bgMusicDriveColabPath,
+              driveFileId: snap.bgMusicDriveFileId,
+            }
           : null,
       );
       if (snap.mainDriveColabPath || snap.bgDriveColabPath) {
@@ -1690,6 +1768,8 @@ export function ShortsTemplateView({
       outputDir: template.outputDir || 'output',
       bgMusicFilename: bgMusic?.name,
       bgMusicSavedPath: bgMusic?.savedPath,
+      bgMusicDriveColabPath: bgMusic?.driveColabPath,
+      bgMusicDriveFileId: bgMusic?.driveFileId,
       assBurnMode: burnMode,
       includeColabFramingParams: showColabFraming,
       includeColabAudioParams: showColabAudio,
@@ -1726,7 +1806,8 @@ export function ShortsTemplateView({
           : undefined,
       embeddedMergedAssText: undefined,
       embeddedFaceJsonText: rawFaceJsonText ?? undefined,
-      embeddedOverlayPngDataUrl: oneGoOverlayDataUrl ?? undefined,
+      embeddedOverlayPngDataUrl:
+        activeVideoStyle.rendererKind === 'glass-card' ? (oneGoOverlayDataUrl ?? undefined) : undefined,
       sampleFraming: sampleFraming ?? {
         offsetX: template.videoOffsetX,
         offsetY: template.videoOffsetY,
@@ -2081,7 +2162,12 @@ export function ShortsTemplateView({
         resp = await fetch('/api/generate-srt-gemini', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ savedPath: savedMainPath, language }),
+          body: JSON.stringify({
+            savedPath: savedMainPath,
+            projectId: activeProjectId ?? undefined,
+            filename: mainMedia?.name ?? undefined,
+            language,
+          }),
         });
       } else {
         const form = new FormData();
@@ -2120,6 +2206,9 @@ export function ShortsTemplateView({
       const durNote = payload.durationSec ? ` (${payload.durationSec.toFixed(1)}s)` : '';
       setGeminiSrtStatus(`Generated ${cueCount} cue${cueCount === 1 ? '' : 's'}${durNote}${savedNote}.`);
       showToast(`Gemini generated ${cueCount} SRT cue(s) — loaded into subtitle editor.`);
+      if (template.bgMusicAiEnabled !== false) {
+        void handleAnalyzeSrtForBgMusic(payload.srtText, 'gemini-srt');
+      }
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Gemini SRT generation failed.';
       setGeminiSrtError(msg);
@@ -2199,6 +2288,29 @@ export function ShortsTemplateView({
     setSlotNotice((prev) => ({ ...prev, bg: `AI ${candidate.provider}: ${data.savedPath || data.filename}` }));
     showToast(`Applied ${candidate.provider} ${data.kind} background (${data.filename}).`);
   };
+
+  // Apply background selected from the top-level "Footage & BG" popup modal
+  const lastExternalBgIdRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!externalBgSelection || externalBgSelection.id === lastExternalBgIdRef.current) return;
+    lastExternalBgIdRef.current = externalBgSelection.id;
+    const handle: MediaSourceHandle = {
+      type: externalBgSelection.kind,
+      url: externalBgSelection.streamUrl,
+      name: externalBgSelection.name,
+      streamPath: externalBgSelection.savedPath,
+    };
+    setBgMeta(null);
+    setBgMedia(handle);
+    setSavedMediaPaths((prev) => ({ ...prev, bg: externalBgSelection.savedPath }));
+    onTemplateChange({ bgMode: 'custom' });
+    setSlotNotice((prev) => ({
+      ...prev,
+      bg: externalBgSelection.sourceLabel || `Cached: ${externalBgSelection.savedPath}`,
+    }));
+    showToast(`Applied background "${externalBgSelection.name}".`);
+    onConsumeExternalBg?.();
+  }, [externalBgSelection, onConsumeExternalBg, onTemplateChange, showToast]);
 
   const handleUseCurrentFramingAsSample = () => {
     const anchor = {
@@ -2632,6 +2744,142 @@ export function ShortsTemplateView({
     }
   };
 
+  // Load saved AI music plan whenever the active project changes
+  useEffect(() => {
+    let cancelled = false;
+    const qs = activeProjectId ? `?projectId=${encodeURIComponent(activeProjectId)}` : '';
+    fetch(`/api/bg-music-plan${qs}`)
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data: { plan?: BgMusicAiPlan | null; savedPath?: string | null } | null) => {
+        if (cancelled || !data) return;
+        setBgMusicPlan(data.plan ?? null);
+        setBgMusicPlanPath(data.savedPath ?? null);
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, [activeProjectId]);
+
+  const handleAnalyzeSrtForBgMusic = async (
+    srtOverride?: string,
+    source: 'manual' | 'gemini-srt' = 'manual',
+  ) => {
+    const targetSrt = (srtOverride ?? srtText).trim();
+    if (!targetSrt) {
+      setBgMusicPlanError('Add or generate subtitle SRT text in the Subs tab first.');
+      return;
+    }
+    setIsAnalyzingBgMusic(true);
+    setBgMusicPlanError(null);
+    try {
+      const resp = await fetch('/api/ai/music-plan', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          srtText: targetSrt,
+          videoTitle: mainMedia?.name || drivePaths.main || '',
+          styleName: activeVideoStyle?.name || '',
+          projectId: activeProjectId || undefined,
+          source,
+        }),
+      });
+      const payload = (await resp.json().catch(() => ({}))) as {
+        error?: string;
+        plan?: BgMusicAiPlan;
+        savedPath?: string;
+      };
+      if (!resp.ok || !payload.plan) {
+        throw new Error(payload.error || `AI music analysis failed (HTTP ${resp.status}).`);
+      }
+      setBgMusicPlan(payload.plan);
+      setBgMusicPlanPath(payload.savedPath ?? null);
+      showToast(
+        source === 'gemini-srt'
+          ? `AI analyzed SRT and saved vocalless music plan (${payload.plan.mood}).`
+          : `Vocalless music plan ready (${payload.plan.mood}) — see Audio tab.`,
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to analyze SRT for music.';
+      setBgMusicPlanError(msg);
+    } finally {
+      setIsAnalyzingBgMusic(false);
+    }
+  };
+
+  const handleUploadBgMusicToDrive = async () => {
+    if (!bgMusic) {
+      setBgMusicDriveError('Attach or generate a background music track first.');
+      return;
+    }
+    setIsUploadingBgMusicToDrive(true);
+    setBgMusicDriveError(null);
+    setBgMusicDriveStatus(null);
+    try {
+      let blob: Blob;
+      let mimeType = 'audio/mpeg';
+      if (bgMusic.file) {
+        blob = bgMusic.file;
+        mimeType = bgMusic.file.type || 'audio/mpeg';
+      } else if (bgMusic.savedPath) {
+        const mediaResp = await fetch(`/api/media-stream?path=${encodeURIComponent(bgMusic.savedPath)}`);
+        if (!mediaResp.ok) {
+          throw new Error('Could not read the saved background music file from server.');
+        }
+        blob = await mediaResp.blob();
+        mimeType = blob.type || 'audio/mpeg';
+      } else {
+        throw new Error('Background music file is not available locally. Upload or regenerate it first.');
+      }
+
+      const runUploadWithToken = async (token: string) => {
+        const preferredParentId = drivePaths.mainId
+          ? await getDriveFileParentId(token, drivePaths.mainId).catch(() => null)
+          : null;
+        return uploadAudioFileToGoogleDrive(token, {
+          blob,
+          filename: bgMusic.name,
+          mimeType,
+          preferredParentId,
+        });
+      };
+
+      let token = getCachedDriveToken();
+      if (!token) {
+        const auth = await signInToGoogleDrive();
+        token = auth.accessToken;
+      }
+
+      let uploaded: { id: string; name: string; colabPath: string };
+      try {
+        uploaded = await runUploadWithToken(token);
+      } catch (err) {
+        if (err instanceof DriveAuthError) {
+          const auth = await signInToGoogleDrive();
+          uploaded = await runUploadWithToken(auth.accessToken);
+        } else {
+          throw err;
+        }
+      }
+
+      setBgMusic((prev) =>
+        prev
+          ? {
+              ...prev,
+              driveColabPath: uploaded.colabPath,
+              driveFileId: uploaded.id,
+            }
+          : prev,
+      );
+      setBgMusicDriveStatus(`Uploaded -> ${uploaded.colabPath}`);
+      showToast(`Uploaded background music to Google Drive: ${uploaded.colabPath}`);
+    } catch (err) {
+      setBgMusicDriveError(err instanceof Error ? err.message : 'Google Drive upload failed.');
+    } finally {
+      setIsUploadingBgMusicToDrive(false);
+    }
+  };
+
   const handleUploadBgMusic = async (file: File) => {
     try {
       const form = new FormData();
@@ -2641,6 +2889,8 @@ export function ShortsTemplateView({
       const payload = (await resp.json().catch(() => ({}))) as { savedPath?: string; error?: string };
       if (!resp.ok) throw new Error(payload.error || 'Could not save the music file.');
       setBgMusic({ name: file.name, savedPath: payload.savedPath, file });
+      setBgMusicDriveStatus(null);
+      setBgMusicDriveError(null);
       showToast(`Background music "${file.name}" saved${payload.savedPath ? `: ${payload.savedPath}` : ''}.`);
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Background music upload failed.');
@@ -2649,7 +2899,16 @@ export function ShortsTemplateView({
 
   const handleClearBgMusic = () => {
     setBgMusic(null);
+    setBgMusicDriveStatus(null);
+    setBgMusicDriveError(null);
     showToast('Background music removed.');
+  };
+
+  const handleAttachGeneratedBgMusic = (item: { name: string; savedPath: string }) => {
+    setBgMusic({ name: item.name, savedPath: item.savedPath });
+    setBgMusicDriveStatus(null);
+    setBgMusicDriveError(null);
+    showToast(`Attached generated music "${item.name}" as background track.`);
   };
 
   const handleGenerateRenderCodeZone = async () => {
@@ -2871,7 +3130,7 @@ export function ShortsTemplateView({
         </div>
         <div className="font-mono text-xs text-[#8B939E] tabular-nums">
           {template.width}×{template.height} ·{' '}
-          {activeVideoStyle.rendererKind === 'vhs-grunge' ? (
+          {isVhsRendererKind(activeVideoStyle.rendererKind) ? (
             <span className="text-[#F6B86B]">{activeVideoStyle.name}</span>
           ) : (
             <>
@@ -3446,22 +3705,7 @@ export function ShortsTemplateView({
             </div>
 
             {/* Real Local FFmpeg MP4 Render Row */}
-            <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[#262A30] pt-3">
-              <div className="flex flex-wrap items-center gap-3 text-xs text-[#9AA2AE]">
-                <label className="flex items-center gap-1.5">
-                  <span>Duration (s)</span>
-                  <input
-                    type="number"
-                    min={1}
-                    max={90}
-                    step={1}
-                    value={renderDuration}
-                    onChange={(e) => setRenderDuration(Math.max(1, Math.min(90, Number(e.target.value) || 8)))}
-                    className="h-7 w-16 rounded border border-[#2F353F] bg-[#111315] px-2 font-mono text-xs text-[#E6E9ED] tabular-nums focus:border-[#E86A33] focus:outline-none"
-                  />
-                </label>
-              </div>
-
+            <div className="flex flex-wrap items-center justify-end gap-3 border-t border-[#262A30] pt-3">
               <button
                 type="button"
                 onClick={() => void handleRenderMp4()}
@@ -3599,7 +3843,22 @@ export function ShortsTemplateView({
           mergedAssStatus={mergedAssStatus}
           mergedAssSavedPath={mergedAssSavedPath}
           bgMusicName={bgMusic?.name ?? null}
+          bgMusicDriveColabPath={bgMusic?.driveColabPath ?? ''}
+          onBgMusicDrivePathChange={(nextPath) =>
+            setBgMusic((prev) => (prev ? { ...prev, driveColabPath: nextPath } : prev))
+          }
+          isUploadingBgMusicToDrive={isUploadingBgMusicToDrive}
+          bgMusicDriveStatus={bgMusicDriveStatus}
+          bgMusicDriveError={bgMusicDriveError}
+          onUploadBgMusicToDrive={() => void handleUploadBgMusicToDrive()}
+          bgMusicPlan={bgMusicPlan}
+          bgMusicPlanPath={bgMusicPlanPath}
+          isAnalyzingBgMusic={isAnalyzingBgMusic}
+          bgMusicPlanError={bgMusicPlanError}
+          onAnalyzeSrtForBgMusic={() => void handleAnalyzeSrtForBgMusic(undefined, 'manual')}
+          activeProjectId={activeProjectId}
           onUploadBgMusic={(file) => void handleUploadBgMusic(file)}
+          onAttachGeneratedBgMusic={handleAttachGeneratedBgMusic}
           onClearBgMusic={handleClearBgMusic}
           onLoadSrtFromJson={(extractedSrt, sourceField, cueCount) => {
             setSrtText(extractedSrt);

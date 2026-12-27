@@ -146,6 +146,7 @@ export interface ShortsTemplateConfig {
   bgMusicFadeInSec: number; // seconds
   bgMusicFadeOutSec: number; // seconds
   bgMusicLoop: boolean; // loop the track to fill the main video duration
+  bgMusicAiEnabled: boolean; // enable AI SRT-based vocalless background music section
   // Update #5 AI background, smart auto-face & speaker reference controls
   aiBgProvider: AiBgProvider;
   aiBgUseImage: boolean;
@@ -245,6 +246,7 @@ export const DEFAULT_SHORTS_TEMPLATE: ShortsTemplateConfig = {
   bgMusicFadeInSec: 0.5,
   bgMusicFadeOutSec: 2,
   bgMusicLoop: true,
+  bgMusicAiEnabled: true,
   aiBgProvider: 'coverr',
   aiBgUseImage: false,
   aiBgApplyEffects: true,

@@ -3,6 +3,7 @@ import { AssOutputView } from './components/AssOutputView';
 import { ColabPcView } from './components/ColabPcView';
 import { GuideView } from './components/GuideView';
 import { type ActiveTab, Header } from './components/Header';
+import { type AppliedBgSelection, BgFootageModal } from './components/BgFootageModal';
 import { ShortsTemplateView } from './components/ShortsTemplateView';
 import { UpdatesView } from './components/UpdatesView';
 import {
@@ -60,6 +61,8 @@ function isLikelyVideoFile(file: File): boolean {
 
 export default function App() {
   const [activeTab, setActiveTab] = useState<ActiveTab>('template');
+  const [bgFootageOpen, setBgFootageOpen] = useState(false);
+  const [pendingBgSelection, setPendingBgSelection] = useState<AppliedBgSelection | null>(null);
   const [config, setConfig] = useState<EqualizerConfig>(DEFAULT_CONFIG);
   const [template, setTemplate] = useState<ShortsTemplateConfig>(DEFAULT_SHORTS_TEMPLATE);
   const [youtubeTemplate, setYoutubeTemplate] = useState<ShortsTemplateConfig>(DEFAULT_YOUTUBE_TEMPLATE);
@@ -656,6 +659,7 @@ export default function App() {
       <Header
         activeTab={activeTab}
         onTabChange={setActiveTab}
+        onOpenBgFootageModal={() => setBgFootageOpen(true)}
         onDownload={handleDownloadAss}
         disableDownload={isDecoding || assResult.lineCount === 0}
       />
@@ -682,6 +686,8 @@ export default function App() {
             onDownloadShortsEqAss={() => handleDownloadShortsEqAss(template)}
             getShortsEqAssText={getShortsEqAssText}
             onOpenColabTab={() => setActiveTab('colab')}
+            externalBgSelection={pendingBgSelection}
+            onConsumeExternalBg={() => setPendingBgSelection(null)}
           />
         )}
 
@@ -706,6 +712,8 @@ export default function App() {
             onDownloadShortsEqAss={() => handleDownloadShortsEqAss(youtubeTemplate)}
             getShortsEqAssText={getYoutubeEqAssText}
             onOpenColabTab={() => setActiveTab('colab')}
+            externalBgSelection={pendingBgSelection}
+            onConsumeExternalBg={() => setPendingBgSelection(null)}
           />
         )}
 
@@ -725,6 +733,17 @@ export default function App() {
 
         {activeTab === 'updates' && <UpdatesView />}
       </main>
+
+      <BgFootageModal
+        open={bgFootageOpen}
+        onClose={() => setBgFootageOpen(false)}
+        onUseBackground={(item) => {
+          setPendingBgSelection(item);
+          if (activeTab !== 'template' && activeTab !== 'youtube') {
+            setActiveTab('template');
+          }
+        }}
+      />
     </div>
   );
 }
