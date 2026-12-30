@@ -12,13 +12,51 @@ export interface NormalizedGeminiSrtResult {
   cueCount: number;
 }
 
+export function clampMaxWordsPerLine(value: unknown, fallback = 4): number {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(1, Math.min(12, Math.round(n)));
+}
+
+function splitCueByMaxWords(cue: ExtractedSrtCue, maxWords: number): ExtractedSrtCue[] {
+  const words = cue.text.split(/\s+/).filter(Boolean);
+  if (words.length <= maxWords) return [cue];
+
+  const chunks: string[][] = [];
+  for (let i = 0; i < words.length; i += maxWords) {
+    chunks.push(words.slice(i, i + maxWords));
+  }
+  const weights = chunks.map((chunk) =>
+    Math.max(1, chunk.reduce((sum, w) => sum + Math.max(1, w.length), 0)),
+  );
+  const totalWeight = weights.reduce((a, b) => a + b, 0);
+  const totalDur = Math.max(0.15 * chunks.length, cue.endSec - cue.startSec);
+
+  const out: ExtractedSrtCue[] = [];
+  let cursor = cue.startSec;
+  for (let i = 0; i < chunks.length; i++) {
+    const isLast = i === chunks.length - 1;
+    const share = (weights[i] / totalWeight) * totalDur;
+    const nextEnd = isLast ? cue.endSec : Math.min(cue.endSec - 0.05 * (chunks.length - 1 - i), cursor + Math.max(0.15, share));
+    out.push({
+      startSec: cursor,
+      endSec: Math.max(cursor + 0.1, nextEnd),
+      text: chunks[i].join(' '),
+    });
+    cursor = Math.max(cursor + 0.1, nextEnd + 0.01);
+  }
+  return out;
+}
+
 /**
  * Parses and normalizes Gemini's structured timestamped transcript output into
- * clean, monotonic, non-overlapping SRT cues.
+ * clean, monotonic, non-overlapping SRT cues. When maxWordsPerLine is provided,
+ * any overlong cue is split proportionally so each line obeys the cap and ends sooner.
  */
 export function normalizeGeminiSegmentsToSrt(
   rawJsonText: string,
   maxDurationSec?: number,
+  maxWordsPerLine?: number,
 ): NormalizedGeminiSrtResult {
   const cleaned = rawJsonText
     .trim()
@@ -48,6 +86,11 @@ export function normalizeGeminiSegmentsToSrt(
       ? maxDurationSec
       : undefined;
 
+  const wordCap =
+    typeof maxWordsPerLine === 'number' && Number.isFinite(maxWordsPerLine) && maxWordsPerLine >= 1
+      ? clampMaxWordsPerLine(maxWordsPerLine)
+      : undefined;
+
   const valid: ExtractedSrtCue[] = [];
   for (const item of list) {
     if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
@@ -65,7 +108,12 @@ export function normalizeGeminiSegmentsToSrt(
       if (endSec - startSec < 0.08) continue;
     }
 
-    valid.push({ startSec, endSec, text });
+    const baseCue: ExtractedSrtCue = { startSec, endSec, text };
+    if (wordCap !== undefined) {
+      valid.push(...splitCueByMaxWords(baseCue, wordCap));
+    } else {
+      valid.push(baseCue);
+    }
   }
 
   valid.sort((a, b) => a.startSec - b.startSec);

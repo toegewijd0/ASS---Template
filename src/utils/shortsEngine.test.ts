@@ -693,22 +693,39 @@ test('VHS Red Grunge emits tall film-strip window, sprocket overlay builder, ski
   }
 });
 
-test('VHS2 emits 8-col sprocket frame, dusty rose colorchannelmixer, optimized smear, dynamic title, Drive bg music, excludes subtitles, and parses in Python 3', () => {
+test('VHS2 emits even video_rect, _even_dims, scene glitch transitions, enabled subtitles, direct bg music auto-download, bg_layers, and parses in Python 3', () => {
   const vhs2Tpl = {
     ...DEFAULT_SHORTS_TEMPLATE,
     width: 1080,
     height: 1920,
     videoStyleId: VHS2_FILM_STRIP_STYLE.id,
+    bgLayers: [
+      {
+        id: 'layer_1',
+        label: 'Smoke Glow',
+        enabled: true,
+        mode: 'motion' as const,
+        motionStyle: 'amber-rays',
+        opacity: 0.35,
+        blendMode: 'screen' as const,
+        fit: 'cover' as const,
+        blur: 0,
+        dim: 0,
+      },
+    ],
   };
   const oneGo = generateColabOneGoEngine(DEFAULT_CONFIG, vhs2Tpl, {
     mainFilename: 'speaker_clip.mp4',
     mainDriveColabPath: '/content/drive/MyDrive/demo/speaker_clip.mp4',
     videoStyle: VHS2_FILM_STRIP_STYLE,
     includeSubtitlesInRender: true,
-    embeddedSubtitleAssText: '[Script Info]\nTitle: ShouldNotBeEmbedded\n',
+    embeddedSubtitleAssText: '[Script Info]\nTitle: VHS2SubsEnabled\n',
     bgMusicFilename: 'bed.mp3',
     bgMusicDriveColabPath: '/content/drive/MyDrive/EQ_ASS_Music/bed.mp3',
     bgMusicDriveFileId: 'drive-music-123',
+    bgMusicDirectUrl: 'https://example.com/audio/bed.mp3',
+    bgMusicDirectExt: '.mp3',
+    bgMusicKeyEnv: 'FREESOUND_API_KEY',
   });
   const colab = generateColabRenderEngine(DEFAULT_CONFIG, vhs2Tpl, {
     mainFilename: 'speaker_clip.mp4',
@@ -720,6 +737,14 @@ test('VHS2 emits 8-col sprocket frame, dusty rose colorchannelmixer, optimized s
   assert.match(oneGo, /^#@title ASS EQ Studio - speaker_clip \(ONE-GO VHS2\)/);
   assert.match(oneGo, /"video_style_renderer":\s*"vhs2"/);
   assert.match(oneGo, /"film_strip_sprockets":\s*8/);
+
+  // Option A + Option B even-dimension guard (fixes 1020x1431 odd height libx264 yuv420p crash)
+  const rectMatch = oneGo.match(/"video_rect":\s*\[\s*\d+,\s*\d+,\s*(\d+),\s*(\d+)\s*\]/);
+  assert.ok(rectMatch, 'video_rect must be emitted in VHS2 config');
+  assert.equal(Number(rectMatch[1]) % 2, 0, 'video_rect width must be even');
+  assert.equal(Number(rectMatch[2]) % 2, 0, 'video_rect height must be even');
+  assert.ok(oneGo.includes('def _even_dims('), 'VHS2 script must include defensive _even_dims helper');
+
   assert.ok(oneGo.includes('colorchannelmixer='), 'VHS2 must emit colorchannelmixer dust-rose sepia grade');
   assert.ok(oneGo.includes('vignette=angle=PI/4.2:eval=init'), 'VHS2 vignette must use eval=init for speed');
   assert.ok(oneGo.includes('scale=270:480:force_original_aspect_ratio=increase'), 'VHS2 bleed blur must downscale first');
@@ -727,22 +752,214 @@ test('VHS2 emits 8-col sprocket frame, dusty rose colorchannelmixer, optimized s
   assert.ok(oneGo.includes("eof_action=pass:repeatlast=0:enable='between(t,0,"), 'vhs2_intro overlay must guard EOF');
   assert.ok(oneGo.includes('def build_vhs2_overlay_png('));
   assert.ok(oneGo.includes('def build_vhs2_scanline_png('));
+  assert.ok(oneGo.includes('def build_vhs2_glitch_transition_clip('), 'VHS2 must include reusable scene-cut glitch builder');
   assert.ok(oneGo.includes('def build_vhs2_intro_glitch_clip('));
   assert.ok(oneGo.includes('def build_vhs2_outro_card_png('));
-  assert.ok(oneGo.includes('want_sub = False if is_vhs2_style else'), 'VHS2 must exclude subtitles in render');
-  assert.ok(oneGo.includes('ONE_GO_HAS_EMBEDDED_SUB = False'), 'VHS2 must not embed subtitle.ass in ONE-GO bundle');
-  assert.match(oneGo, /"burn_subtitles":\s*False/);
-  assert.match(oneGo, /"include_subtitles":\s*False/);
-  assert.ok(!oneGo.includes('"subtitle.ass":'), 'VHS2 ONE-GO bundle must omit subtitle.ass payload');
+  assert.ok(oneGo.includes('"vhs2_cut_glitch_sec": 0.45'), 'VHS2 config must expose scene-cut glitch duration');
+
+  // Subtitles enabled in VHS2
+  assert.ok(!oneGo.includes('want_sub = False if is_vhs2_style else'), 'VHS2 must allow subtitles in render');
+  assert.ok(oneGo.includes('ONE_GO_HAS_EMBEDDED_SUB = True'), 'VHS2 must embed subtitle.ass when provided');
+  assert.match(oneGo, /"burn_subtitles":\s*True/);
+  assert.match(oneGo, /"include_subtitles":\s*True/);
+  assert.ok(oneGo.includes('"subtitle.ass":'), 'VHS2 ONE-GO bundle must include subtitle.ass payload');
+
+  // Direct BG music auto-download (Approach b) + Drive fallback
   assert.ok(oneGo.includes('ONE_GO_BG_MUSIC_DRIVE_PATH = "/content/drive/MyDrive/EQ_ASS_Music/bed.mp3"'));
   assert.ok(oneGo.includes('ONE_GO_BG_MUSIC_DRIVE_ID = "drive-music-123"'));
+  assert.ok(oneGo.includes('ONE_GO_BG_MUSIC_URL = "https://example.com/audio/bed.mp3"'));
+  assert.ok(oneGo.includes('ONE_GO_BG_MUSIC_EXT = ".mp3"'));
+  assert.ok(oneGo.includes('ONE_GO_BG_MUSIC_KEY_ENV = "FREESOUND_API_KEY"'));
   assert.ok(oneGo.includes('"bg_music_path": "/content/drive/MyDrive/EQ_ASS_Music/bed.mp3"'));
+
+  // Multi-layer background stack emitted
+  assert.ok(oneGo.includes('"bg_layers":'), 'ONE-GO config must include bg_layers');
+  assert.ok(oneGo.includes('"Smoke Glow"'), 'bg_layers must preserve layer labels');
   assert.ok(oneGo.includes('overlay_vhs2.png'));
   assert.ok(colab.includes('build_vhs2_overlay_png'));
+  assert.ok(colab.includes('build_vhs2_glitch_transition_clip'));
   assert.ok(/^[\x00-\x7F]*$/.test(oneGo), 'VHS2 ONE-GO script must stay pure ASCII');
 
   const tmpPy = path.join(os.tmpdir(), `vhs2_one_go_${Date.now()}.py`);
   fs.writeFileSync(tmpPy, oneGo, 'utf8');
+  try {
+    execFileSync('python3', ['-m', 'py_compile', tmpPy], { stdio: 'pipe' });
+    // Quick Python smoke check for _even_dims on odd 1020x1431
+    execFileSync(
+      'python3',
+      [
+        '-c',
+        `ns={}; src=open(${JSON.stringify(tmpPy)}).read(); idx=src.find("def _even_dims("); end=src.find("\\n\\n", idx); exec(src[idx:end], ns); assert ns["_even_dims"](1020, 1431) == (1020, 1430)`,
+      ],
+      { stdio: 'pipe' },
+    );
+  } finally {
+    fs.rmSync(tmpPy, { force: true });
+  }
+});
+
+test('Update #10: VHS_glitch_transition, frame-exact scene cuts, linked glitch SFX, and smart music dynamics', () => {
+  const tpl = {
+    ...DEFAULT_SHORTS_TEMPLATE,
+    width: 1080,
+    height: 1920,
+    videoStyleId: VHS2_FILM_STRIP_STYLE.id,
+    videoFrameMode: 'manual' as const,
+    videoFit: 'contain' as const,
+    bgMusicSmartMode: 'both' as const,
+    bgMusicDuckLevel: 0.25,
+    vhsGlitchSfxVolume: 0.65,
+  };
+  const oneGo = generateColabOneGoEngine(DEFAULT_CONFIG, tpl, {
+    mainFilename: 'sermon.mp4',
+    mainDriveColabPath: '/content/drive/MyDrive/demo/sermon.mp4',
+    videoStyle: VHS2_FILM_STRIP_STYLE,
+    bgMusicFilename: 'nasheed.mp3',
+    bgMusicDriveColabPath: '/content/drive/MyDrive/EQ_ASS_Music/nasheed.mp3',
+    bgMusicSmartMode: 'both',
+    bgMusicDuckLevel: 0.25,
+    bgMusicAutomation: [
+      { start_sec: 0, end_sec: 6, gain: 0.45, mood_cue: 'duck', reason: 'Opening speech' },
+      { start_sec: 6, end_sec: 12, gain: 1.15, mood_cue: 'swell', reason: 'Breath pause' },
+    ],
+    vhsGlitchSfxVolume: 0.65,
+  });
+
+  // Canonical reusable VHS_glitch_transition & config fields
+  assert.ok(oneGo.includes('def VHS_glitch_transition('), 'Must define canonical VHS_glitch_transition');
+  assert.ok(oneGo.includes('def _snap_to_frame('), 'Must include exact frame snapping helper');
+  assert.ok(oneGo.includes('def _synth_vhs_glitch_sfx_wav('), 'Must include linked VHS glitch SFX synthesizer');
+  assert.ok(oneGo.includes('def _extract_scene_cut_times_from_json('), 'Must extract facetrack scene cuts independent of frame mode');
+  assert.ok(oneGo.includes('def _build_music_automation_volume_expr('), 'Must build FFmpeg volume automation expressions');
+  assert.ok(oneGo.includes('sidechaincompress='), 'Smart music python/both mode must use sidechaincompress');
+  assert.ok(oneGo.includes('adelay='), 'Glitch SFX must be aligned with adelay');
+  assert.match(oneGo, /"bg_music_smart_mode":\s*"both"/);
+  assert.match(oneGo, /"bg_music_duck_level":\s*0\.25/);
+  assert.match(oneGo, /"vhs_glitch_sfx_volume":\s*0\.65/);
+  assert.ok(oneGo.includes('"mood_cue": "swell"'), 'Embedded automation curve must survive into ONE-GO manifest');
+
+  // Verify Python compiles and runtime helpers behave properly
+  const tmpPy = path.join(os.tmpdir(), `vhs2_u10_${Date.now()}.py`);
+  const tmpWav = path.join(os.tmpdir(), `vhs2_u10_sfx_${Date.now()}.wav`);
+  const tmpJson = path.join(os.tmpdir(), `vhs2_u10_cuts_${Date.now()}.json`);
+  fs.writeFileSync(tmpPy, oneGo, 'utf8');
+  fs.writeFileSync(
+    tmpJson,
+    JSON.stringify({
+      scenes: [
+        { start: 0.0, end: 4.02 },
+        { start: 4.02, end: 9.51 },
+        { start: 9.51, end: 15.0 },
+      ],
+    }),
+    'utf8',
+  );
+  try {
+    execFileSync('python3', ['-m', 'py_compile', tmpPy], { stdio: 'pipe' });
+    const pyCheck = `
+import ast, os, wave, json
+from pathlib import Path
+src = open(${JSON.stringify(tmpPy)}).read()
+tree = ast.parse(src)
+wanted = {"_snap_to_frame", "_synth_vhs_glitch_sfx_wav", "_extract_scene_cut_times_from_json", "_build_music_automation_volume_expr"}
+ns = {"os": os, "json": json, "wave": wave, "Path": Path}
+for node in tree.body:
+    if isinstance(node, ast.FunctionDef) and node.name in wanted:
+        exec(compile(ast.Module(body=[node], type_ignores=[]), "<test>", "exec"), ns)
+
+# 1. Exact frame snap
+frame_idx, exact_t = ns["_snap_to_frame"](4.02, 30)
+assert frame_idx == round(4.02 * 30) and abs(exact_t - frame_idx / 30.0) < 1e-9
+
+# 2. Facetrack JSON scene cuts (should skip t=0 and return exact snapped cuts)
+cuts = ns["_extract_scene_cut_times_from_json"](${JSON.stringify(tmpJson)}, 15.0, fps=30)
+assert len(cuts) == 2, f"expected 2 cuts, got {cuts}"
+assert abs(cuts[0] - 4.0333) < 0.02 and abs(cuts[1] - 9.5) < 0.02
+
+# 3. Music automation expression escapes commas for FFmpeg filter_complex
+expr = ns["_build_music_automation_volume_expr"](
+    [{"start_sec": 0, "end_sec": 4, "gain": 0.5}, {"start_sec": 4, "end_sec": 10, "gain": 1.0}],
+    0.25,
+)
+assert "between(t\\\\," in expr and "lt(t\\\\," in expr, f"unexpected expr: {expr}"
+
+# 4. Glitch SFX WAV synthesis (if numpy available in test env)
+try:
+    import numpy as np
+    ns["np"] = np
+    out = ns["_synth_vhs_glitch_sfx_wav"](${JSON.stringify(tmpWav)}, dur_sec=0.45, seed=7)
+    assert out == ${JSON.stringify(tmpWav)} and os.path.isfile(out)
+    with wave.open(out, "rb") as w:
+        assert w.getframerate() == 44100 and w.getnframes() > 10000
+except ImportError:
+    pass
+`;
+    execFileSync('python3', ['-c', pyCheck], { stdio: 'pipe' });
+  } finally {
+    fs.rmSync(tmpPy, { force: true });
+    fs.rmSync(tmpWav, { force: true });
+    fs.rmSync(tmpJson, { force: true });
+  }
+});
+
+test('Update #11: ONE-GO embeds channel.ass & subtitle.ass cleanly, resolves them directly in local work_dir, clears stale merged ASS, and logs [ONE-GO ASS]', () => {
+  const customChAss = `[Script Info]\nPlayResX: 1080\nPlayResY: 1920\n[V4+ Styles]\nStyle: CustomMain,IRANSansX,50,&H00FFE0AA,&H000000FF,&H00000000,&H64000000,-1,0,0,0,100,100,1.5,0,1,3,2,5,10,10,10,1\n[Events]\nDialogue: 6,0:00:00.00,0:00:10.00,CustomMain,,0,0,0,,{\\an5\\pos(540,1660)}My Channel\n`;
+  const subAss = `[Script Info]\nPlayResX: 1080\nPlayResY: 1920\n[V4+ Styles]\nStyle: Default,Arial,48,&H00FFFFFF,&H000000FF,&H00000000,&H64000000,-1,0,0,0,100,100,0,0,1,2,1,2,20,20,80,1\n[Events]\nDialogue: 10,0:00:00.00,0:00:03.00,Default,,0,0,0,,Hello Sub\n`;
+
+  const oneGo = generateColabOneGoEngine(DEFAULT_CONFIG, { ...DEFAULT_SHORTS_TEMPLATE, showHandle: true }, {
+    mainFilename: 'clip.mp4',
+    mainDriveColabPath: '/content/drive/MyDrive/demo/clip.mp4',
+    videoStyle: VHS2_FILM_STRIP_STYLE,
+    includeSubtitlesInRender: true,
+    embeddedChannelAssText: customChAss,
+    embeddedSubtitleAssText: subAss,
+    assBurnMode: 'merged',
+  });
+
+  assert.ok(oneGo.includes('ONE_GO_HAS_EMBEDDED_CHANNEL = True'));
+  assert.ok(oneGo.includes('ONE_GO_HAS_EMBEDDED_SUB = True'));
+  assert.ok(oneGo.includes('"channel.ass":'));
+  assert.ok(oneGo.includes('"subtitle.ass":'));
+  assert.ok(oneGo.includes('str((work_dir_path / ONE_GO_CH_ASS_NAME).resolve())'));
+  assert.ok(oneGo.includes('str((work_dir_path / ONE_GO_SUB_ASS_NAME).resolve())'));
+  assert.ok(oneGo.includes('[ONE-GO ASS] Ready merged file'));
+  // Ensure VHS_glitch_transition remains intact and untouched
+  assert.ok(oneGo.includes('def VHS_glitch_transition('));
+});
+
+test('ONE-GO single-frame preview toggle emits preview code only when enabled and omits it completely when disabled', () => {
+  const fullRender = generateColabOneGoEngine(DEFAULT_CONFIG, DEFAULT_SHORTS_TEMPLATE, {
+    mainFilename: 'clip.mp4',
+    mainDriveColabPath: '/content/drive/MyDrive/demo/clip.mp4',
+    videoStyle: VHS2_FILM_STRIP_STYLE,
+    oneGoPreviewOnly: false,
+    oneGoPreviewTimeSec: 4.5,
+  });
+  assert.ok(fullRender.includes('final_mp4 = run_shorts_render(CONFIG)'));
+  assert.ok(!fullRender.includes('one_go_frame_preview.png'));
+  assert.ok(!fullRender.includes('[ONE-GO PREVIEW]'));
+  assert.ok(!fullRender.includes('_preview_png = render_preview_frame('));
+  assert.ok(!fullRender.includes('preview_only'));
+  assert.doesNotMatch(fullRender, /#@\s*param/i);
+
+  const previewOnly = generateColabOneGoEngine(DEFAULT_CONFIG, DEFAULT_SHORTS_TEMPLATE, {
+    mainFilename: 'clip.mp4',
+    mainDriveColabPath: '/content/drive/MyDrive/demo/clip.mp4',
+    videoStyle: VHS2_FILM_STRIP_STYLE,
+    oneGoPreviewOnly: true,
+    oneGoPreviewTimeSec: 4.5,
+  });
+  assert.ok(previewOnly.includes('preview_only = True #@param {type:"boolean"}'));
+  assert.ok(previewOnly.includes('preview_time_sec = 4.50 #@param {type:"number"}'));
+  assert.ok(previewOnly.includes('if preview_only:'));
+  assert.ok(previewOnly.includes('_preview_png = render_preview_frame(CONFIG, float(preview_time_sec),'));
+  assert.ok(previewOnly.includes('one_go_frame_preview.png'));
+  assert.ok(previewOnly.includes('[ONE-GO PREVIEW]'));
+  assert.ok(previewOnly.includes('from IPython.display import display as _ipy_display, Image as _IPyImage'));
+  assert.ok(previewOnly.includes('else:\n    final_mp4 = run_shorts_render(CONFIG)'));
+
+  const tmpPy = path.join(os.tmpdir(), `one_go_preview_${Date.now()}.py`);
+  fs.writeFileSync(tmpPy, previewOnly, 'utf8');
   try {
     execFileSync('python3', ['-m', 'py_compile', tmpPy], { stdio: 'pipe' });
   } finally {
@@ -750,3 +967,61 @@ test('VHS2 emits 8-col sprocket frame, dusty rose colorchannelmixer, optimized s
   }
 });
 
+test('transition markers emit apply_bokeh_transition_markers with exact Bokeh 1/2 Drive IDs without touching VHS_glitch_transition', () => {
+  const script = generateColabOneGoEngine(DEFAULT_CONFIG, DEFAULT_SHORTS_TEMPLATE, {
+    mainFilename: 'clip.mp4',
+    mainDriveColabPath: '/content/drive/MyDrive/demo/clip.mp4',
+    videoStyle: VHS2_FILM_STRIP_STYLE,
+    transitionMarkers: [{ id: 'trm_1', timeSec: 4.2, tag: '#Bokeh', transitionId: 'builtin-bokeh-03' }],
+    transitionsBank: [
+      {
+        id: 'builtin-bokeh-03',
+        name: 'Bokeh Transition 03',
+        tag: '#Bokeh',
+        kind: 'bokeh-overlay',
+        durationSec: 3.67,
+        cutOffsetSec: 1.668,
+        assets: [
+          {
+            id: 'bokeh-01',
+            label: 'Bokeh 01 (V4)',
+            url: 'https://drive.google.com/file/d/1ZL1XauMD-jI0qcvoxF1J4b_-Ta2Pk7Qv/view?usp=sharing',
+            driveFileId: '1ZL1XauMD-jI0qcvoxF1J4b_-Ta2Pk7Qv',
+            blendMode: 'screen',
+            blendModeCode: 22,
+            opacityStart: 100,
+            opacityEnd: 100,
+            role: 'overlay',
+          },
+          {
+            id: 'bokeh-02',
+            label: 'Bokeh 02 (V3)',
+            url: 'https://drive.google.com/file/d/1q0rDGYVYAavaI--fp0-aCzWttUh_EI5k/view?usp=sharing',
+            driveFileId: '1q0rDGYVYAavaI--fp0-aCzWttUh_EI5k',
+            blendMode: 'screen',
+            blendModeCode: 22,
+            opacityStart: 0,
+            opacityEnd: 100,
+            fadeInFrames: 15,
+            role: 'overlay',
+          },
+        ],
+      },
+    ],
+  });
+
+  assert.ok(script.includes('def apply_bokeh_transition_markers('));
+  assert.ok(script.includes('final_mp4 = apply_bokeh_transition_markers(final_mp4, CONFIG)'));
+  assert.ok(script.includes('1ZL1XauMD-jI0qcvoxF1J4b_-Ta2Pk7Qv'));
+  assert.ok(script.includes('1q0rDGYVYAavaI--fp0-aCzWttUh_EI5k'));
+  assert.ok(script.includes('#Bokeh'));
+  assert.ok(script.includes('def VHS_glitch_transition('));
+
+  const tmpPy = path.join(os.tmpdir(), `bokeh_tr_${Date.now()}.py`);
+  fs.writeFileSync(tmpPy, script, 'utf8');
+  try {
+    execFileSync('python3', ['-m', 'py_compile', tmpPy], { stdio: 'pipe' });
+  } finally {
+    fs.rmSync(tmpPy, { force: true });
+  }
+});

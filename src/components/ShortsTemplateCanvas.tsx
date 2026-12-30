@@ -2,6 +2,8 @@ import { useEffect, useImperativeHandle, useMemo, useRef, forwardRef } from 'rea
 import type { EqualizerConfig, SpectrumFrame } from '../types/equalizer';
 import {
   computeShortsCardLayout,
+  type BackgroundLayer,
+  type BgBlendMode,
   type MediaFitMode,
   type ShortsTemplateConfig,
 } from '../types/template';
@@ -311,6 +313,81 @@ function drawActiveBackdrop(
   }
 }
 
+function mapBlendModeToCanvas(mode: BgBlendMode): GlobalCompositeOperation {
+  switch (mode) {
+    case 'screen':
+      return 'screen';
+    case 'multiply':
+      return 'multiply';
+    case 'overlay':
+      return 'overlay';
+    case 'lighten':
+      return 'lighten';
+    case 'darken':
+      return 'darken';
+    default:
+      return 'source-over';
+  }
+}
+
+function drawOverlayBgLayers(
+  ctx: CanvasRenderingContext2D,
+  tpl: ShortsTemplateConfig,
+  layerEls: Map<string, HTMLImageElement | HTMLVideoElement>,
+  motionTimeSec: number,
+  audioEnergy: number,
+) {
+  const layers: BackgroundLayer[] = Array.isArray(tpl.bgLayers) ? tpl.bgLayers : [];
+  if (layers.length === 0) return;
+  const { width, height } = tpl;
+
+  for (const layer of layers) {
+    if (!layer || layer.enabled === false) continue;
+    const opacity = Math.max(0, Math.min(1, Number(layer.opacity ?? 0.5)));
+    if (opacity <= 0.001) continue;
+
+    ctx.save();
+    ctx.globalAlpha = opacity;
+    ctx.globalCompositeOperation = mapBlendModeToCanvas(layer.blendMode || 'normal');
+    if (layer.mode === 'custom' && (layer.blur ?? 0) > 0) {
+      ctx.filter = `blur(${layer.blur}px)`;
+    }
+
+    if (layer.mode === 'motion') {
+      drawMotionBackground(ctx, width, height, motionTimeSec, {
+        style: layer.motionStyle || tpl.motionBgStyle,
+        baseColor: layer.baseColor || tpl.motionBgBaseColor,
+        accentColor: layer.accentColor || tpl.motionBgAccentColor,
+        speed: layer.speed ?? tpl.motionBgSpeed,
+        intensity: layer.intensity ?? tpl.motionBgIntensity,
+        audioEnergy: tpl.motionBgAudioReactive ? audioEnergy : 0,
+      });
+    } else if (layer.mode === 'default') {
+      drawDefaultBackdrop(ctx, width, height);
+    } else {
+      const el = layerEls.get(layer.id);
+      const ready = Boolean(
+        el &&
+          ((el instanceof HTMLImageElement && el.complete && el.naturalWidth > 0) ||
+            (el instanceof HTMLVideoElement && el.readyState >= 2 && el.videoWidth > 0)),
+      );
+      if (ready && el) {
+        const sw = el instanceof HTMLVideoElement ? el.videoWidth : el.naturalWidth;
+        const sh = el instanceof HTMLVideoElement ? el.videoHeight : el.naturalHeight;
+        drawFittedMedia(ctx, el, sw, sh, 0, 0, width, height, layer.fit || 'cover');
+      }
+    }
+    ctx.restore();
+
+    if ((layer.dim ?? 0) > 0) {
+      ctx.save();
+      ctx.fillStyle = `rgba(0, 0, 0, ${Math.min(0.85, (layer.dim ?? 0) * opacity)})`;
+      ctx.fillRect(0, 0, width, height);
+      ctx.restore();
+    }
+  }
+}
+
 function renderShortsScene(
   ctx: CanvasRenderingContext2D,
   tpl: ShortsTemplateConfig,
@@ -327,6 +404,7 @@ function renderShortsScene(
   previewMergedAss = false,
   mergedDoc: ParsedPreviewSubtitleDoc | null = null,
   channelPreset: ChannelAssPreset | null = null,
+  layerEls: Map<string, HTMLImageElement | HTMLVideoElement> | null = null,
 ) {
   const { width, height } = tpl;
   const layout = computeShortsCardLayout(tpl);
@@ -359,6 +437,9 @@ function renderShortsScene(
         ctx.fillStyle = `rgba(0, 0, 0, ${Math.min(0.85, tpl.bgDim)})`;
         ctx.fillRect(0, 0, width, height);
       }
+    }
+    if (layerEls && (tpl.bgLayers?.length ?? 0) > 0) {
+      drawOverlayBgLayers(ctx, tpl, layerEls, motionTimeSec, audioEnergy);
     }
   }
 
@@ -819,6 +900,7 @@ export const ShortsTemplateCanvas = forwardRef<ShortsTemplateCanvasHandle, Short
     const canvasRef = useRef<HTMLCanvasElement | null>(null);
     const bgElRef = useRef<HTMLImageElement | HTMLVideoElement | null>(null);
     const mainElRef = useRef<HTMLImageElement | HTMLVideoElement | null>(null);
+    const bgLayerElsRef = useRef<Map<string, HTMLImageElement | HTMLVideoElement>>(new Map());
     const renderTickRef = useRef<() => void>(() => undefined);
     const onMediaMetaRef = useRef(onMediaMeta);
     const onMediaErrorRef = useRef(onMediaError);
@@ -951,6 +1033,90 @@ export const ShortsTemplateCanvas = forwardRef<ShortsTemplateCanvasHandle, Short
       return attachMediaElement('main', mainMedia, mainElRef);
     }, [mainMedia]);
 
+    // Stable key for custom media URLs inside extra background overlay layers
+    const bgLayersMediaKey = useMemo(() => {
+      const list = template.bgLayers || [];
+      return list
+        .filter((l) => l.enabled !== false && l.mode === 'custom' && (l.mediaUrl || l.mediaPath))
+        .map((l) => `${l.id}:${l.mediaKind || 'image'}:${l.mediaUrl || l.mediaPath}`)
+        .join('|');
+    }, [template.bgLayers]);
+
+    useEffect(() => {
+      const activeLayers = (template.bgLayers || []).filter(
+        (l) => l.enabled !== false && l.mode === 'custom' && (l.mediaUrl || l.mediaPath),
+      );
+      const map = bgLayerElsRef.current;
+      const keepIds = new Set(activeLayers.map((l) => l.id));
+
+      for (const [id, el] of Array.from(map.entries())) {
+        if (!keepIds.has(id)) {
+          if (el instanceof HTMLVideoElement) {
+            el.pause();
+            el.removeAttribute('src');
+            el.load();
+          }
+          map.delete(id);
+        }
+      }
+
+      for (const layer of activeLayers) {
+        const url =
+          layer.mediaUrl ||
+          (layer.mediaPath ? `/api/media-stream?path=${encodeURIComponent(layer.mediaPath)}` : '');
+        if (!url) continue;
+        const existing = map.get(layer.id);
+        if (existing && existing.dataset.layerUrl === url) continue;
+        if (existing instanceof HTMLVideoElement) {
+          existing.pause();
+          existing.removeAttribute('src');
+          existing.load();
+        }
+
+        const isVideo =
+          layer.mediaKind === 'video' || /\.(mp4|mov|webm|mkv|m4v|avi)(\?|$)/i.test(url);
+        if (isVideo) {
+          const vid = document.createElement('video');
+          vid.muted = true;
+          vid.loop = true;
+          vid.playsInline = true;
+          vid.preload = 'metadata';
+          vid.dataset.layerUrl = url;
+          vid.onloadeddata = () => renderTickRef.current();
+          vid.oncanplay = () => renderTickRef.current();
+          vid.onseeked = () => renderTickRef.current();
+          vid.src = url;
+          vid.load();
+          if (isPlayingRef.current) vid.play().catch(() => undefined);
+          map.set(layer.id, vid);
+        } else {
+          const img = new Image();
+          img.dataset.layerUrl = url;
+          if (!url.startsWith('blob:') && !url.startsWith('data:') && !url.startsWith('/api/')) {
+            img.crossOrigin = 'anonymous';
+          }
+          img.onload = () => renderTickRef.current();
+          img.src = url;
+          map.set(layer.id, img);
+        }
+      }
+      renderTickRef.current();
+    }, [bgLayersMediaKey]);
+
+    useEffect(() => {
+      const map = bgLayerElsRef.current;
+      return () => {
+        for (const el of map.values()) {
+          if (el instanceof HTMLVideoElement) {
+            el.pause();
+            el.removeAttribute('src');
+            el.load();
+          }
+        }
+        map.clear();
+      };
+    }, []);
+
     // Keep videos synced to play state / scrubber
     useEffect(() => {
       for (const el of [bgElRef.current, mainElRef.current]) {
@@ -976,8 +1142,11 @@ export const ShortsTemplateCanvas = forwardRef<ShortsTemplateCanvasHandle, Short
 
     // Ambient clock for smooth procedural motion graphics animation (~20fps preview cap)
     const motionTimeRef = useRef(1.5);
+    const hasMotionBgLayer = Boolean(
+      (template.bgLayers || []).some((l) => l.enabled !== false && l.mode === 'motion'),
+    );
     useEffect(() => {
-      if (template.bgMode !== 'motion') return;
+      if (template.bgMode !== 'motion' && !hasMotionBgLayer) return;
       if (isVhsRendererKind(videoStyle?.rendererKind) && !isPlaying) return;
       let raf = 0;
       let lastPerf = performance.now();
@@ -995,7 +1164,7 @@ export const ShortsTemplateCanvas = forwardRef<ShortsTemplateCanvasHandle, Short
       };
       raf = requestAnimationFrame(tick);
       return () => cancelAnimationFrame(raf);
-    }, [template.bgMode, videoStyle?.rendererKind, isPlaying]);
+    }, [template.bgMode, hasMotionBgLayer, videoStyle?.rendererKind, isPlaying]);
 
     // Keep repainting smoothly while either <video> is actively playing
     useEffect(() => {
@@ -1037,6 +1206,9 @@ export const ShortsTemplateCanvas = forwardRef<ShortsTemplateCanvasHandle, Short
             currentTime,
             effectiveDuration,
             mode: 'preview',
+            subtitleDoc: parsedSubDoc,
+            previewMergedAss,
+            mergedDoc: parsedMergedDoc,
           });
         } else if (videoStyle && videoStyle.rendererKind === 'vhs-grunge') {
           renderVhsBlueprintScene({
@@ -1071,6 +1243,7 @@ export const ShortsTemplateCanvas = forwardRef<ShortsTemplateCanvasHandle, Short
             previewMergedAss,
             parsedMergedDoc,
             channelPreset,
+            bgLayerElsRef.current,
           );
         }
         ctx.restore();
@@ -1113,6 +1286,9 @@ export const ShortsTemplateCanvas = forwardRef<ShortsTemplateCanvasHandle, Short
           currentTime,
           effectiveDuration,
           mode,
+          subtitleDoc: mode === 'preview' ? parsedSubDoc : null,
+          previewMergedAss,
+          mergedDoc: mode === 'preview' ? parsedMergedDoc : null,
         });
       } else if (videoStyle && videoStyle.rendererKind === 'vhs-grunge') {
         renderVhsBlueprintScene({
@@ -1142,6 +1318,10 @@ export const ShortsTemplateCanvas = forwardRef<ShortsTemplateCanvasHandle, Short
           motionTimeRef.current,
           mode,
           mode === 'preview' ? parsedSubDoc : null,
+          false,
+          null,
+          channelPreset,
+          bgLayerElsRef.current,
         );
       }
       return off;
@@ -1198,6 +1378,7 @@ export const ShortsTemplateCanvas = forwardRef<ShortsTemplateCanvasHandle, Short
           ctx.fillStyle = `rgba(0, 0, 0, ${Math.min(0.85, template.bgDim)})`;
           ctx.fillRect(0, 0, template.width, template.height);
         }
+        drawOverlayBgLayers(ctx, template, bgLayerElsRef.current, motionTimeRef.current, computeAudioEnergy(frame));
         return new Promise<Blob | null>((resolve) => {
           off.toBlob((blob) => resolve(blob), 'image/png');
         });

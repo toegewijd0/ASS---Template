@@ -9,8 +9,19 @@ import {
 import firebaseConfig from '../../firebase-applet-config.json';
 
 export const DRIVE_SCOPES = [
-  'https://www.googleapis.com/auth/drive.readonly',
+  'https://www.googleapis.com/auth/drive',
+  'https://www.googleapis.com/auth/drive.activity',
+  'https://www.googleapis.com/auth/drive.activity.readonly',
+  'https://www.googleapis.com/auth/drive.appdata',
+  'https://www.googleapis.com/auth/drive.apps.readonly',
   'https://www.googleapis.com/auth/drive.file',
+  'https://www.googleapis.com/auth/drive.install',
+  'https://www.googleapis.com/auth/drive.meet.readonly',
+  'https://www.googleapis.com/auth/drive.metadata',
+  'https://www.googleapis.com/auth/drive.metadata.readonly',
+  'https://www.googleapis.com/auth/drive.photos.readonly',
+  'https://www.googleapis.com/auth/drive.readonly',
+  'https://www.googleapis.com/auth/drive.scripts',
 ] as const;
 
 const app = initializeApp(firebaseConfig);
@@ -20,6 +31,7 @@ const provider = new GoogleAuthProvider();
 for (const scope of DRIVE_SCOPES) {
   provider.addScope(scope);
 }
+provider.setCustomParameters({ prompt: 'select_account' });
 
 let isSigningIn = false;
 // Keep access token strictly in memory (never localStorage/sessionStorage).
@@ -158,6 +170,41 @@ export async function listDriveFontFiles(
 ): Promise<DriveMediaFile[]> {
   let q =
     "trashed = false and (name contains '.ttf' or name contains '.otf' or name contains '.ttc' or name contains '.woff' or mimeType contains 'font/')";
+  const trimmed = search.trim();
+  if (trimmed) {
+    q += ` and name contains '${escapeDriveQuery(trimmed)}'`;
+  }
+
+  const params = new URLSearchParams({
+    q,
+    fields: 'files(id,name,mimeType,size,modifiedTime)',
+    orderBy: 'modifiedTime desc',
+    pageSize: '40',
+    supportsAllDrives: 'true',
+    includeItemsFromAllDrives: 'true',
+  });
+
+  const resp = await fetch(`https://www.googleapis.com/drive/v3/files?${params.toString()}`, {
+    headers: { Authorization: `Bearer ${accessToken}` },
+  });
+
+  if (resp.status === 401) {
+    cachedAccessToken = null;
+    throw new DriveAuthError();
+  }
+  if (!resp.ok) {
+    throw new Error(`Google Drive request failed (HTTP ${resp.status}).`);
+  }
+
+  const data = (await resp.json()) as { files?: DriveMediaFile[] };
+  return Array.isArray(data.files) ? data.files : [];
+}
+
+export async function listDriveJsonFiles(
+  accessToken: string,
+  search = '',
+): Promise<DriveMediaFile[]> {
+  let q = "trashed = false and (mimeType = 'application/json' or name contains '.json')";
   const trimmed = search.trim();
   if (trimmed) {
     q += ` and name contains '${escapeDriveQuery(trimmed)}'`;
@@ -390,3 +437,193 @@ export async function uploadAudioFileToGoogleDrive(
   );
   return { id: created.id, name: uploadedName, colabPath };
 }
+
+export type DriveBankSubFolder = 'videos' | 'images' | 'music';
+
+async function findOrCreateDriveFolder(
+  accessToken: string,
+  folderName: string,
+  parentId?: string | null,
+): Promise<string | null> {
+  let q = `mimeType = 'application/vnd.google-apps.folder' and name = '${escapeDriveQuery(folderName)}' and trashed = false`;
+  if (parentId) {
+    q += ` and '${escapeDriveQuery(parentId)}' in parents`;
+  }
+  const searchParams = new URLSearchParams({
+    q,
+    fields: 'files(id,name)',
+    pageSize: '5',
+    supportsAllDrives: 'true',
+    includeItemsFromAllDrives: 'true',
+  });
+  const searchResp = await fetch(`https://www.googleapis.com/drive/v3/files?${searchParams.toString()}`, {
+    headers: { Authorization: `Bearer ${accessToken}` },
+  });
+  if (searchResp.status === 401) {
+    cachedAccessToken = null;
+    throw new DriveAuthError();
+  }
+  if (searchResp.ok) {
+    const data = (await searchResp.json()) as { files?: Array<{ id?: string }> };
+    if (data.files && data.files[0]?.id) {
+      return data.files[0].id;
+    }
+  }
+
+  const body: Record<string, unknown> = {
+    name: folderName,
+    mimeType: 'application/vnd.google-apps.folder',
+  };
+  if (parentId) body.parents = [parentId];
+  const createResp = await fetch('https://www.googleapis.com/drive/v3/files?fields=id', {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${accessToken}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify(body),
+  });
+  if (createResp.status === 401) {
+    cachedAccessToken = null;
+    throw new DriveAuthError();
+  }
+  if (createResp.status === 403) {
+    throw new DriveAuthError('Google Drive upload permission is required. Please sign in again.');
+  }
+  if (!createResp.ok) return null;
+  const created = (await createResp.json()) as { id?: string };
+  return created.id || null;
+}
+
+export async function ensureDriveFootageBankFolder(
+  accessToken: string,
+  subFolder?: DriveBankSubFolder,
+): Promise<string | null> {
+  const rootId = await findOrCreateDriveFolder(accessToken, 'EQ_ASS');
+  const bankId = await findOrCreateDriveFolder(accessToken, 'footage_bank', rootId);
+  if (!subFolder) return bankId;
+  return findOrCreateDriveFolder(accessToken, subFolder, bankId);
+}
+
+export async function uploadMediaToDriveBank(
+  accessToken: string,
+  options: {
+    blob: Blob;
+    filename: string;
+    mimeType?: string;
+    subFolder: DriveBankSubFolder;
+  },
+): Promise<{ id: string; name: string; colabPath: string }> {
+  const safeName = options.filename.trim() || 'asset';
+  const mimeType = options.mimeType || options.blob.type || 'application/octet-stream';
+  const parentId = await ensureDriveFootageBankFolder(accessToken, options.subFolder).catch(() => null);
+
+  const metadata: Record<string, unknown> = { name: safeName, mimeType };
+  if (parentId) metadata.parents = [parentId];
+  const form = new FormData();
+  form.append('metadata', new Blob([JSON.stringify(metadata)], { type: 'application/json' }));
+  form.append('file', options.blob, safeName);
+
+  const resp = await fetch(
+    'https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id,name,parents&supportsAllDrives=true',
+    {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${accessToken}` },
+      body: form,
+    },
+  );
+  if (resp.status === 401) {
+    cachedAccessToken = null;
+    throw new DriveAuthError();
+  }
+  if (resp.status === 403) {
+    throw new DriveAuthError('Google Drive upload permission is required. Please sign in again to import to Footage Bank.');
+  }
+  if (!resp.ok) {
+    const errText = await resp.text().catch(() => '');
+    throw new Error(`Drive Footage Bank upload failed (HTTP ${resp.status})${errText ? `: ${errText.slice(0, 140)}` : '.'}`);
+  }
+  const created = (await resp.json()) as { id?: string; name?: string };
+  if (!created.id) {
+    throw new Error('Drive Footage Bank upload did not return a file ID.');
+  }
+  const uploadedName = created.name || safeName;
+  const colabPath = await resolveDriveFileColabPath(accessToken, created.id, uploadedName).catch(
+    () => `/content/drive/MyDrive/EQ_ASS/footage_bank/${options.subFolder}/${uploadedName}`,
+  );
+  return { id: created.id, name: uploadedName, colabPath };
+}
+
+export async function listDriveFootageBankFiles(
+  accessToken: string,
+  subFolder?: DriveBankSubFolder,
+): Promise<Array<DriveMediaFile & { subFolder: DriveBankSubFolder; colabPath: string }>> {
+  const subs: DriveBankSubFolder[] = subFolder ? [subFolder] : ['videos', 'images', 'music'];
+  const out: Array<DriveMediaFile & { subFolder: DriveBankSubFolder; colabPath: string }> = [];
+  for (const sub of subs) {
+    const qFolder = `mimeType = 'application/vnd.google-apps.folder' and name = '${escapeDriveQuery(sub)}' and trashed = false`;
+    const fResp = await fetch(
+      `https://www.googleapis.com/drive/v3/files?${new URLSearchParams({
+        q: qFolder,
+        fields: 'files(id,name,parents)',
+        pageSize: '10',
+        supportsAllDrives: 'true',
+        includeItemsFromAllDrives: 'true',
+      }).toString()}`,
+      { headers: { Authorization: `Bearer ${accessToken}` } },
+    );
+    if (fResp.status === 401) {
+      cachedAccessToken = null;
+      throw new DriveAuthError();
+    }
+    if (!fResp.ok) continue;
+    const fData = (await fResp.json()) as { files?: Array<{ id?: string }> };
+    const bankId = await ensureDriveFootageBankFolder(accessToken).catch(() => null);
+    let targetFolderId: string | null = null;
+    if (bankId) {
+      const sResp = await fetch(
+        `https://www.googleapis.com/drive/v3/files?${new URLSearchParams({
+          q: `mimeType = 'application/vnd.google-apps.folder' and name = '${escapeDriveQuery(sub)}' and '${escapeDriveQuery(bankId)}' in parents and trashed = false`,
+          fields: 'files(id,name)',
+          pageSize: '5',
+          supportsAllDrives: 'true',
+          includeItemsFromAllDrives: 'true',
+        }).toString()}`,
+        { headers: { Authorization: `Bearer ${accessToken}` } },
+      );
+      if (sResp.ok) {
+        const sData = (await sResp.json()) as { files?: Array<{ id?: string }> };
+        targetFolderId = sData.files?.[0]?.id ?? null;
+      }
+    } else {
+      targetFolderId = fData.files?.[0]?.id ?? null;
+    }
+    if (!targetFolderId) continue;
+    const listResp = await fetch(
+      `https://www.googleapis.com/drive/v3/files?${new URLSearchParams({
+        q: `'${escapeDriveQuery(targetFolderId)}' in parents and trashed = false`,
+        fields: 'files(id,name,mimeType,size,modifiedTime)',
+        orderBy: 'modifiedTime desc',
+        pageSize: '50',
+        supportsAllDrives: 'true',
+        includeItemsFromAllDrives: 'true',
+      }).toString()}`,
+      { headers: { Authorization: `Bearer ${accessToken}` } },
+    );
+    if (listResp.status === 401) {
+      cachedAccessToken = null;
+      throw new DriveAuthError();
+    }
+    if (!listResp.ok) continue;
+    const lData = (await listResp.json()) as { files?: DriveMediaFile[] };
+    for (const file of lData.files || []) {
+      out.push({
+        ...file,
+        subFolder: sub,
+        colabPath: `/content/drive/MyDrive/EQ_ASS/footage_bank/${sub}/${file.name}`,
+      });
+    }
+  }
+  return out;
+}
+

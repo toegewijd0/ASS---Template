@@ -1,6 +1,6 @@
 import { Download, Film } from 'lucide-react';
 
-export type ActiveTab = 'template' | 'youtube' | 'output' | 'colab' | 'guide' | 'updates';
+export type ActiveTab = 'template' | 'youtube' | 'surgery' | 'colab' | 'guide' | 'updates' | 'effects';
 
 interface HeaderProps {
   activeTab: ActiveTab;
@@ -13,10 +13,11 @@ interface HeaderProps {
 const NAV_ITEMS: Array<{ id: ActiveTab; label: string; mobileLabel?: string }> = [
   { id: 'template', label: 'Shorts Template', mobileLabel: 'Shorts' },
   { id: 'youtube', label: 'YouTube Template', mobileLabel: 'YouTube' },
-  { id: 'output', label: 'ASS Output', mobileLabel: '.ass' },
+  { id: 'surgery', label: 'Surgery', mobileLabel: 'Surgery' },
   { id: 'colab', label: 'Colab & PC', mobileLabel: 'Colab/PC' },
   { id: 'guide', label: 'Guide' },
   { id: 'updates', label: 'Updates' },
+  { id: 'effects', label: 'Effects' },
 ];
 
 export function Header({

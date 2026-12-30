@@ -45,6 +45,26 @@ export interface ShortsExportMeta {
   bgMusicSavedPath?: string;
   bgMusicDriveColabPath?: string;
   bgMusicDriveFileId?: string;
+  /** Direct downloadable URL for selected AI/free background music (Approach b: Colab auto-downloads into temp folder). */
+  bgMusicDirectUrl?: string;
+  bgMusicDirectExt?: string;
+  /** Optional env var / Colab Secret name (never the secret value itself) used to authenticate the direct music download. */
+  bgMusicKeyEnv?: string;
+  bgMusicTitle?: string;
+  /** Smart automatic background music dynamics (static | python | gemini | both). */
+  bgMusicSmartMode?: 'static' | 'python' | 'warm_mix' | 'gemini' | 'both';
+  bgMusicDuckLevel?: number;
+  bgMusicAutomation?: Array<{
+    start_sec: number;
+    end_sec: number;
+    gain: number;
+    mood_cue: string;
+    reason: string;
+  }>;
+  /** Optional linked VHS glitch transition SFX volume (0..1). */
+  vhsGlitchSfxVolume?: number;
+  /** Extra overlay background layers for multi-layer compositing. */
+  bgLayers?: ShortsTemplateConfig['bgLayers'];
   /** Which .ass file gets burned in: merged (EQ+subs), EQ only, subtitles only, or none. */
   assBurnMode?: AssBurnMode;
   /** When true, emit section "Main Video Framing" #@param controls in the generated Colab cell (default false = hidden). */
@@ -114,6 +134,49 @@ export interface ShortsExportMeta {
   channelPresetStyleLines?: string[];
   channelPresetPlayResX?: number;
   channelPresetPlayResY?: number;
+  /** Optional ONE-GO Colab single-frame preview toggle (omitted completely from script when false). */
+  oneGoPreviewOnly?: boolean;
+  oneGoPreviewTimeSec?: number;
+  /** Manual timeline transition markers (e.g. #Bokeh) and saved transitions bank metadata. */
+  transitionMarkers?: Array<{
+    id: string;
+    timeSec: number;
+    tag: string;
+    transitionId?: string;
+    note?: string;
+  }>;
+  transitionsBank?: Array<{
+    id: string;
+    name: string;
+    tag: string;
+    effectKind?: 'transition' | 'overlay';
+    kind: 'bokeh-overlay' | 'glitch-procedural' | 'strobe-procedural' | 'overlay-footage' | 'custom';
+    durationSec: number;
+    cutOffsetSec: number;
+    effectChain?: string[];
+    params?: {
+      brightnessPeak: number;
+      brightnessHalfFrames: number;
+      contrast: number;
+      blurPeak: number;
+      blurEnd: number;
+      blurHalfFrames: number;
+      repeatEdgePixels: boolean;
+      fps: number;
+    };
+    assets: Array<{
+      id: string;
+      label: string;
+      url: string;
+      driveFileId?: string;
+      blendMode: 'screen' | 'normal' | 'add';
+      blendModeCode?: number;
+      opacityStart: number;
+      opacityEnd: number;
+      fadeInFrames?: number;
+      role: 'overlay';
+    }>;
+  }>;
 }
 
 export interface ShortsSpecDocument {
@@ -134,6 +197,7 @@ export interface ShortsSpecDocument {
     fit: ShortsTemplateConfig['bgFit'];
     blurPx: number;
     dimOpacity: number;
+    extraLayersCount?: number;
   };
   glassCard: {
     x: number;
@@ -272,6 +336,7 @@ export function buildShortsSpec(
       fit: tpl.bgFit,
       blurPx: tpl.bgBlur,
       dimOpacity: tpl.bgDim,
+      extraLayersCount: (tpl.bgLayers ?? []).filter((l) => l.enabled).length,
     },
     glassCard: {
       x: layout.card.x,

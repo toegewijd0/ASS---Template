@@ -11,7 +11,23 @@ import express from 'express';
 import { unzipSync, strFromU8 } from 'fflate';
 import multer from 'multer';
 import { createServer as createViteServer } from 'vite';
-import { normalizeGeminiSegmentsToSrt } from './src/utils/geminiSrtHelpers.ts';
+import { clampMaxWordsPerLine, normalizeGeminiSegmentsToSrt } from './src/utils/geminiSrtHelpers.ts';
+import { normalizeAiEditorSuggestions } from './src/utils/aiEditorMemory.ts';
+import { normalizeMusicDynamicsPlan } from './src/utils/musicDynamics.ts';
+import { mergeTransitionsBanks } from './src/utils/transitionsBank.ts';
+import {
+  DEFAULT_RAW_DRIVE_PATH,
+  streamRemoteUrlToDrive,
+} from './src/server/driveStreamTransfer.ts';
+import {
+  buildTranscriptionJson,
+  compactTranscriptionJsonForComprehension,
+  DEFAULT_DEEP_LEARNING_STORE,
+  parseFfmpegSilenceDetect,
+  parseOneGoSnippetSummary,
+  type DeepLearningStore,
+  type SurgeryRecordEntry,
+} from './src/utils/surgeryTranscribe.ts';
 import {
   parseAssStyleTemplate,
   slugifyStyleId,
@@ -21,6 +37,17 @@ import {
 // Shared server-side Gemini client (never exposed to browser)
 const geminiAi = new GoogleGenAI({
   apiKey: process.env.GEMINI_API_KEY,
+  httpOptions: {
+    headers: {
+      'User-Agent': 'aistudio-build',
+    },
+  },
+});
+
+// Dedicated v1beta client for audio transcription (gemini-3.5-transcribe)
+const audioAi = new GoogleGenAI({
+  apiKey: process.env.GEMINI_API_KEY,
+  apiVersion: 'v1beta',
   httpOptions: {
     headers: {
       'User-Agent': 'aistudio-build',
@@ -765,6 +792,19 @@ async function startServer() {
       req.path === '/api/subtitle-styles' ||
       req.path === '/api/theme-presets' ||
       req.path === '/api/video-styles' ||
+      req.path === '/api/transitions' ||
+      req.path === '/api/effects/describe' ||
+      req.path === '/api/ai-editor-memory' ||
+      req.path === '/api/ai/editor-suggest' ||
+      req.path === '/api/surgery/stream-to-drive' ||
+      req.path === '/api/surgery/extract-audio-copy' ||
+      req.path === '/api/surgery/transcribe' ||
+      req.path === '/api/surgery/transcribe-local' ||
+      req.path === '/api/surgery/ingest-json' ||
+      req.path === '/api/surgery/run-trim-merge' ||
+      req.path === '/api/surgery/comprehend' ||
+      req.path === '/api/surgery/feedback' ||
+      req.path === '/api/surgery/resynthesize' ||
       req.path === '/api/run-render-bat'
     ) {
       return next();
@@ -932,6 +972,1901 @@ async function startServer() {
       res.json({ ok: true, styles: raw });
     } catch (err) {
       res.status(500).json({ error: err instanceof Error ? err.message : 'Could not save theme presets.' });
+    }
+  });
+
+  // Universal-root Transitions Bank (styles/transitions.json)
+  const TRANSITIONS_BANK_PATH = path.resolve(STYLES_DIR, 'transitions.json');
+  const readTransitionsFile = async () => {
+    try {
+      const raw = await fsp.readFile(TRANSITIONS_BANK_PATH, 'utf8');
+      return mergeTransitionsBanks(JSON.parse(raw));
+    } catch {
+      return mergeTransitionsBanks([]);
+    }
+  };
+  app.get('/api/transitions', async (_req, res) => {
+    const transitions = await readTransitionsFile();
+    res.json({ ok: true, transitions });
+  });
+  app.post('/api/transitions', express.json({ limit: '5mb' }), async (req, res) => {
+    try {
+      const list = mergeTransitionsBanks(req.body?.transitions ?? req.body);
+      await fsp.mkdir(STYLES_DIR, { recursive: true });
+      await fsp.writeFile(TRANSITIONS_BANK_PATH, JSON.stringify(list, null, 2), 'utf8');
+      res.json({ ok: true, transitions: list });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Could not save transitions bank.' });
+    }
+  });
+
+  // Universal-root Ai-Editor Feedback & Learning Memory Bank (styles/ai_editor_memory.json)
+  const AI_EDITOR_MEMORY_PATH = path.resolve(STYLES_DIR, 'ai_editor_memory.json');
+  const readAiEditorMemoryFile = async () => {
+    try {
+      const raw = await fsp.readFile(AI_EDITOR_MEMORY_PATH, 'utf8');
+      const parsed = JSON.parse(raw);
+      return parsed && typeof parsed === 'object' && Array.isArray(parsed.entries)
+        ? parsed
+        : { entries: [], updatedAt: new Date().toISOString() };
+    } catch {
+      return { entries: [], updatedAt: new Date().toISOString() };
+    }
+  };
+  app.get('/api/ai-editor-memory', async (_req, res) => {
+    const memory = await readAiEditorMemoryFile();
+    res.json({ ok: true, memory });
+  });
+  app.post('/api/ai-editor-memory', express.json({ limit: '5mb' }), async (req, res) => {
+    try {
+      const raw = req.body?.memory ?? req.body;
+      if (!raw || typeof raw !== 'object' || !Array.isArray(raw.entries)) {
+        res.status(400).json({ error: 'Invalid Ai-Editor memory payload.' });
+        return;
+      }
+      await fsp.mkdir(STYLES_DIR, { recursive: true });
+      await fsp.writeFile(AI_EDITOR_MEMORY_PATH, JSON.stringify(raw, null, 2), 'utf8');
+      res.json({ ok: true, memory: raw });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Could not save Ai-Editor memory.' });
+    }
+  });
+
+  // ── Universal Surgery Learning Stores (styles/Records.json & styles/DeepLearning.json) ──
+  const SURGERY_RECORDS_PATH = path.resolve(STYLES_DIR, 'Records.json');
+  const DEEP_LEARNING_PATH = path.resolve(STYLES_DIR, 'DeepLearning.json');
+  const SURGERY_WORK_DIR = path.resolve(process.cwd(), 'surgery_work');
+
+  const readRecordsFile = async (): Promise<SurgeryRecordEntry[]> => {
+    try {
+      const raw = await fsp.readFile(SURGERY_RECORDS_PATH, 'utf8');
+      const parsed = JSON.parse(raw);
+      return Array.isArray(parsed) ? parsed : [];
+    } catch {
+      return [];
+    }
+  };
+
+  const readDeepLearningFile = async (): Promise<DeepLearningStore> => {
+    try {
+      const raw = await fsp.readFile(DEEP_LEARNING_PATH, 'utf8');
+      const parsed = JSON.parse(raw);
+      return parsed && typeof parsed === 'object'
+        ? { ...DEFAULT_DEEP_LEARNING_STORE, ...parsed }
+        : DEFAULT_DEEP_LEARNING_STORE;
+    } catch {
+      return DEFAULT_DEEP_LEARNING_STORE;
+    }
+  };
+
+  const extractInteractionJsonText = (interaction: unknown): string => {
+    const it = interaction as {
+      output_text?: string;
+      outputs?: Array<{ type?: string; text?: string }>;
+    };
+    const raw =
+      (Array.isArray(it.outputs)
+        ? it.outputs
+            .filter((o) => o && (o.type === 'text' || typeof o.text === 'string'))
+            .map((o) => o.text || '')
+            .join('\n')
+        : '') || it.output_text || '';
+    return raw.trim().replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/i, '').trim();
+  };
+
+  const synthesizeDeepLearningWithGemini = async (
+    records: SurgeryRecordEntry[],
+    prev: DeepLearningStore,
+  ): Promise<DeepLearningStore> => {
+    if (!process.env.GEMINI_API_KEY) {
+      throw new Error('GEMINI_API_KEY is not configured on the server.');
+    }
+    const recent = records.slice(0, 40).map((r) => ({
+      category: r.category,
+      rating: r.rating,
+      feedback: r.feedback,
+      params: r.extractedParams,
+      date: r.createdAt.slice(0, 10),
+    }));
+
+    const interaction = await geminiAi.interactions.create({
+      model: 'gemini-helium',
+      system_instruction:
+        'You maintain an AI-native deep learning memory database (`DeepLearning.json`) for a video editing & clipping studio. Write terse, high-signal, machine-actionable rules optimized for LLM reasoning (NOT fluffy human prose). Preserve valid prior learnings and integrate new evidence. Return ONLY valid JSON matching the schema.',
+      input: JSON.stringify({
+        previous_version: prev.version,
+        previous_rules: prev.aiNativeRules,
+        previous_heuristics: prev.parameterHeuristics,
+        previous_avoid: prev.failurePatternsToAvoid,
+        previous_winning: prev.provenWinningPatterns,
+        previous_comprehension: prev.comprehensionGuidelines,
+        previous_editing: prev.editingGuidelines,
+        records_recent: recent,
+      }),
+      response_format: {
+        type: 'text',
+        mime_type: 'application/json',
+        schema: {
+          type: 'object',
+          properties: {
+            ai_native_rules: { type: 'array', items: { type: 'string' } },
+            parameter_heuristics: { type: 'array', items: { type: 'string' } },
+            failure_patterns_to_avoid: { type: 'array', items: { type: 'string' } },
+            proven_winning_patterns: { type: 'array', items: { type: 'string' } },
+            comprehension_guidelines: { type: 'array', items: { type: 'string' } },
+            editing_guidelines: { type: 'array', items: { type: 'string' } },
+            summary_prompt_block: { type: 'string' },
+          },
+          required: ['ai_native_rules', 'summary_prompt_block'],
+        },
+      },
+      store: false,
+    });
+
+    const parsed = JSON.parse(extractInteractionJsonText(interaction)) as Record<string, unknown>;
+    const heuristics: Record<string, string> = {};
+    if (Array.isArray(parsed.parameter_heuristics)) {
+      parsed.parameter_heuristics.forEach((h, i) => {
+        const txt = String(h || '').trim();
+        const sep = txt.indexOf(':');
+        if (sep > 0) heuristics[txt.slice(0, sep).trim()] = txt.slice(sep + 1).trim();
+        else if (txt) heuristics[`rule_${i + 1}`] = txt;
+      });
+    }
+
+    const next: DeepLearningStore = {
+      version: (prev.version || 0) + 1,
+      updatedAt: new Date().toISOString(),
+      recordCountAnalyzed: records.length,
+      aiNativeRules: Array.isArray(parsed.ai_native_rules) ? parsed.ai_native_rules.map(String) : prev.aiNativeRules,
+      parameterHeuristics: Object.keys(heuristics).length > 0 ? heuristics : prev.parameterHeuristics,
+      failurePatternsToAvoid: Array.isArray(parsed.failure_patterns_to_avoid)
+        ? parsed.failure_patterns_to_avoid.map(String)
+        : prev.failurePatternsToAvoid,
+      provenWinningPatterns: Array.isArray(parsed.proven_winning_patterns)
+        ? parsed.proven_winning_patterns.map(String)
+        : prev.provenWinningPatterns,
+      comprehensionGuidelines: Array.isArray(parsed.comprehension_guidelines)
+        ? parsed.comprehension_guidelines.map(String)
+        : prev.comprehensionGuidelines,
+      editingGuidelines: Array.isArray(parsed.editing_guidelines)
+        ? parsed.editing_guidelines.map(String)
+        : prev.editingGuidelines,
+      summaryPromptBlock: String(parsed.summary_prompt_block || prev.summaryPromptBlock),
+    };
+    await fsp.mkdir(STYLES_DIR, { recursive: true });
+    await fsp.writeFile(DEEP_LEARNING_PATH, JSON.stringify(next, null, 2), 'utf8');
+    return next;
+  };
+
+  // Generate hidden AI-native description for any Effect (Transition or Overlay)
+  app.post('/api/effects/describe', express.json({ limit: '1mb' }), async (req, res) => {
+    try {
+      if (!process.env.GEMINI_API_KEY) {
+        res.status(500).json({ error: 'GEMINI_API_KEY is not configured on the server.' });
+        return;
+      }
+      const effect = req.body?.effect;
+      if (!effect || typeof effect !== 'object') {
+        res.status(400).json({ error: 'Missing effect payload.' });
+        return;
+      }
+      const interaction = await geminiAi.interactions.create({
+        model: 'gemini-helium',
+        system_instruction:
+          'You write ultra-dense, AI-native technical descriptors for video transitions and overlays so ANOTHER Gemini model can decide precisely when and where to apply them. Do NOT write fluffy marketing copy for humans. Emit structured compact lines: [TYPE] [TAG] [ENERGY] [MOTION] [COLOR_LUMA] [EFFECT_STACK] [IDEAL_BEAT] [AVOID_WHEN] [DURATION_PROFILE].',
+        input: JSON.stringify(effect),
+        store: false,
+      });
+      const aiDescription = extractInteractionJsonText(interaction);
+      const updatedAt = new Date().toISOString();
+      // Persist directly into styles/transitions.json if matching id exists
+      const bank = await readTransitionsFile();
+      const idx = bank.findIndex((t) => t.id === effect.id);
+      if (idx >= 0) {
+        bank[idx] = { ...bank[idx], aiDescription, aiDescriptionUpdatedAt: updatedAt };
+        await fsp.mkdir(STYLES_DIR, { recursive: true });
+        await fsp.writeFile(TRANSITIONS_BANK_PATH, JSON.stringify(bank, null, 2), 'utf8');
+      }
+      res.json({ ok: true, aiDescription, updatedAt });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to generate AI description.' });
+    }
+  });
+
+  // 1) Surgery: Stream remote URL directly to Google Drive (URL-to-Drive engine)
+  app.post('/api/surgery/stream-to-drive', express.json({ limit: '256kb' }), async (req, res) => {
+    const authHeader = String(req.headers.authorization || '');
+    const accessToken = authHeader.toLowerCase().startsWith('bearer ')
+      ? authHeader.slice('bearer '.length).trim()
+      : '';
+    if (!accessToken) {
+      res.status(401).json({ error: 'Google Drive authorization token is missing. Please connect Google Drive.' });
+      return;
+    }
+    const url = typeof req.body?.url === 'string' ? req.body.url.trim() : '';
+    if (!url) {
+      res.status(400).json({ error: 'A valid remote file URL is required.' });
+      return;
+    }
+    const fileName = typeof req.body?.fileName === 'string' ? req.body.fileName : undefined;
+    const folderPath =
+      typeof req.body?.folderPath === 'string' && req.body.folderPath.trim()
+        ? req.body.folderPath.trim()
+        : DEFAULT_RAW_DRIVE_PATH;
+
+    res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
+    res.flushHeaders?.();
+
+    const sendEv = (event: string, data: unknown) => {
+      if (!res.writableEnded) res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+    };
+    const abortCtrl = new AbortController();
+    const onClose = () => {
+      if (!res.writableEnded) abortCtrl.abort();
+    };
+    res.on('close', onClose);
+
+    try {
+      const result = await streamRemoteUrlToDrive({
+        url,
+        fileName,
+        folderPath,
+        accessToken,
+        signal: abortCtrl.signal,
+        onProgress: (p) => sendEv('progress', p),
+      });
+      sendEv('complete', result);
+    } catch (err) {
+      if (!(err instanceof Error && err.name === 'AbortError')) {
+        sendEv('error', {
+          message: err instanceof Error ? err.message : 'Stream transfer failed.',
+        });
+      }
+    } finally {
+      res.off('close', onClose);
+      if (!res.writableEnded) res.end();
+    }
+  });
+
+  // Helper: map ffprobe codec_name to lossless container extension
+  const codecToAudioExt = (codec: string): string => {
+    const c = (codec || '').toLowerCase();
+    if (c.includes('aac')) return '.m4a';
+    if (c.includes('mp3')) return '.mp3';
+    if (c.includes('opus')) return '.opus';
+    if (c.includes('vorbis')) return '.ogg';
+    if (c.includes('flac')) return '.flac';
+    if (c.includes('pcm')) return '.wav';
+    if (c.includes('ac3')) return '.ac3';
+    if (c.includes('eac3')) return '.eac3';
+    return '.mka';
+  };
+
+  // 2a) Surgery: Create video folder + extract audio via ffmpeg -c:a copy (zero re-encode)
+  app.post('/api/surgery/extract-audio-copy', upload.single('media'), async (req, res) => {
+    let downloadedVideoPath: string | null = null;
+    try {
+      await fsp.mkdir(SURGERY_WORK_DIR, { recursive: true });
+      let inputVideoPath = '';
+      let originalName = '';
+
+      if (req.file) {
+        inputVideoPath = req.file.path;
+        originalName = req.file.originalname || path.basename(req.file.path);
+      } else {
+        // Parse JSON manually since global 1mb json parser is bypassed for this route
+        const rawBody = await new Promise<string>((resolve) => {
+          let buf = '';
+          req.on('data', (chunk) => { buf += chunk; });
+          req.on('end', () => resolve(buf));
+        });
+        const body = rawBody ? (JSON.parse(rawBody) as { driveFileId?: string; driveFileName?: string }) : {};
+        const driveFileId = String(body.driveFileId || '').trim();
+        originalName = String(body.driveFileName || 'drive_video.mp4').trim();
+        const authHeader = String(req.headers.authorization || '');
+        const token = authHeader.toLowerCase().startsWith('bearer ')
+          ? authHeader.slice('bearer '.length).trim()
+          : '';
+        if (!driveFileId || !token) {
+          res.status(400).json({ error: 'Provide a local video file or Google Drive file ID + Bearer token.' });
+          return;
+        }
+        const safeStemTmp = path.basename(originalName, path.extname(originalName)).replace(/[^a-zA-Z0-9_-]+/g, '_') || 'video';
+        const folderPath = path.join(SURGERY_WORK_DIR, safeStemTmp);
+        await fsp.mkdir(folderPath, { recursive: true });
+        downloadedVideoPath = path.join(folderPath, path.basename(originalName).replace(/[^a-zA-Z0-9._-]+/g, '_'));
+        const driveRes = await fetch(
+          `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(driveFileId)}?alt=media&supportsAllDrives=true`,
+          { headers: { Authorization: `Bearer ${token}` } },
+        );
+        if (!driveRes.ok || !driveRes.body) {
+          throw new Error(`Could not download video from Drive (HTTP ${driveRes.status}).`);
+        }
+        const arrBuf = await driveRes.arrayBuffer();
+        await fsp.writeFile(downloadedVideoPath, Buffer.from(arrBuf));
+        inputVideoPath = downloadedVideoPath;
+      }
+
+      const stem = path.basename(originalName, path.extname(originalName)).replace(/[^a-zA-Z0-9_-]+/g, '_') || 'source';
+      const folderPath = path.join(SURGERY_WORK_DIR, stem);
+      await fsp.mkdir(folderPath, { recursive: true });
+
+      const codec = await new Promise<string>((resolve) => {
+        const p = spawn('ffprobe', [
+          '-v', 'error', '-select_streams', 'a:0',
+          '-show_entries', 'stream=codec_name',
+          '-of', 'default=noprint_wrappers=1:nokey=1',
+          inputVideoPath,
+        ]);
+        let out = '';
+        p.stdout.on('data', (d) => { out += d; });
+        p.on('close', () => resolve(out.trim() || 'aac'));
+        p.on('error', () => resolve('aac'));
+      });
+
+      const ext = codecToAudioExt(codec);
+      const audioName = `${stem}${ext}`;
+      const audioPath = path.join(folderPath, audioName);
+
+      await new Promise<void>((resolve, reject) => {
+        const p = spawn('ffmpeg', [
+          '-y', '-hide_banner', '-loglevel', 'error',
+          '-i', inputVideoPath,
+          '-vn', '-map', '0:a:0', '-c:a', 'copy',
+          audioPath,
+        ]);
+        let stderr = '';
+        p.stderr.on('data', (d) => { stderr += d; });
+        p.on('close', (code) => {
+          if (code === 0) resolve();
+          else reject(new Error(`ffmpeg -c:a copy failed (code ${code}): ${stderr.slice(0, 200)}`));
+        });
+        p.on('error', (err) => reject(err));
+      });
+
+      if (req.file) {
+        await fsp.unlink(req.file.path).catch(() => {});
+      }
+
+      res.json({ ok: true, audioPath, audioName, codec, folderPath });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Lossless audio extraction failed.' });
+    }
+  });
+
+  // 2a-list) Surgery: list already-extracted audio files in surgery_work/ so users can transcribe without re-downloading
+  app.get('/api/surgery/extracted', async (_req, res) => {
+    try {
+      await fsp.mkdir(SURGERY_WORK_DIR, { recursive: true });
+      const dirs = await fsp.readdir(SURGERY_WORK_DIR, { withFileTypes: true });
+      const items: Array<{
+        folderPath: string;
+        folderName: string;
+        audioPath: string;
+        audioName: string;
+        sizeBytes: number;
+        codec: string;
+        durationSec: number;
+        hasCheckpoint: boolean;
+        checkpointChunksDone: number;
+      }> = [];
+      const audioExts = new Set(['.m4a', '.mp3', '.aac', '.wav', '.ogg', '.opus', '.flac']);
+      const probeDurQuick = (fp: string): Promise<number> =>
+        new Promise((resolve) => {
+          const p = spawn('ffprobe', [
+            '-v', 'error', '-show_entries', 'format=duration',
+            '-of', 'default=noprint_wrappers=1:nokey=1', fp,
+          ]);
+          let out = '';
+          p.stdout.on('data', (d) => { out += d; });
+          p.on('close', () => resolve(Number.parseFloat(out.trim()) || 0));
+          p.on('error', () => resolve(0));
+        });
+      for (const d of dirs) {
+        if (!d.isDirectory()) continue;
+        const folderPath = path.join(SURGERY_WORK_DIR, d.name);
+        const entries = await fsp.readdir(folderPath, { withFileTypes: true });
+        for (const f of entries) {
+          if (!f.isFile()) continue;
+          const ext = path.extname(f.name).toLowerCase();
+          if (!audioExts.has(ext)) continue;
+          const audioPath = path.join(folderPath, f.name);
+          const stat = await fsp.stat(audioPath);
+          const durationSec = await probeDurQuick(audioPath);
+          const cpPath = audioPath.replace(/\.[^.]+$/, '') + '_tx_checkpoint.json';
+          let hasCheckpoint = false;
+          let checkpointChunksDone = 0;
+          if (fs.existsSync(cpPath)) {
+            try {
+              const cp = JSON.parse(await fsp.readFile(cpPath, 'utf8')) as { nextChunkIndex?: number };
+              hasCheckpoint = true;
+              checkpointChunksDone = Number(cp.nextChunkIndex) || 0;
+            } catch {
+              // ignore corrupt checkpoint
+            }
+          }
+          items.push({
+            folderPath,
+            folderName: d.name,
+            audioPath,
+            audioName: f.name,
+            sizeBytes: stat.size,
+            codec: ext.replace(/^\./, ''),
+            durationSec,
+            hasCheckpoint,
+            checkpointChunksDone,
+          });
+        }
+      }
+      res.json({ ok: true, items });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to list extracted audio.' });
+    }
+  });
+
+  // 2b) Surgery: Chunked SSE Gemini word-level transcription + FFmpeg silence detection -> Whisper-schema JSON
+  app.post('/api/surgery/transcribe', express.json({ limit: '2mb' }), async (req, res) => {
+    if (!process.env.GEMINI_API_KEY) {
+      res.status(500).json({ error: 'GEMINI_API_KEY is not configured on the server.' });
+      return;
+    }
+    const audioPath = String(req.body?.audioPath || '').trim();
+    const language = String(req.body?.language || 'fa').trim() || 'fa';
+    const silenceThreshold = Number.isFinite(Number(req.body?.silenceThreshold))
+      ? Number(req.body.silenceThreshold)
+      : -40;
+    const minSilenceLen = Math.max(10, Number(req.body?.minSilenceLen) || 30);
+    const requestedChunkSec = Number(req.body?.chunkSec);
+    // Default 600s (10 min) keeps API request count low (e.g. 27 min = 3 requests instead of 19)
+    const chunkSec = Number.isFinite(requestedChunkSec)
+      ? Math.max(60, Math.min(900, Math.round(requestedChunkSec)))
+      : 600;
+    const rawModel = String(req.body?.model || 'gemini-3.5-flash-lite').trim();
+    const allowedModels = new Set(['gemini-3.5-flash-lite', 'gemini-helium', 'gemini-3.5-transcribe']);
+    const selectedModel = allowedModels.has(rawModel) ? rawModel : 'gemini-3.5-flash-lite';
+    const shouldResume = req.body?.resume !== false;
+
+    if (!audioPath || !fs.existsSync(audioPath)) {
+      res.status(400).json({ error: 'Extracted audio file not found on server.' });
+      return;
+    }
+    // Restrict access strictly to our surgery work dir
+    const resolvedAudio = path.resolve(audioPath);
+    if (!resolvedAudio.startsWith(SURGERY_WORK_DIR)) {
+      res.status(403).json({ error: 'Invalid audio file path.' });
+      return;
+    }
+
+    // Stream SSE events so long recordings (20-90+ min) never hit HTTP proxy timeouts
+    res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
+    res.flushHeaders?.();
+
+    let clientClosed = false;
+    res.on('close', () => {
+      if (!res.writableEnded) clientClosed = true;
+    });
+
+    const sendEvent = (event: string, data: Record<string, unknown>) => {
+      if (clientClosed || res.writableEnded) return;
+      res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+    };
+
+    const heartbeat = setInterval(() => {
+      if (!clientClosed && !res.writableEnded) {
+        res.write(': keepalive\n\n');
+      }
+    }, 10_000);
+
+    const probeDuration = (filePath: string): Promise<number> =>
+      new Promise<number>((resolve) => {
+        const p = spawn('ffprobe', [
+          '-v', 'error', '-show_entries', 'format=duration',
+          '-of', 'default=noprint_wrappers=1:nokey=1', filePath,
+        ]);
+        let out = '';
+        p.stdout.on('data', (d) => { out += d; });
+        p.on('close', () => resolve(Number.parseFloat(out.trim()) || 0));
+        p.on('error', () => resolve(0));
+      });
+
+    const fmtClock = (sec: number): string => {
+      const s = Math.max(0, Math.floor(sec));
+      const m = Math.floor(s / 60);
+      const r = s % 60;
+      return `${m}:${String(r).padStart(2, '0')}`;
+    };
+
+    const tempChunkDir = path.join(path.dirname(resolvedAudio), `_tx_chunks_${Date.now().toString(36)}`);
+    try {
+      sendEvent('progress', { message: 'Probing audio duration & detecting silences…', percent: 3, wordsSoFar: 0 });
+      const totalDur = await probeDuration(resolvedAudio);
+
+      // Detect silence intervals via FFmpeg silencedetect (matching pydub detect_silence params)
+      const silenceStderr = await new Promise<string>((resolve) => {
+        const minSec = (minSilenceLen / 1000).toFixed(3);
+        const p = spawn('ffmpeg', [
+          '-hide_banner', '-i', resolvedAudio,
+          '-af', `silencedetect=noise=${silenceThreshold}dB:d=${minSec}`,
+          '-f', 'null', '-',
+        ]);
+        let errOut = '';
+        p.stderr.on('data', (d) => { errOut += d; });
+        p.on('close', () => resolve(errOut));
+        p.on('error', () => resolve(''));
+      });
+      const silenceIntervals = parseFfmpegSilenceDetect(silenceStderr, totalDur);
+
+      const ext = path.extname(resolvedAudio).toLowerCase() || '.m4a';
+      const mimeMap: Record<string, string> = {
+        '.m4a': 'audio/mp4',
+        '.mp3': 'audio/mpeg',
+        '.wav': 'audio/wav',
+        '.ogg': 'audio/ogg',
+        '.opus': 'audio/ogg',
+        '.flac': 'audio/flac',
+        '.aac': 'audio/mp4',
+      };
+
+      type ChunkSpec = { filePath: string; offsetSec: number; durationSec: number; mimeType: string };
+      const chunks: ChunkSpec[] = [];
+
+      if (totalDur <= chunkSec + 5) {
+        const stat = await fsp.stat(resolvedAudio);
+        if (stat.size <= 20 * 1024 * 1024) {
+          chunks.push({
+            filePath: resolvedAudio,
+            offsetSec: 0,
+            durationSec: totalDur,
+            mimeType: mimeMap[ext] || 'audio/mp4',
+          });
+        }
+      }
+
+      if (chunks.length === 0) {
+        await fsp.mkdir(tempChunkDir, { recursive: true });
+        sendEvent('progress', {
+          message: `Splitting ${fmtClock(totalDur)} audio into ${chunkSec}s lossless chunks…`,
+          percent: 6,
+          wordsSoFar: 0,
+        });
+
+        let chunkExt = ext === '.aac' ? '.m4a' : ext;
+        let splitPattern = path.join(tempChunkDir, `chunk_%03d${chunkExt}`);
+        let splitCode = await new Promise<number>((resolve) => {
+          const p = spawn('ffmpeg', [
+            '-hide_banner', '-loglevel', 'error', '-y',
+            '-i', resolvedAudio,
+            '-f', 'segment', '-segment_time', String(chunkSec),
+            '-reset_timestamps', '1',
+            '-c:a', 'copy',
+            splitPattern,
+          ]);
+          p.on('close', (c) => resolve(c ?? 1));
+          p.on('error', () => resolve(1));
+        });
+
+        let chunkFiles = (await fsp.readdir(tempChunkDir)).filter((f) => f.startsWith('chunk_')).sort();
+        if (splitCode !== 0 || chunkFiles.length === 0) {
+          // Fallback lightweight mono AAC chunks if container refuses -c:a copy segmenting
+          for (const oldFile of chunkFiles) {
+            await fsp.rm(path.join(tempChunkDir, oldFile), { force: true });
+          }
+          chunkExt = '.m4a';
+          splitPattern = path.join(tempChunkDir, `chunk_%03d${chunkExt}`);
+          splitCode = await new Promise<number>((resolve) => {
+            const p = spawn('ffmpeg', [
+              '-hide_banner', '-loglevel', 'error', '-y',
+              '-i', resolvedAudio,
+              '-f', 'segment', '-segment_time', String(chunkSec),
+              '-reset_timestamps', '1',
+              '-ac', '1', '-c:a', 'aac', '-b:a', '64k',
+              splitPattern,
+            ]);
+            p.on('close', (c) => resolve(c ?? 1));
+            p.on('error', () => resolve(1));
+          });
+          chunkFiles = (await fsp.readdir(tempChunkDir)).filter((f) => f.startsWith('chunk_')).sort();
+          if (splitCode !== 0 || chunkFiles.length === 0) {
+            throw new Error('Could not split long audio into chunks for Gemini transcription.');
+          }
+        }
+
+        let offset = 0;
+        for (const f of chunkFiles) {
+          const fp = path.join(tempChunkDir, f);
+          const d = await probeDuration(fp);
+          chunks.push({
+            filePath: fp,
+            offsetSec: offset,
+            durationSec: d > 0 ? d : chunkSec,
+            mimeType: mimeMap[chunkExt] || 'audio/mp4',
+          });
+          offset += d > 0 ? d : chunkSec;
+        }
+      }
+
+      const checkpointPath = resolvedAudio.replace(/\.[^.]+$/, '') + '_tx_checkpoint.json';
+      let allRawWords: Array<{ word: string; start: number; end: number }> = [];
+      let startChunkIndex = 0;
+
+      if (shouldResume && fs.existsSync(checkpointPath)) {
+        try {
+          const cp = JSON.parse(await fsp.readFile(checkpointPath, 'utf8')) as {
+            model?: string;
+            chunkSec?: number;
+            nextChunkIndex?: number;
+            rawWords?: Array<{ word: string; start: number; end: number }>;
+          };
+          if (
+            cp.model === selectedModel &&
+            cp.chunkSec === chunkSec &&
+            Number.isInteger(cp.nextChunkIndex) &&
+            (cp.nextChunkIndex as number) > 0 &&
+            (cp.nextChunkIndex as number) < chunks.length &&
+            Array.isArray(cp.rawWords)
+          ) {
+            allRawWords = cp.rawWords;
+            startChunkIndex = cp.nextChunkIndex as number;
+            sendEvent('progress', {
+              message: `Resuming from saved checkpoint at chunk ${startChunkIndex + 1}/${chunks.length} (${allRawWords.length} words saved)…`,
+              percent: 8 + Math.round((startChunkIndex / chunks.length) * 88),
+              chunkIndex: startChunkIndex + 1,
+              chunkCount: chunks.length,
+              wordsSoFar: allRawWords.length,
+            });
+          }
+        } catch {
+          // ignore unreadable checkpoint
+        }
+      }
+
+      const alignPlainTextToChunk = (
+        text: string,
+        offsetSec: number,
+        durationSec: number,
+      ): Array<{ word: string; start: number; end: number }> => {
+        const tokens = text
+          .replace(/\s+/g, ' ')
+          .trim()
+          .split(' ')
+          .filter(Boolean);
+        if (tokens.length === 0) return [];
+        const chunkEnd = offsetSec + durationSec;
+        const localSilences = silenceIntervals
+          .filter(([s, e]) => e > offsetSec && s < chunkEnd)
+          .map(([s, e]) => [Math.max(offsetSec, s), Math.min(chunkEnd, e)] as [number, number])
+          .sort((a, b) => a[0] - b[0]);
+        const speechWindows: Array<[number, number]> = [];
+        let cursor = offsetSec;
+        for (const [s, e] of localSilences) {
+          if (s - cursor > 0.08) speechWindows.push([cursor, s]);
+          cursor = Math.max(cursor, e);
+        }
+        if (chunkEnd - cursor > 0.08) speechWindows.push([cursor, chunkEnd]);
+        if (speechWindows.length === 0) speechWindows.push([offsetSec, chunkEnd]);
+        const totalSpeech = speechWindows.reduce((acc, [s, e]) => acc + (e - s), 0) || durationSec;
+        const mapSpeechPos = (pos: number): number => {
+          let rem = Math.max(0, Math.min(totalSpeech, pos));
+          for (const [s, e] of speechWindows) {
+            const len = e - s;
+            if (rem <= len) return s + rem;
+            rem -= len;
+          }
+          return chunkEnd;
+        };
+        const weights = tokens.map((w) => Math.max(1, w.length));
+        const totalWeight = weights.reduce((a, b) => a + b, 0) || 1;
+        let accWeight = 0;
+        return tokens.map((word, idx) => {
+          const st = mapSpeechPos((accWeight / totalWeight) * totalSpeech);
+          accWeight += weights[idx];
+          const en = Math.max(st + 0.04, mapSpeechPos((accWeight / totalWeight) * totalSpeech));
+          return {
+            word,
+            start: Number((st - offsetSec).toFixed(3)),
+            end: Number((en - offsetSec).toFixed(3)),
+          };
+        });
+      };
+
+      const isRateLimitError = (err: unknown): boolean => {
+        const msg = err instanceof Error ? err.message : String(err);
+        return /\b429\b|rate limit|resource_exhausted|quota/i.test(msg);
+      };
+
+      for (let i = startChunkIndex; i < chunks.length; i += 1) {
+        if (clientClosed) {
+          throw new Error('Transcription cancelled by client.');
+        }
+        const chunk = chunks[i];
+        const rangeLabel = `${fmtClock(chunk.offsetSec)}–${fmtClock(chunk.offsetSec + chunk.durationSec)}`;
+        const basePct = 8 + Math.round((i / chunks.length) * 88);
+        sendEvent('progress', {
+          message: `[${selectedModel}] Transcribing chunk ${i + 1}/${chunks.length} (${rangeLabel})…`,
+          percent: basePct,
+          chunkIndex: i + 1,
+          chunkCount: chunks.length,
+          wordsSoFar: allRawWords.length,
+        });
+
+        const chunkBuf = await fsp.readFile(chunk.filePath);
+        const transcribeChunkOnce = async (): Promise<Array<{ word: string; start: number; end: number }>> => {
+          if (selectedModel === 'gemini-3.5-transcribe') {
+            const interaction = await audioAi.interactions.create({
+              model: 'gemini-3.5-transcribe',
+              input: [
+                {
+                  type: 'audio',
+                  data: chunkBuf.toString('base64'),
+                  mime_type: chunk.mimeType as 'audio/mp4' | 'audio/mpeg' | 'audio/wav' | 'audio/ogg' | 'audio/flac',
+                },
+                {
+                  type: 'text',
+                  text: `Transcribe this audio verbatim in language="${language}". Preserve punctuation.`,
+                },
+              ],
+              store: false,
+            });
+            const plain = interaction.output_text?.trim() || '';
+            return alignPlainTextToChunk(plain, chunk.offsetSec, chunk.durationSec);
+          }
+
+          const interaction = await geminiAi.interactions.create({
+            model: selectedModel,
+            system_instruction:
+              'You are a precision word-level ASR engine replacing Whisper large-v3. Transcribe the speech accurately in the requested language and return exact word-level start/end timestamps in seconds RELATIVE TO THIS CLIP (starting at 0.0). Preserve punctuation marks on words. Return ONLY valid JSON matching the schema.',
+            generation_config: {
+              thinking_level: 'minimal',
+            },
+            input: [
+              {
+                type: 'audio',
+                data: chunkBuf.toString('base64'),
+                mime_type: chunk.mimeType as 'audio/mp4' | 'audio/mpeg' | 'audio/wav' | 'audio/ogg' | 'audio/flac',
+              },
+              {
+                type: 'text',
+                text: `Transcribe this audio clip in language="${language}" (clip length ~${chunk.durationSec.toFixed(2)}s). Output every spoken word in order with start and end seconds relative to 0.0.`,
+              },
+            ],
+            response_format: {
+              type: 'text',
+              mime_type: 'application/json',
+              schema: {
+                type: 'object',
+                properties: {
+                  words: {
+                    type: 'array',
+                    items: {
+                      type: 'object',
+                      properties: {
+                        word: { type: 'string' },
+                        start: { type: 'number' },
+                        end: { type: 'number' },
+                      },
+                      required: ['word', 'start', 'end'],
+                    },
+                  },
+                },
+                required: ['words'],
+              },
+            },
+            store: false,
+          });
+          const parsed = JSON.parse(extractInteractionJsonText(interaction)) as {
+            words?: Array<{ word: string; start: number; end: number }>;
+          };
+          return Array.isArray(parsed.words) ? parsed.words : [];
+        };
+
+        let chunkWords: Array<{ word: string; start: number; end: number }> = [];
+        try {
+          chunkWords = await transcribeChunkOnce();
+        } catch (firstErr) {
+          // Never retry 429 rate-limit errors — save progress and fail fast immediately
+          if (clientClosed || isRateLimitError(firstErr)) {
+            throw firstErr;
+          }
+          sendEvent('progress', {
+            message: `Retrying chunk ${i + 1}/${chunks.length} (${rangeLabel})…`,
+            percent: basePct,
+            chunkIndex: i + 1,
+            chunkCount: chunks.length,
+            wordsSoFar: allRawWords.length,
+          });
+          await new Promise((r) => setTimeout(r, 1500));
+          chunkWords = await transcribeChunkOnce();
+        }
+
+        for (const w of chunkWords) {
+          const text = String(w.word || '').trim();
+          if (!text) continue;
+          const relStart = Math.max(0, Math.min(chunk.durationSec, Number(w.start) || 0));
+          const relEnd = Math.max(relStart + 0.02, Math.min(chunk.durationSec + 0.1, Number(w.end) || relStart + 0.15));
+          allRawWords.push({
+            word: text,
+            start: Number((chunk.offsetSec + relStart).toFixed(3)),
+            end: Number((chunk.offsetSec + relEnd).toFixed(3)),
+          });
+        }
+
+        // Persist checkpoint after each completed chunk so a later 429 never loses work
+        if (chunks.length > 1 && i + 1 < chunks.length) {
+          await fsp.writeFile(
+            checkpointPath,
+            JSON.stringify({
+              model: selectedModel,
+              chunkSec,
+              nextChunkIndex: i + 1,
+              chunkCount: chunks.length,
+              rawWords: allRawWords,
+            }),
+            'utf8',
+          );
+        }
+      }
+
+      const transcription = buildTranscriptionJson({
+        audioPath: resolvedAudio,
+        rawWords: allRawWords,
+        silenceIntervals,
+      });
+
+      const jsonPath = resolvedAudio.replace(/\.[^.]+$/, '') + '_transcription.json';
+      await fsp.writeFile(jsonPath, JSON.stringify(transcription, null, 4), 'utf8');
+      await fsp.rm(checkpointPath, { force: true }).catch(() => undefined);
+      sendEvent('complete', {
+        ok: true,
+        transcription,
+        jsonPath,
+        chunkCount: chunks.length,
+        durationSec: totalDur,
+        model: selectedModel,
+      });
+    } catch (err) {
+      sendEvent('error', {
+        message: err instanceof Error ? err.message : 'Gemini transcription failed.',
+      });
+    } finally {
+      clearInterval(heartbeat);
+      await fsp.rm(tempChunkDir, { recursive: true, force: true }).catch(() => undefined);
+      if (!res.writableEnded) res.end();
+    }
+  });
+
+  // 2c) Surgery: Local CPU Whisper transcription (quantized ONNX via @huggingface/transformers — zero pip, zero GPU, zero API quota)
+  app.post('/api/surgery/transcribe-local', express.json({ limit: '2mb' }), async (req, res) => {
+    const audioPath = String(req.body?.audioPath || '').trim();
+    const language = String(req.body?.language || 'fa').trim().toLowerCase() || 'fa';
+    const silenceThreshold = Number.isFinite(Number(req.body?.silenceThreshold))
+      ? Number(req.body.silenceThreshold)
+      : -40;
+    const minSilenceLen = Math.max(10, Number(req.body?.minSilenceLen) || 30);
+    const requestedSize = String(req.body?.modelSize || 'small').trim().toLowerCase();
+
+    const MODEL_MAP: Record<string, { repo: string; label: string }> = {
+      tiny: { repo: 'onnx-community/whisper-tiny', label: 'Whisper tiny (~40 MB)' },
+      base: { repo: 'onnx-community/whisper-base', label: 'Whisper base (~75 MB)' },
+      small: { repo: 'onnx-community/whisper-small', label: 'Whisper small (~240 MB)' },
+      medium: { repo: 'onnx-community/whisper-medium', label: 'Whisper medium (~770 MB)' },
+      'large-v2': { repo: 'Xenova/whisper-large-v2', label: 'Whisper large-v2 (~1.5 GB)' },
+      'large-v3-turbo': { repo: 'onnx-community/whisper-large-v3-turbo', label: 'Whisper large-v3-turbo (~800 MB)' },
+    };
+    const chosen = MODEL_MAP[requestedSize] || MODEL_MAP.small;
+
+    // Map ISO 639-1 code to Whisper full language name when common
+    const LANG_MAP: Record<string, string> = {
+      fa: 'persian',
+      en: 'english',
+      ar: 'arabic',
+      tr: 'turkish',
+      de: 'german',
+      fr: 'french',
+      es: 'spanish',
+      ru: 'russian',
+      ur: 'urdu',
+      hi: 'hindi',
+    };
+    const whisperLang = LANG_MAP[language] || language;
+
+    if (!audioPath || !fs.existsSync(audioPath)) {
+      res.status(400).json({ error: 'Extracted audio file not found on server.' });
+      return;
+    }
+    const resolvedAudio = path.resolve(audioPath);
+    if (!resolvedAudio.startsWith(SURGERY_WORK_DIR)) {
+      res.status(403).json({ error: 'Invalid audio file path.' });
+      return;
+    }
+
+    res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
+    res.flushHeaders?.();
+
+    let clientClosed = false;
+    res.on('close', () => {
+      if (!res.writableEnded) clientClosed = true;
+    });
+
+    const sendEvent = (event: string, data: Record<string, unknown>) => {
+      if (clientClosed || res.writableEnded) return;
+      res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+    };
+
+    const heartbeat = setInterval(() => {
+      if (!clientClosed && !res.writableEnded) {
+        res.write(': keepalive\n\n');
+      }
+    }, 10_000);
+
+    const fmtClock = (sec: number): string => {
+      const s = Math.max(0, Math.floor(sec));
+      return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
+    };
+
+    try {
+      sendEvent('progress', {
+        message: `Loading ${chosen.label} locally on CPU (first run downloads model)…`,
+        percent: 4,
+      });
+
+      const { pipeline, env } = await import('@huggingface/transformers');
+      env.cacheDir = path.join(process.cwd(), '.cache', 'whisper');
+      env.allowLocalModels = true;
+
+      let lastPctReport = 0;
+      const onProgress = (info: { status?: string; file?: string; progress?: number }) => {
+        if (info?.status === 'progress' && typeof info.progress === 'number') {
+          const pct = Math.round(info.progress);
+          if (pct - lastPctReport >= 10 || pct === 100) {
+            lastPctReport = pct;
+            sendEvent('progress', {
+              message: `Downloading ${info.file || chosen.label} (${pct}%)…`,
+              percent: Math.min(25, 4 + Math.round(pct * 0.2)),
+            });
+          }
+        }
+      };
+
+      const transcriber = await pipeline('automatic-speech-recognition', chosen.repo, {
+        dtype: 'q8',
+        progress_callback: onProgress,
+      });
+
+      sendEvent('progress', {
+        message: 'Detecting silences & decoding 16 kHz mono PCM on server…',
+        percent: 26,
+      });
+
+      const totalDur = await new Promise<number>((resolve) => {
+        const p = spawn('ffprobe', [
+          '-v', 'error', '-show_entries', 'format=duration',
+          '-of', 'default=noprint_wrappers=1:nokey=1', resolvedAudio,
+        ]);
+        let out = '';
+        p.stdout.on('data', (d) => { out += d; });
+        p.on('close', () => resolve(Number.parseFloat(out.trim()) || 0));
+        p.on('error', () => resolve(0));
+      });
+
+      const silenceStderr = await new Promise<string>((resolve) => {
+        const minSec = (minSilenceLen / 1000).toFixed(3);
+        const p = spawn('ffmpeg', [
+          '-hide_banner', '-i', resolvedAudio,
+          '-af', `silencedetect=noise=${silenceThreshold}dB:d=${minSec}`,
+          '-f', 'null', '-',
+        ]);
+        let errOut = '';
+        p.stderr.on('data', (d) => { errOut += d; });
+        p.on('close', () => resolve(errOut));
+        p.on('error', () => resolve(''));
+      });
+      const silenceIntervals = parseFfmpegSilenceDetect(silenceStderr, totalDur);
+
+      const pcmBuf = await new Promise<Buffer>((resolve, reject) => {
+        const p = spawn('ffmpeg', [
+          '-hide_banner', '-loglevel', 'error',
+          '-i', resolvedAudio,
+          '-f', 'f32le', '-acodec', 'pcm_f32le',
+          '-ac', '1', '-ar', '16000',
+          'pipe:1',
+        ]);
+        const parts: Buffer[] = [];
+        let errOut = '';
+        p.stdout.on('data', (d: Buffer) => parts.push(d));
+        p.stderr.on('data', (d) => { errOut += d; });
+        p.on('close', (code) => {
+          if (code === 0) resolve(Buffer.concat(parts));
+          else reject(new Error(errOut.trim() || `FFmpeg PCM decode failed (exit ${code})`));
+        });
+        p.on('error', reject);
+      });
+
+      const sampleRate = 16000;
+      const sampleCount = Math.floor(pcmBuf.byteLength / 4);
+      const pcm = new Float32Array(
+        pcmBuf.buffer.slice(pcmBuf.byteOffset, pcmBuf.byteOffset + sampleCount * 4),
+      );
+
+      const windowSec = 30;
+      const windowSamples = windowSec * sampleRate;
+      const totalWindows = Math.max(1, Math.ceil(pcm.length / windowSamples));
+      const allRawWords: Array<{ word: string; start: number; end: number }> = [];
+
+      for (let i = 0; i < totalWindows; i += 1) {
+        if (clientClosed) {
+          throw new Error('Local Whisper transcription cancelled.');
+        }
+        const sIdx = i * windowSamples;
+        const eIdx = Math.min(pcm.length, sIdx + windowSamples);
+        const slice = pcm.subarray(sIdx, eIdx);
+        if (slice.length < 1600) continue;
+        const offsetSec = sIdx / sampleRate;
+        const winDur = slice.length / sampleRate;
+        const pct = 28 + Math.round((i / totalWindows) * 68);
+        sendEvent('progress', {
+          message: `[Local Whisper ${requestedSize}] ${i + 1}/${totalWindows} (${fmtClock(offsetSec)}–${fmtClock(offsetSec + winDur)}) · ${allRawWords.length} words`,
+          percent: pct,
+        });
+
+        const output = (await transcriber(slice, {
+          language: whisperLang,
+          task: 'transcribe',
+          return_timestamps: 'word',
+        })) as {
+          text?: string;
+          chunks?: Array<{ text?: string; timestamp?: [number | null, number | null] }>;
+        };
+
+        if (Array.isArray(output?.chunks) && output.chunks.length > 0) {
+          for (const ch of output.chunks) {
+            const word = String(ch.text || '').trim();
+            if (!word) continue;
+            const rs = Math.max(0, Number(ch.timestamp?.[0] ?? 0) || 0);
+            const re = Math.max(rs + 0.04, Number(ch.timestamp?.[1] ?? rs + 0.18) || rs + 0.18);
+            allRawWords.push({
+              word,
+              start: Number((offsetSec + Math.min(winDur, rs)).toFixed(3)),
+              end: Number((offsetSec + Math.min(winDur + 0.05, re)).toFixed(3)),
+            });
+          }
+        } else if (typeof output?.text === 'string' && output.text.trim()) {
+          const toks = output.text.trim().split(/\s+/).filter(Boolean);
+          const step = winDur / Math.max(1, toks.length);
+          toks.forEach((word, ti) => {
+            allRawWords.push({
+              word,
+              start: Number((offsetSec + ti * step).toFixed(3)),
+              end: Number((offsetSec + (ti + 1) * step).toFixed(3)),
+            });
+          });
+        }
+      }
+
+      const transcription = buildTranscriptionJson({
+        audioPath: resolvedAudio,
+        rawWords: allRawWords,
+        silenceIntervals,
+      });
+      const jsonPath = resolvedAudio.replace(/\.[^.]+$/, '') + '_transcription.json';
+      await fsp.writeFile(jsonPath, JSON.stringify(transcription, null, 4), 'utf8');
+
+      sendEvent('complete', {
+        ok: true,
+        transcription,
+        jsonPath,
+        chunkCount: totalWindows,
+        durationSec: totalDur,
+        model: `local-whisper-${requestedSize}`,
+      });
+    } catch (err) {
+      sendEvent('error', {
+        message: err instanceof Error ? err.message : 'Local Whisper transcription failed.',
+      });
+    } finally {
+      clearInterval(heartbeat);
+      if (!res.writableEnded) res.end();
+    }
+  });
+
+  const COMPREHENSION_STAGING_DIR = path.join(SURGERY_WORK_DIR, 'comprehension_staging');
+  const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+  const DRIVE_FILE_ID_PATTERN = /^[a-zA-Z0-9_-]{6,128}$/;
+
+  const extractTranscriptSummary = (rawText: string) => {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(rawText);
+    } catch {
+      throw new Error('Selected file is not valid JSON.');
+    }
+    let durationSec: number | null = null;
+    let wordCount = 0;
+    let phraseCount = 0;
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      const rec = parsed as Record<string, unknown>;
+      if (typeof rec.total_duration === 'number' && Number.isFinite(rec.total_duration)) {
+        durationSec = Math.round(rec.total_duration * 100) / 100;
+      }
+      if (Array.isArray(rec.words)) wordCount = rec.words.length;
+      if (Array.isArray(rec.phrases)) phraseCount = rec.phrases.length;
+      if (Array.isArray(rec.segments)) phraseCount = Math.max(phraseCount, rec.segments.length);
+      if (Array.isArray(rec.chunks)) phraseCount = Math.max(phraseCount, rec.chunks.length);
+    }
+    return { durationSec, wordCount, phraseCount };
+  };
+
+  const stageComprehensionJsonOnServer = async (rawText: string, fileName: string) => {
+    const trimmed = rawText.trim();
+    if (!trimmed) throw new Error('Transcription JSON is empty.');
+    const summary = extractTranscriptSummary(trimmed);
+    const compacted = compactTranscriptionJsonForComprehension(trimmed);
+    if (summary.phraseCount === 0) {
+      try {
+        const compParsed = JSON.parse(compacted.text) as Record<string, unknown>;
+        if (Array.isArray(compParsed.phrases)) summary.phraseCount = compParsed.phrases.length;
+      } catch {
+        // leave count as-is
+      }
+    }
+    await fsp.mkdir(COMPREHENSION_STAGING_DIR, { recursive: true });
+    const jsonRefId = crypto.randomUUID();
+    const stagedPath = path.resolve(COMPREHENSION_STAGING_DIR, `${jsonRefId}.json`);
+    if (!stagedPath.startsWith(COMPREHENSION_STAGING_DIR + path.sep)) {
+      throw new Error('Invalid staging path.');
+    }
+    const safeFileName = path.basename(fileName || 'transcription.json').replace(/[^a-zA-Z0-9._-]+/g, '_').slice(0, 120) || 'transcription.json';
+    const meta = {
+      jsonRefId,
+      fileName: safeFileName,
+      originalBytes: Buffer.byteLength(trimmed, 'utf8'),
+      compactedBytes: Buffer.byteLength(compacted.text, 'utf8'),
+      wasCompacted: compacted.wasCompacted,
+      stillExceedsLimit: compacted.stillExceedsLimit,
+      durationSec: summary.durationSec,
+      wordCount: summary.wordCount,
+      phraseCount: summary.phraseCount,
+      createdAt: new Date().toISOString(),
+    };
+    await fsp.writeFile(stagedPath, compacted.text, 'utf8');
+    await fsp.writeFile(
+      path.resolve(COMPREHENSION_STAGING_DIR, `${jsonRefId}.meta.json`),
+      JSON.stringify(meta, null, 2),
+      'utf8',
+    );
+    return meta;
+  };
+
+  const fetchDriveJsonTextServerSide = async (driveFileId: string, token: string): Promise<string> => {
+    if (!DRIVE_FILE_ID_PATTERN.test(driveFileId)) {
+      throw new Error('Invalid Google Drive file ID.');
+    }
+    if (!token) {
+      throw new Error('Google Drive authorization token is required.');
+    }
+    const driveRes = await fetch(
+      `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(driveFileId)}?alt=media&supportsAllDrives=true`,
+      { headers: { Authorization: `Bearer ${token}` } },
+    );
+    if (driveRes.status === 401) {
+      throw new Error('Google Drive session expired. Please reconnect Drive.');
+    }
+    if (!driveRes.ok) {
+      throw new Error(`Could not download JSON from Google Drive (HTTP ${driveRes.status}).`);
+    }
+    return await driveRes.text();
+  };
+
+  // 3a) Surgery: Server-side JSON ingest & compaction (keeps multi-MB JSON out of browser state)
+  app.post('/api/surgery/ingest-json', upload.single('file'), async (req, res) => {
+    let tempUploadedPath: string | null = null;
+    try {
+      if (req.file) {
+        tempUploadedPath = req.file.path;
+        const rawText = await fsp.readFile(tempUploadedPath, 'utf8');
+        const meta = await stageComprehensionJsonOnServer(
+          rawText,
+          req.file.originalname || path.basename(req.file.path),
+        );
+        res.json({ ok: true, ...meta });
+        return;
+      }
+
+      const rawBody = await new Promise<string>((resolve, reject) => {
+        let buf = '';
+        let total = 0;
+        const maxBodyBytes = 32 * 1024 * 1024;
+        req.on('data', (chunk) => {
+          total += chunk.length;
+          if (total > maxBodyBytes) {
+            reject(new Error('JSON payload exceeds 32 MB server limit.'));
+            req.destroy();
+            return;
+          }
+          buf += chunk;
+        });
+        req.on('end', () => resolve(buf));
+        req.on('error', reject);
+      });
+      const body = rawBody
+        ? (JSON.parse(rawBody) as {
+            driveFileId?: string;
+            fileName?: string;
+            existingJsonPath?: string;
+            rawJsonText?: string;
+          })
+        : {};
+
+      const driveFileId = String(body.driveFileId || '').trim();
+      const existingJsonPath = String(body.existingJsonPath || '').trim();
+      const rawJsonText = typeof body.rawJsonText === 'string' ? body.rawJsonText : '';
+      const fileName = String(body.fileName || 'transcription.json').trim();
+
+      if (driveFileId) {
+        const authHeader = String(req.headers.authorization || '');
+        const token = authHeader.toLowerCase().startsWith('bearer ')
+          ? authHeader.slice('bearer '.length).trim()
+          : '';
+        const text = await fetchDriveJsonTextServerSide(driveFileId, token);
+        const meta = await stageComprehensionJsonOnServer(text, fileName);
+        res.json({ ok: true, ...meta });
+        return;
+      }
+
+      if (existingJsonPath) {
+        const resolved = path.resolve(existingJsonPath);
+        const baseResolved = path.resolve(SURGERY_WORK_DIR);
+        if (!resolved.startsWith(baseResolved + path.sep)) {
+          res.status(400).json({ error: 'Invalid server transcription JSON path.' });
+          return;
+        }
+        const text = await fsp.readFile(resolved, 'utf8');
+        const meta = await stageComprehensionJsonOnServer(text, path.basename(resolved));
+        res.json({ ok: true, ...meta });
+        return;
+      }
+
+      if (rawJsonText.trim()) {
+        const meta = await stageComprehensionJsonOnServer(rawJsonText, fileName);
+        res.json({ ok: true, ...meta });
+        return;
+      }
+
+      res.status(400).json({
+        error: 'Provide a local JSON file, Google Drive file ID, server jsonPath, or pasted JSON.',
+      });
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Could not ingest transcription JSON on server.',
+      });
+    } finally {
+      if (tempUploadedPath) {
+        await fsp.rm(tempUploadedPath, { force: true }).catch(() => {});
+      }
+    }
+  });
+
+  // 3b) Surgery: Phase 1 — Deep topic comprehension -> scattered non-linear clips JSON
+  app.post('/api/surgery/comprehend', express.json({ limit: '8mb' }), async (req, res) => {
+    if (!process.env.GEMINI_API_KEY) {
+      res.status(500).json({ error: 'GEMINI_API_KEY is not configured on the server.' });
+      return;
+    }
+
+    const jsonRefId = String(req.body?.jsonRefId || '').trim();
+    const driveFileId = String(req.body?.driveFileId || '').trim();
+    const inlineRawJson = String(req.body?.transcriptionJsonText || '').trim();
+    const sourceVideo = String(req.body?.sourceVideo || 'source.mp4').trim();
+    const fps = Number(req.body?.fps) || 30;
+
+    let compactedText = '';
+    let originalBytes = 0;
+    let compactedBytes = 0;
+
+    try {
+      if (jsonRefId) {
+        if (!UUID_PATTERN.test(jsonRefId)) {
+          res.status(400).json({ error: 'Invalid transcription reference ID.' });
+          return;
+        }
+        const stagedPath = path.resolve(COMPREHENSION_STAGING_DIR, `${jsonRefId}.json`);
+        const metaPath = path.resolve(COMPREHENSION_STAGING_DIR, `${jsonRefId}.meta.json`);
+        if (!stagedPath.startsWith(COMPREHENSION_STAGING_DIR + path.sep)) {
+          res.status(400).json({ error: 'Invalid transcription reference path.' });
+          return;
+        }
+        compactedText = await fsp.readFile(stagedPath, 'utf8');
+        compactedBytes = Buffer.byteLength(compactedText, 'utf8');
+        originalBytes = compactedBytes;
+        try {
+          const metaRaw = await fsp.readFile(metaPath, 'utf8');
+          const metaObj = JSON.parse(metaRaw) as { originalBytes?: number };
+          if (typeof metaObj.originalBytes === 'number') originalBytes = metaObj.originalBytes;
+        } catch {
+          // optional meta file
+        }
+      } else if (driveFileId) {
+        const authHeader = String(req.headers.authorization || '');
+        const token = authHeader.toLowerCase().startsWith('bearer ')
+          ? authHeader.slice('bearer '.length).trim()
+          : '';
+        const fetched = await fetchDriveJsonTextServerSide(driveFileId, token);
+        const compacted = compactTranscriptionJsonForComprehension(fetched);
+        compactedText = compacted.text;
+        originalBytes = Buffer.byteLength(fetched, 'utf8');
+        compactedBytes = Buffer.byteLength(compacted.text, 'utf8');
+      } else if (inlineRawJson) {
+        const compacted = compactTranscriptionJsonForComprehension(inlineRawJson);
+        compactedText = compacted.text;
+        originalBytes = Buffer.byteLength(inlineRawJson, 'utf8');
+        compactedBytes = Buffer.byteLength(compacted.text, 'utf8');
+      } else {
+        res.status(400).json({ error: 'Stage a transcription JSON file first (Drive, local upload, or Step 2).' });
+        return;
+      }
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Could not load staged transcription JSON.',
+      });
+      return;
+    }
+
+    const wantsStream =
+      Boolean(req.body?.stream) ||
+      String(req.headers.accept || '').toLowerCase().includes('text/event-stream');
+
+    const runComprehension = async () => {
+      const dl = await readDeepLearningFile();
+      const interaction = await geminiAi.interactions.create({
+        model: 'gemini-helium',
+        system_instruction: [
+          'You are a senior documentary & long-form video editor auditing a speech transcription JSON.',
+          'Discover TRUE, rich, self-contained topics — NOT shallow hype clips.',
+          'CRITICAL: Related statements on the same topic may be SCATTERED across different timestamps (if the speaker went off-topic and returned later). Group scattered segments together in logical order under one topic.',
+          'Snap every segment start/end to clean pause/silence boundaries so there are zero mid-sentence cuts.',
+          'Perform entry_check (first line works cold) and exit_check (last line lands on a takeaway/resolution).',
+          'Keep text_preview concise (max 15 words) and notes concise so the full JSON finishes cleanly.',
+          dl.comprehensionGuidelines.length > 0
+            ? `LEARNED COMPREHENSION RULES (DeepLearning.json):\n- ${dl.comprehensionGuidelines.join('\n- ')}`
+            : '',
+          'Return ONLY valid JSON matching the schema.',
+        ].filter(Boolean).join('\n'),
+        input: `SOURCE_VIDEO: ${sourceVideo}\nFPS: ${fps}\nTRANSCRIPTION_JSON:\n${compactedText.slice(0, 120000)}`,
+        response_format: {
+          type: 'text',
+          mime_type: 'application/json',
+          schema: {
+            type: 'object',
+            properties: {
+              source_video: { type: 'string' },
+              fps: { type: 'number' },
+              recommended_order: { type: 'array', items: { type: 'string' } },
+              notes: { type: 'string' },
+              topics: {
+                type: 'array',
+                items: {
+                  type: 'object',
+                  properties: {
+                    folder_name: { type: 'string' },
+                    title_en: { type: 'string' },
+                    title_fa: { type: 'string' },
+                    thesis_one_line: { type: 'string' },
+                    entry_check: { type: 'string' },
+                    exit_check: { type: 'string' },
+                    segments: {
+                      type: 'array',
+                      items: {
+                        type: 'object',
+                        properties: {
+                          seg_id: { type: 'string' },
+                          start: { type: 'number' },
+                          end: { type: 'number' },
+                          role: { type: 'string', enum: ['setup', 'core', 'payoff', 'callback'] },
+                          include_in_merge: { type: 'boolean' },
+                          text_preview: { type: 'string' },
+                        },
+                        required: ['seg_id', 'start', 'end', 'role', 'include_in_merge'],
+                      },
+                    },
+                  },
+                  required: ['folder_name', 'title_en', 'thesis_one_line', 'segments'],
+                },
+              },
+            },
+            required: ['source_video', 'topics'],
+          },
+        },
+        generation_config: {
+          thinking_level: 'low',
+        },
+        store: false,
+      });
+      const jsonText = extractInteractionJsonText(interaction);
+      if (!jsonText) {
+        throw new Error('Gemini returned an empty comprehension response. Please retry.');
+      }
+      let plan: unknown;
+      try {
+        plan = JSON.parse(jsonText);
+      } catch {
+        throw new Error('Gemini returned malformed topic JSON. Please try again.');
+      }
+      await fsp.mkdir(COMPREHENSION_STAGING_DIR, { recursive: true });
+      const planId = crypto.randomUUID();
+      const planPath = path.resolve(COMPREHENSION_STAGING_DIR, `plan_${planId}.json`);
+      if (planPath.startsWith(COMPREHENSION_STAGING_DIR + path.sep)) {
+        await fsp.writeFile(planPath, JSON.stringify(plan, null, 2), 'utf8').catch(() => {});
+      }
+      return { plan, planId };
+    };
+
+    if (!wantsStream) {
+      try {
+        const { plan, planId } = await runComprehension();
+        res.json({ ok: true, plan, planId, originalBytes, compactedBytes });
+      } catch (err) {
+        res.status(500).json({ error: err instanceof Error ? err.message : 'Comprehension failed.' });
+      }
+      return;
+    }
+
+    res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
+    res.flushHeaders?.();
+
+    let clientClosed = false;
+    res.on('close', () => {
+      if (!res.writableEnded) clientClosed = true;
+    });
+
+    const sendEvent = (event: string, data: Record<string, unknown>) => {
+      if (clientClosed || res.writableEnded) return;
+      res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+    };
+
+    const kb = Math.max(1, Math.round(compactedBytes / 1000));
+    const startedAt = Date.now();
+    sendEvent('progress', {
+      message: `Analyzing ${kb} KB transcript on server with Gemini Helium…`,
+      elapsedSec: 0,
+    });
+
+    const heartbeat = setInterval(() => {
+      if (clientClosed || res.writableEnded) return;
+      const elapsedSec = Math.round((Date.now() - startedAt) / 1000);
+      res.write(': keepalive\n\n');
+      sendEvent('progress', {
+        message: `Analyzing ${kb} KB transcript on server with Gemini Helium… (${elapsedSec}s)`,
+        elapsedSec,
+      });
+    }, 8_000);
+
+    try {
+      const { plan, planId } = await runComprehension();
+      sendEvent('complete', { ok: true, plan, planId, originalBytes, compactedBytes });
+    } catch (err) {
+      sendEvent('error', {
+        message: err instanceof Error ? err.message : 'Comprehension failed.',
+      });
+    } finally {
+      clearInterval(heartbeat);
+      if (!res.writableEnded) res.end();
+    }
+  });
+
+  // 3c) Surgery: Phase 2 — Run lossless FFmpeg trim & merge directly inside the app server
+  const TRIM_RUNS_DIR = path.join(SURGERY_WORK_DIR, 'trim_runs');
+
+  const runFfmpegArgv = (args: string[]): Promise<void> =>
+    new Promise((resolve, reject) => {
+      const p = spawn('ffmpeg', args);
+      let stderr = '';
+      p.stderr.on('data', (d) => {
+        stderr += String(d);
+        if (stderr.length > 8000) stderr = stderr.slice(-8000);
+      });
+      p.on('error', reject);
+      p.on('close', (code) => {
+        if (code === 0) resolve();
+        else reject(new Error(stderr.trim() || `FFmpeg exited with code ${code}`));
+      });
+    });
+
+  app.post('/api/surgery/run-trim-merge', upload.single('media'), async (req, res) => {
+    let tempUploadedVideo: string | null = null;
+    let downloadedDriveVideo: string | null = null;
+
+    res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
+    res.flushHeaders?.();
+
+    let clientClosed = false;
+    res.on('close', () => {
+      if (!res.writableEnded) clientClosed = true;
+    });
+    const sendEvent = (event: string, data: Record<string, unknown>) => {
+      if (clientClosed || res.writableEnded) return;
+      res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+    };
+    const heartbeat = setInterval(() => {
+      if (!clientClosed && !res.writableEnded) res.write(': keepalive\n\n');
+    }, 8_000);
+
+    try {
+      await fsp.mkdir(TRIM_RUNS_DIR, { recursive: true });
+      let sourceVideoPath = '';
+      let sourceName = 'source.mp4';
+      let plan: {
+        source_video?: string;
+        topics?: Array<{
+          folder_name?: string;
+          title_en?: string;
+          segments?: Array<{
+            seg_id?: string;
+            start?: number;
+            end?: number;
+            role?: string;
+            include_in_merge?: boolean;
+          }>;
+        }>;
+      } = {};
+      let tryCopyMergeFirst = true;
+      let preset = 'veryslow';
+      let crf = 20;
+
+      if (req.file) {
+        tempUploadedVideo = req.file.path;
+        sourceVideoPath = req.file.path;
+        sourceName = req.file.originalname || path.basename(req.file.path);
+        const rawPlan = String(req.body?.planJson || '{}');
+        plan = JSON.parse(rawPlan);
+        tryCopyMergeFirst = String(req.body?.tryStreamCopyMergeFirst ?? 'true') !== 'false';
+        preset = String(req.body?.preset || 'veryslow').trim() || 'veryslow';
+        crf = Math.max(14, Math.min(35, Number(req.body?.crf) || 20));
+      } else {
+        const rawBody = await new Promise<string>((resolve, reject) => {
+          let buf = '';
+          let total = 0;
+          req.on('data', (chunk) => {
+            total += chunk.length;
+            if (total > 8 * 1024 * 1024) {
+              reject(new Error('Request body too large.'));
+              req.destroy();
+              return;
+            }
+            buf += chunk;
+          });
+          req.on('end', () => resolve(buf));
+          req.on('error', reject);
+        });
+        const body = rawBody
+          ? (JSON.parse(rawBody) as {
+              driveFileId?: string;
+              driveFileName?: string;
+              plan?: typeof plan;
+              tryStreamCopyMergeFirst?: boolean;
+              preset?: string;
+              crf?: number;
+            })
+          : {};
+        plan = body.plan || {};
+        tryCopyMergeFirst = body.tryStreamCopyMergeFirst !== false;
+        preset = String(body.preset || 'veryslow').trim() || 'veryslow';
+        crf = Math.max(14, Math.min(35, Number(body.crf) || 20));
+
+        const driveFileId = String(body.driveFileId || '').trim();
+        sourceName = String(body.driveFileName || plan.source_video || 'source.mp4').trim();
+        if (!driveFileId || !DRIVE_FILE_ID_PATTERN.test(driveFileId)) {
+          throw new Error('Choose a local video file or a valid Google Drive video first.');
+        }
+        const authHeader = String(req.headers.authorization || '');
+        const token = authHeader.toLowerCase().startsWith('bearer ')
+          ? authHeader.slice('bearer '.length).trim()
+          : '';
+        if (!token) {
+          throw new Error('Google Drive authorization token is required to download the source video.');
+        }
+        sendEvent('progress', { message: `Downloading "${sourceName}" from Google Drive to server…`, percent: 5 });
+        const driveRes = await fetch(
+          `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(driveFileId)}?alt=media&supportsAllDrives=true`,
+          { headers: { Authorization: `Bearer ${token}` } },
+        );
+        if (driveRes.status === 401) throw new Error('Google Drive session expired. Please reconnect Drive.');
+        if (!driveRes.ok || !driveRes.body) {
+          throw new Error(`Could not download source video from Drive (HTTP ${driveRes.status}).`);
+        }
+        const ext = path.extname(sourceName).replace(/[^a-zA-Z0-9.]/g, '') || '.mp4';
+        downloadedDriveVideo = path.join(TRIM_RUNS_DIR, `_src_${crypto.randomUUID()}${ext}`);
+        const outStream = fs.createWriteStream(downloadedDriveVideo);
+        const reader = driveRes.body.getReader();
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (!outStream.write(value)) {
+            await new Promise<void>((r) => outStream.once('drain', r));
+          }
+        }
+        await new Promise<void>((r, rej) => {
+          outStream.end(() => r());
+          outStream.on('error', rej);
+        });
+        sourceVideoPath = downloadedDriveVideo;
+      }
+
+      const topics = Array.isArray(plan.topics) ? plan.topics : [];
+      if (topics.length === 0) {
+        throw new Error('No topics found in plan.');
+      }
+
+      const safeStem = path.basename(sourceName, path.extname(sourceName)).replace(/[^a-zA-Z0-9_-]+/g, '_').slice(0, 80) || 'source';
+      const runId = `${safeStem}_${Date.now()}`;
+      const baseDir = path.resolve(TRIM_RUNS_DIR, runId);
+      if (!baseDir.startsWith(path.resolve(TRIM_RUNS_DIR) + path.sep)) {
+        throw new Error('Invalid output folder.');
+      }
+      await fsp.mkdir(baseDir, { recursive: true });
+      await fsp.writeFile(path.join(baseDir, 'comprehension_plan.json'), JSON.stringify(plan, null, 2), 'utf8');
+
+      const ALLOWED_PRESETS = new Set(['ultrafast', 'superfast', 'veryfast', 'faster', 'fast', 'medium', 'slow', 'slower', 'veryslow']);
+      const safePreset = ALLOWED_PRESETS.has(preset) ? preset : 'veryslow';
+
+      const totalOps = Math.max(
+        1,
+        topics.reduce((acc, tp) => {
+          const segs = (tp.segments || []).filter((s) => s.include_in_merge !== false);
+          return acc + segs.length + (segs.length > 1 ? 1 : 0);
+        }, 0),
+      );
+      let doneOps = 0;
+
+      const outputs: Array<{
+        folderName: string;
+        titleEn: string;
+        finalFileName: string;
+        finalRelPath: string;
+        finalSizeBytes: number;
+        mergeMode: 'single-copy' | 'copy-merge' | 'encode-video-audio-copy';
+        parts: Array<{ fileName: string; relPath: string; sizeBytes: number }>;
+      }> = [];
+
+      for (let idx = 0; idx < topics.length; idx++) {
+        const topic = topics[idx];
+        const prefix = String(idx + 1).padStart(2, '0');
+        let folderName = String(topic.folder_name || `${prefix}_topic`)
+          .trim()
+          .replace(/[\\/:*?"<>|]+/g, '_')
+          .replace(/^[ .]+|[ .]+$/g, '') || `${prefix}_topic`;
+        if (!/^\d{2}_/.test(folderName)) {
+          folderName = `${prefix}_${folderName}`;
+        }
+        const topicDir = path.join(baseDir, folderName);
+        await fsp.mkdir(topicDir, { recursive: true });
+
+        const segs = (topic.segments || []).filter((s) => s.include_in_merge !== false);
+        if (segs.length === 0) continue;
+
+        const finalFileName = `${folderName}.mp4`;
+        const finalPath = path.join(topicDir, finalFileName);
+        const partsMeta: Array<{ fileName: string; relPath: string; sizeBytes: number }> = [];
+        let mergeMode: 'single-copy' | 'copy-merge' | 'encode-video-audio-copy' = 'single-copy';
+
+        if (segs.length === 1) {
+          const s = segs[0];
+          const start = Math.max(0, Number(s.start) || 0);
+          const dur = Math.max(0.2, (Number(s.end) || start + 0.2) - start);
+          sendEvent('progress', {
+            message: `[TRIM -c copy] ${finalFileName} (${start.toFixed(1)}s, ${dur.toFixed(1)}s)`,
+            percent: Math.round((doneOps / totalOps) * 100),
+          });
+          await runFfmpegArgv([
+            '-y', '-hide_banner', '-loglevel', 'error',
+            '-ss', start.toFixed(3), '-i', sourceVideoPath, '-t', dur.toFixed(3),
+            '-c', 'copy', '-avoid_negative_ts', 'make_zero', '-movflags', '+faststart', finalPath,
+          ]);
+          doneOps += 1;
+        } else {
+          const partsDir = path.join(topicDir, 'Parts');
+          await fsp.mkdir(partsDir, { recursive: true });
+          const partPaths: string[] = [];
+
+          for (let pIdx = 0; pIdx < segs.length; pIdx++) {
+            const s = segs[pIdx];
+            const start = Math.max(0, Number(s.start) || 0);
+            const dur = Math.max(0.2, (Number(s.end) || start + 0.2) - start);
+            const segId = String(s.seg_id || `SEG_${String(pIdx + 1).padStart(3, '0')}`)
+              .replace(/[^a-zA-Z0-9_-]+/g, '_')
+              .replace(/^_+|_+$/g, '') || `SEG_${String(pIdx + 1).padStart(3, '0')}`;
+            const partName = `${folderName}_${String(pIdx + 1).padStart(2, '0')}_${segId}_${start.toFixed(2)}-${(start + dur).toFixed(2)}.mp4`;
+            const partPath = path.join(partsDir, partName);
+            sendEvent('progress', {
+              message: `[TRIM -c copy] ${partName}`,
+              percent: Math.round((doneOps / totalOps) * 100),
+            });
+            await runFfmpegArgv([
+              '-y', '-hide_banner', '-loglevel', 'error',
+              '-ss', start.toFixed(3), '-i', sourceVideoPath, '-t', dur.toFixed(3),
+              '-c', 'copy', '-avoid_negative_ts', 'make_zero', '-movflags', '+faststart', partPath,
+            ]);
+            const st = await fsp.stat(partPath);
+            partPaths.push(partPath);
+            partsMeta.push({
+              fileName: partName,
+              relPath: path.posix.join(runId, folderName, 'Parts', partName),
+              sizeBytes: st.size,
+            });
+            doneOps += 1;
+          }
+
+          const concatListPath = path.join(partsDir, 'concat_parts.txt');
+          const concatBody = partPaths
+            .map((p) => `file '${p.replace(/\\/g, '/').replace(/'/g, "'\\''")}'`)
+            .join('\n') + '\n';
+          await fsp.writeFile(concatListPath, concatBody, 'utf8');
+
+          let copiedMerge = false;
+          if (tryCopyMergeFirst) {
+            sendEvent('progress', {
+              message: `[COPY-MERGE] ${finalFileName}`,
+              percent: Math.round((doneOps / totalOps) * 100),
+            });
+            try {
+              await runFfmpegArgv([
+                '-y', '-hide_banner', '-loglevel', 'error',
+                '-f', 'concat', '-safe', '0', '-i', concatListPath,
+                '-c', 'copy', '-movflags', '+faststart', finalPath,
+              ]);
+              copiedMerge = true;
+              mergeMode = 'copy-merge';
+            } catch {
+              copiedMerge = false;
+            }
+          }
+          if (!copiedMerge) {
+            sendEvent('progress', {
+              message: `[ENCODE MERGE, audio=copy] ${finalFileName}`,
+              percent: Math.round((doneOps / totalOps) * 100),
+            });
+            await runFfmpegArgv([
+              '-y', '-hide_banner', '-loglevel', 'error',
+              '-f', 'concat', '-safe', '0', '-i', concatListPath,
+              '-c:v', 'libx264', '-crf', String(crf), '-preset', safePreset,
+              '-c:a', 'copy', '-movflags', '+faststart', finalPath,
+            ]);
+            mergeMode = 'encode-video-audio-copy';
+          }
+          doneOps += 1;
+        }
+
+        const fStat = await fsp.stat(finalPath);
+        outputs.push({
+          folderName,
+          titleEn: String(topic.title_en || folderName),
+          finalFileName,
+          finalRelPath: path.posix.join(runId, folderName, finalFileName),
+          finalSizeBytes: fStat.size,
+          mergeMode,
+          parts: partsMeta,
+        });
+      }
+
+      sendEvent('complete', {
+        ok: true,
+        runId,
+        outputDir: baseDir,
+        outputs,
+        planRelPath: path.posix.join(runId, 'comprehension_plan.json'),
+      });
+    } catch (err) {
+      sendEvent('error', {
+        message: err instanceof Error ? err.message : 'Server trim/merge failed.',
+      });
+    } finally {
+      clearInterval(heartbeat);
+      if (tempUploadedVideo) await fsp.rm(tempUploadedVideo, { force: true }).catch(() => {});
+      if (downloadedDriveVideo) await fsp.rm(downloadedDriveVideo, { force: true }).catch(() => {});
+      if (!res.writableEnded) res.end();
+    }
+  });
+
+  app.get('/api/surgery/download-trim-output', (req, res) => {
+    const rel = String(req.query?.path || '').trim();
+    if (!rel) {
+      res.status(400).json({ error: 'Missing file path.' });
+      return;
+    }
+    const baseResolved = path.resolve(TRIM_RUNS_DIR);
+    const resolved = path.resolve(baseResolved, rel);
+    if (!resolved.startsWith(baseResolved + path.sep) || !fs.existsSync(resolved)) {
+      res.status(404).json({ error: 'File not found.' });
+      return;
+    }
+    res.download(resolved, path.basename(resolved));
+  });
+
+  // 4) Surgery: Records.json & DeepLearning.json
+  app.get('/api/surgery/learning', async (_req, res) => {
+    const [records, deepLearning] = await Promise.all([
+      readRecordsFile(),
+      readDeepLearningFile(),
+    ]);
+    res.json({ ok: true, records, deepLearning });
+  });
+
+  app.post('/api/surgery/feedback', express.json({ limit: '4mb' }), async (req, res) => {
+    try {
+      const category = String(req.body?.category || 'general') as SurgeryRecordEntry['category'];
+      const rating = (req.body?.rating === 'bad' || req.body?.rating === 'mixed'
+        ? req.body.rating
+        : 'good') as SurgeryRecordEntry['rating'];
+      const feedback = String(req.body?.feedback || '').trim();
+      const oneGoSnippet = typeof req.body?.oneGoSnippet === 'string' ? req.body.oneGoSnippet : '';
+      if (!feedback) {
+        res.status(400).json({ error: 'Feedback text is required.' });
+        return;
+      }
+      const extractedParams = oneGoSnippet ? parseOneGoSnippetSummary(oneGoSnippet) : {};
+      const entry: SurgeryRecordEntry = {
+        id: `rec_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+        createdAt: new Date().toISOString(),
+        category,
+        rating,
+        feedback,
+        extractedParams,
+        snippetPreview: oneGoSnippet ? oneGoSnippet.slice(0, 240) : undefined,
+      };
+      const records = [entry, ...(await readRecordsFile())].slice(0, 500);
+      await fsp.mkdir(STYLES_DIR, { recursive: true });
+      await fsp.writeFile(SURGERY_RECORDS_PATH, JSON.stringify(records, null, 2), 'utf8');
+
+      const prevDl = await readDeepLearningFile();
+      const deepLearning = await synthesizeDeepLearningWithGemini(records, prevDl);
+      res.json({ ok: true, record: entry, records, deepLearning });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to save feedback and evolve DeepLearning.json.' });
+    }
+  });
+
+  app.post('/api/surgery/resynthesize', express.json({ limit: '1mb' }), async (_req, res) => {
+    try {
+      const records = await readRecordsFile();
+      const prevDl = await readDeepLearningFile();
+      const deepLearning = await synthesizeDeepLearningWithGemini(records, prevDl);
+      res.json({ ok: true, deepLearning });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to re-synthesize DeepLearning.json.' });
     }
   });
 
@@ -2896,6 +4831,7 @@ async function startServer() {
 
       const rawLang = typeof req.body?.language === 'string' ? req.body.language.trim() : '';
       const safeLang = rawLang.replace(/[^a-zA-Z0-9\s\-()]/g, '').slice(0, 40);
+      const maxWordsPerLine = clampMaxWordsPerLine(req.body?.maxWordsPerLine, 4);
 
       // Probe source duration for timestamp clamping
       let durationSec: number | undefined;
@@ -2950,13 +4886,15 @@ async function startServer() {
       const promptText =
         `Transcribe all spoken dialogue in this audio into subtitle segments with accurate start_sec and end_sec timestamps in seconds.` +
         `${durationNote}${langNote} ` +
-        `Break lines into short readable subtitle cues (roughly 2 to 6 seconds each, natural phrase breaks). ` +
+        `STRICT RULE: Keep AT MOST ${maxWordsPerLine} word${maxWordsPerLine === 1 ? '' : 's'} per subtitle segment/line (1 to ${maxWordsPerLine} words max). ` +
+        `TIMING RULE: Preserve exact audio-matched timestamps for every short cue — fewer words in a line means a SOONER end_sec that ends right when those exact words finish being spoken (never stretch a short cue across extra words or silence). ` +
+        `Prefer natural phrase pauses where possible without ever exceeding ${maxWordsPerLine} words. ` +
         `Skip pure silence or instrumental music with no speech. If there is no speech at all, return [].`;
 
       const interaction = await geminiAi.interactions.create({
         model: 'gemini-helium',
         system_instruction:
-          'You are a precise audio subtitle transcriber. Return ONLY a JSON array of subtitle segments with accurate monotonic numeric timestamps start_sec and end_sec (in seconds) and verbatim text. Never hallucinate words during silence.',
+          `You are a precise audio subtitle transcriber. Return ONLY a JSON array of subtitle segments with accurate monotonic numeric timestamps start_sec and end_sec (in seconds) and verbatim text. Strictly limit EVERY segment text to at most ${maxWordsPerLine} words and end each segment at the exact moment those words finish being spoken. Never hallucinate words during silence.`,
         input: [
           {
             type: 'audio',
@@ -2991,7 +4929,7 @@ async function startServer() {
       });
 
       const rawOutput = interaction.output_text ?? '[]';
-      const normalized = normalizeGeminiSegmentsToSrt(rawOutput, durationSec);
+      const normalized = normalizeGeminiSegmentsToSrt(rawOutput, durationSec, maxWordsPerLine);
 
       // Save both SRT and JSON outputs into temp_audio/ for reuse / inspection
       const srtTarget = path.resolve(EXTRACTED_DIR, 'gemini_transcript.srt');
@@ -3008,6 +4946,7 @@ async function startServer() {
               model: 'gemini-helium',
               durationSec: durationSec ?? null,
               language: safeLang || 'auto',
+              maxWordsPerLine,
               srt: normalized.srtText,
               segments: normalized.cues.map((c, idx) => ({
                 id: idx,
@@ -3028,6 +4967,7 @@ async function startServer() {
         model: 'gemini-helium',
         sourceName: sourceLabel || 'media',
         durationSec: durationSec ?? null,
+        maxWordsPerLine,
         cueCount: normalized.cueCount,
         srtText: normalized.srtText,
         savedSrtPath: normalized.srtText ? 'temp_audio/gemini_transcript.srt' : null,
@@ -3119,6 +5059,434 @@ async function startServer() {
         },
       ],
     });
+  });
+
+  // ── Playable Free/Instrumental Background Music Search & Proxy ──
+  const MUSIC_AUDIO_EXTS = new Set(['.mp3', '.wav', '.m4a', '.ogg', '.flac', '.aac', '.opus']);
+  const AUDIO_MIME_BY_EXT: Record<string, string> = {
+    '.mp3': 'audio/mpeg',
+    '.wav': 'audio/wav',
+    '.m4a': 'audio/mp4',
+    '.ogg': 'audio/ogg',
+    '.flac': 'audio/flac',
+    '.aac': 'audio/aac',
+    '.opus': 'audio/ogg',
+  };
+
+  app.get('/api/audio-proxy', async (req, res) => {
+    try {
+      const rawUrl = typeof req.query.url === 'string' ? req.query.url.trim() : '';
+      if (!rawUrl) {
+        res.status(400).json({ error: 'Missing url parameter.' });
+        return;
+      }
+      await assertSafeExternalUrl(rawUrl);
+      const upstream = await fetchExternalWithSafeRedirects(rawUrl);
+      if (!upstream.ok) {
+        res.status(upstream.status >= 400 && upstream.status < 600 ? upstream.status : 502).json({
+          error: `Upstream audio returned HTTP ${upstream.status}.`,
+        });
+        return;
+      }
+      const ct = (upstream.headers.get('content-type') || '').toLowerCase();
+      const urlPath = (() => {
+        try {
+          return new URL(rawUrl).pathname.toLowerCase();
+        } catch {
+          return '';
+        }
+      })();
+      const ext = path.extname(urlPath);
+      const looksAudio =
+        ct.startsWith('audio/') ||
+        ct === 'application/ogg' ||
+        ct === 'application/octet-stream' ||
+        MUSIC_AUDIO_EXTS.has(ext);
+      if (!looksAudio) {
+        res.status(415).json({ error: 'Remote URL does not appear to be an audio stream.' });
+        return;
+      }
+      const maxProxyBytes = 60 * 1024 * 1024;
+      const cl = Number(upstream.headers.get('content-length') || 0);
+      if (cl > maxProxyBytes) {
+        res.status(413).json({ error: 'Audio file exceeds 60 MB proxy limit.' });
+        return;
+      }
+      const outMime = ct.startsWith('audio/') ? ct : AUDIO_MIME_BY_EXT[ext] || 'audio/mpeg';
+      res.setHeader('Content-Type', outMime);
+      res.setHeader('Accept-Ranges', 'bytes');
+      res.setHeader('Cache-Control', 'public, max-age=1800');
+      const buf = Buffer.from(await upstream.arrayBuffer());
+      if (buf.byteLength > maxProxyBytes) {
+        res.status(413).json({ error: 'Audio file exceeds 60 MB proxy limit.' });
+        return;
+      }
+      const rangeHeader = typeof req.headers.range === 'string' ? req.headers.range : '';
+      if (rangeHeader.startsWith('bytes=')) {
+        const parts = rangeHeader.replace('bytes=', '').split('-');
+        const start = Math.max(0, parseInt(parts[0] || '0', 10) || 0);
+        const end = parts[1] ? Math.min(buf.byteLength - 1, parseInt(parts[1], 10) || buf.byteLength - 1) : buf.byteLength - 1;
+        if (start <= end && start < buf.byteLength) {
+          res.status(206);
+          res.setHeader('Content-Range', `bytes ${start}-${end}/${buf.byteLength}`);
+          res.setHeader('Content-Length', String(end - start + 1));
+          res.send(buf.subarray(start, end + 1));
+          return;
+        }
+      }
+      res.setHeader('Content-Length', String(buf.byteLength));
+      res.send(buf);
+    } catch (err) {
+      res.status(422).json({ error: err instanceof Error ? err.message : 'Failed to proxy audio.' });
+    }
+  });
+
+  app.post('/api/ai/search-music', async (req, res) => {
+    try {
+      const rawQuery = typeof req.body?.query === 'string' ? req.body.query.trim() : '';
+      const provider = typeof req.body?.provider === 'string' ? req.body.provider.trim().toLowerCase() : 'auto';
+      const instrumentalOnly = req.body?.instrumentalOnly !== false;
+      if (!rawQuery) {
+        res.status(400).json({ error: 'Enter a music search keyword first.' });
+        return;
+      }
+      const query = rawQuery.slice(0, 120);
+      const effectiveQuery =
+        instrumentalOnly && !/\b(instrumental|ambient|drone|piano|strings|oud|lo-fi|lofi|underscore|no vocals)\b/i.test(query)
+          ? `${query} instrumental`
+          : query;
+
+      interface MusicCandidate {
+        id: string;
+        provider: string;
+        title: string;
+        artist?: string;
+        durationSec?: number;
+        license?: string;
+        ext: string;
+        downloadUrl: string;
+        streamUrl: string;
+        requiresKeyEnv?: string;
+      }
+
+      const candidates: MusicCandidate[] = [];
+      const warnings: string[] = [];
+      const freesoundKey = (process.env.FREESOUND_API_KEY || '').trim();
+      const jamendoId = (process.env.JAMENDO_CLIENT_ID || '').trim();
+
+      const wantProvider = (id: string) => provider === 'auto' || provider === id;
+
+      // 1) Wikimedia Commons audio search (no API key required)
+      if (wantProvider('wikimedia')) {
+        try {
+          const wmUrl = new URL('https://commons.wikimedia.org/w/api.php');
+          wmUrl.searchParams.set('action', 'query');
+          wmUrl.searchParams.set('format', 'json');
+          wmUrl.searchParams.set('generator', 'search');
+          wmUrl.searchParams.set('gsrnamespace', '6');
+          wmUrl.searchParams.set('gsrlimit', '12');
+          wmUrl.searchParams.set('gsrsearch', `filetype:audio ${effectiveQuery}`);
+          wmUrl.searchParams.set('prop', 'imageinfo');
+          wmUrl.searchParams.set('iiprop', 'url|mime|size|extmetadata');
+          const r = await fetch(wmUrl.toString(), {
+            headers: { 'User-Agent': 'ASS-EQ-Studio/1.0 (https://github.com/toegewijd0/ASS---Template)' },
+          });
+          if (r.ok) {
+            const d = (await r.json()) as {
+              query?: {
+                pages?: Record<
+                  string,
+                  {
+                    pageid?: number;
+                    title?: string;
+                    imageinfo?: Array<{
+                      url?: string;
+                      mime?: string;
+                      duration?: number;
+                      extmetadata?: {
+                        LicenseShortName?: { value?: string };
+                        Artist?: { value?: string };
+                      };
+                    }>;
+                  }
+                >;
+              };
+            };
+            for (const page of Object.values(d.query?.pages || {})) {
+              const info = page.imageinfo?.[0];
+              const fileUrl = String(info?.url || '').trim();
+              if (!fileUrl) continue;
+              const ext = (path.extname(new URL(fileUrl).pathname).toLowerCase() || '.ogg');
+              if (!MUSIC_AUDIO_EXTS.has(ext)) continue;
+              const cleanTitle = String(page.title || 'Wikimedia Track')
+                .replace(/^File:/i, '')
+                .replace(/\.[a-z0-9]+$/i, '')
+                .replace(/_/g, ' ')
+                .trim();
+              if (instrumentalOnly && /\b(speech|interview|lecture|podcast|pronunciation|spoken|reading|sermon)\b/i.test(cleanTitle)) {
+                continue;
+              }
+              const artistRaw = String(info?.extmetadata?.Artist?.value || '').replace(/<[^>]+>/g, '').trim().slice(0, 60);
+              const license = String(info?.extmetadata?.LicenseShortName?.value || 'CC / Public Domain').replace(/<[^>]+>/g, '').trim().slice(0, 40);
+              candidates.push({
+                id: `wm_${page.pageid || Math.random().toString(36).slice(2, 8)}`,
+                provider: 'wikimedia',
+                title: cleanTitle || 'Wikimedia Audio',
+                artist: artistRaw || undefined,
+                durationSec: typeof info?.duration === 'number' ? info.duration : undefined,
+                license,
+                ext,
+                downloadUrl: fileUrl,
+                streamUrl: `/api/audio-proxy?url=${encodeURIComponent(fileUrl)}`,
+              });
+            }
+          } else {
+            warnings.push(`Wikimedia Commons returned HTTP ${r.status}`);
+          }
+        } catch (err) {
+          warnings.push(`Wikimedia audio search error: ${err instanceof Error ? err.message : 'failed'}`);
+        }
+      }
+
+      // 2) Internet Archive audio search (no API key required)
+      if (wantProvider('archive')) {
+        try {
+          const iaUrl = new URL('https://archive.org/advancedsearch.php');
+          const safeQ = effectiveQuery.replace(/["'()]/g, ' ').trim();
+          iaUrl.searchParams.set('q', `mediatype:(audio) AND (${safeQ}) AND -subject:(podcast OR audiobook OR speech OR lecture)`);
+          iaUrl.searchParams.append('fl[]', 'identifier');
+          iaUrl.searchParams.append('fl[]', 'title');
+          iaUrl.searchParams.append('fl[]', 'creator');
+          iaUrl.searchParams.append('fl[]', 'licenseurl');
+          iaUrl.searchParams.set('rows', '8');
+          iaUrl.searchParams.set('output', 'json');
+          const r = await fetch(iaUrl.toString(), {
+            headers: { 'User-Agent': 'ASS-EQ-Studio/1.0' },
+          });
+          if (r.ok) {
+            const d = (await r.json()) as {
+              response?: {
+                docs?: Array<{ identifier?: string; title?: string; creator?: string | string[]; licenseurl?: string }>;
+              };
+            };
+            const docs = Array.isArray(d.response?.docs) ? d.response!.docs!.slice(0, 6) : [];
+            const metaResults = await Promise.allSettled(
+              docs.map(async (doc) => {
+                const id = String(doc.identifier || '').trim();
+                if (!id) return null;
+                const mr = await fetch(`https://archive.org/metadata/${encodeURIComponent(id)}/files`, {
+                  headers: { 'User-Agent': 'ASS-EQ-Studio/1.0' },
+                });
+                if (!mr.ok) return null;
+                const md = (await mr.json()) as {
+                  result?: Array<{ name?: string; format?: string; length?: string; size?: string }>;
+                };
+                const mp3 = (md.result || []).find((f) => {
+                  const nm = String(f.name || '').toLowerCase();
+                  const sz = Number(f.size || 0);
+                  return (nm.endsWith('.mp3') || nm.endsWith('.ogg')) && sz > 20_000 && sz < 45_000_000;
+                });
+                if (!mp3 || !mp3.name) return null;
+                const ext = path.extname(mp3.name).toLowerCase() || '.mp3';
+                const dlUrl = `https://archive.org/download/${encodeURIComponent(id)}/${mp3.name.split('/').map(encodeURIComponent).join('/')}`;
+                const durRaw = Number(mp3.length);
+                const creator = Array.isArray(doc.creator) ? doc.creator.join(', ') : String(doc.creator || '');
+                return {
+                  id: `ia_${id}`,
+                  provider: 'archive',
+                  title: String(doc.title || mp3.name).trim().slice(0, 100),
+                  artist: creator.trim().slice(0, 60) || undefined,
+                  durationSec: Number.isFinite(durRaw) && durRaw > 0 ? durRaw : undefined,
+                  license: doc.licenseurl ? 'CC / Archive.org' : 'Archive.org Audio',
+                  ext,
+                  downloadUrl: dlUrl,
+                  streamUrl: `/api/audio-proxy?url=${encodeURIComponent(dlUrl)}`,
+                } satisfies MusicCandidate;
+              }),
+            );
+            for (const mr of metaResults) {
+              if (mr.status === 'fulfilled' && mr.value) candidates.push(mr.value);
+            }
+          } else {
+            warnings.push(`Internet Archive returned HTTP ${r.status}`);
+          }
+        } catch (err) {
+          warnings.push(`Internet Archive search error: ${err instanceof Error ? err.message : 'failed'}`);
+        }
+      }
+
+      // 3) Optional Freesound API (when FREESOUND_API_KEY is configured in server env)
+      if (wantProvider('freesound')) {
+        if (freesoundKey) {
+          try {
+            const fsUrl = new URL('https://freesound.org/apiv2/search/text/');
+            fsUrl.searchParams.set('query', effectiveQuery);
+            fsUrl.searchParams.set('filter', 'duration:[15 TO 600]');
+            fsUrl.searchParams.set('fields', 'id,name,duration,username,license,previews');
+            fsUrl.searchParams.set('page_size', '8');
+            fsUrl.searchParams.set('token', freesoundKey);
+            const r = await fetch(fsUrl.toString());
+            if (r.ok) {
+              const d = (await r.json()) as {
+                results?: Array<{
+                  id?: number;
+                  name?: string;
+                  duration?: number;
+                  username?: string;
+                  license?: string;
+                  previews?: Record<string, string>;
+                }>;
+              };
+              for (const item of d.results || []) {
+                const mp3 = item.previews?.['preview-hq-mp3'] || item.previews?.['preview-lq-mp3'] || '';
+                if (!mp3) continue;
+                candidates.push({
+                  id: `fs_${item.id}`,
+                  provider: 'freesound',
+                  title: String(item.name || 'Freesound Track').trim(),
+                  artist: item.username || undefined,
+                  durationSec: typeof item.duration === 'number' ? item.duration : undefined,
+                  license: item.license ? 'Creative Commons' : 'Freesound',
+                  ext: '.mp3',
+                  downloadUrl: mp3,
+                  streamUrl: `/api/audio-proxy?url=${encodeURIComponent(mp3)}`,
+                });
+              }
+            } else {
+              warnings.push(`Freesound returned HTTP ${r.status}`);
+            }
+          } catch (err) {
+            warnings.push(`Freesound search error: ${err instanceof Error ? err.message : 'failed'}`);
+          }
+        } else if (provider === 'freesound') {
+          warnings.push('FREESOUND_API_KEY is not set on the server. Add it in Settings > Secrets or use All Ready.');
+        }
+      }
+
+      // 4) Optional Jamendo API (when JAMENDO_CLIENT_ID is configured in server env)
+      if (wantProvider('jamendo')) {
+        if (jamendoId) {
+          try {
+            const jmUrl = new URL('https://api.jamendo.com/v3.0/tracks/');
+            jmUrl.searchParams.set('client_id', jamendoId);
+            jmUrl.searchParams.set('format', 'json');
+            jmUrl.searchParams.set('limit', '10');
+            jmUrl.searchParams.set('search', query);
+            if (instrumentalOnly) jmUrl.searchParams.set('vocalinstrumental', 'instrumental');
+            const r = await fetch(jmUrl.toString());
+            if (r.ok) {
+              const d = (await r.json()) as {
+                results?: Array<{
+                  id?: string;
+                  name?: string;
+                  artist_name?: string;
+                  duration?: number;
+                  audio?: string;
+                  audiodownload?: string;
+                  license_ccurl?: string;
+                }>;
+              };
+              for (const item of d.results || []) {
+                const audioUrl = String(item.audiodownload || item.audio || '').trim();
+                if (!audioUrl) continue;
+                candidates.push({
+                  id: `jm_${item.id}`,
+                  provider: 'jamendo',
+                  title: String(item.name || 'Jamendo Track').trim(),
+                  artist: item.artist_name || undefined,
+                  durationSec: typeof item.duration === 'number' ? item.duration : undefined,
+                  license: item.license_ccurl ? 'CC (Jamendo)' : 'Jamendo',
+                  ext: '.mp3',
+                  downloadUrl: audioUrl,
+                  streamUrl: `/api/audio-proxy?url=${encodeURIComponent(audioUrl)}`,
+                });
+              }
+            } else {
+              warnings.push(`Jamendo returned HTTP ${r.status}`);
+            }
+          } catch (err) {
+            warnings.push(`Jamendo search error: ${err instanceof Error ? err.message : 'failed'}`);
+          }
+        } else if (provider === 'jamendo') {
+          warnings.push('JAMENDO_CLIENT_ID is not set on the server. Add it in Settings > Secrets or use All Ready.');
+        }
+      }
+
+      res.json({
+        ok: true,
+        query: effectiveQuery,
+        providers: [
+          { id: 'wikimedia', label: 'Wikimedia Commons', configured: true, requiresKey: false },
+          { id: 'archive', label: 'Internet Archive', configured: true, requiresKey: false },
+          { id: 'freesound', label: 'Freesound', configured: Boolean(freesoundKey), requiresKey: true, envVar: 'FREESOUND_API_KEY' },
+          { id: 'jamendo', label: 'Jamendo', configured: Boolean(jamendoId), requiresKey: true, envVar: 'JAMENDO_CLIENT_ID' },
+        ],
+        candidates: candidates.slice(0, 20),
+        warnings,
+      });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Music search failed.' });
+    }
+  });
+
+  app.post('/api/ai/download-music', async (req, res) => {
+    try {
+      const rawUrl = typeof req.body?.url === 'string' ? req.body.url.trim() : '';
+      const rawTitle = typeof req.body?.title === 'string' ? req.body.title.trim() : 'bg_music';
+      const rawExt = typeof req.body?.ext === 'string' ? req.body.ext.trim().toLowerCase() : '';
+      if (!rawUrl) {
+        res.status(400).json({ error: 'Missing audio download url.' });
+        return;
+      }
+      await assertSafeExternalUrl(rawUrl);
+      const upstream = await fetchExternalWithSafeRedirects(rawUrl);
+      if (!upstream.ok) {
+        res.status(upstream.status >= 400 && upstream.status < 600 ? upstream.status : 502).json({
+          error: `Audio download failed (HTTP ${upstream.status}).`,
+        });
+        return;
+      }
+      const arrBuf = await upstream.arrayBuffer();
+      const maxBytes = 60 * 1024 * 1024;
+      if (arrBuf.byteLength > maxBytes) {
+        res.status(413).json({ error: 'Audio file exceeds 60 MB limit.' });
+        return;
+      }
+      let ext = rawExt && rawExt.startsWith('.') ? rawExt : path.extname(new URL(rawUrl).pathname).toLowerCase();
+      if (!MUSIC_AUDIO_EXTS.has(ext)) {
+        const ct = (upstream.headers.get('content-type') || '').toLowerCase();
+        if (ct.includes('ogg')) ext = '.ogg';
+        else if (ct.includes('wav')) ext = '.wav';
+        else if (ct.includes('flac')) ext = '.flac';
+        else if (ct.includes('mp4') || ct.includes('m4a')) ext = '.m4a';
+        else ext = '.mp3';
+      }
+      const safeBase =
+        rawTitle
+          .replace(/[^a-zA-Z0-9_-]+/g, '_')
+          .replace(/^_+|_+$/g, '')
+          .slice(0, 56) || 'bg_music';
+      const safeName = `${safeBase}_${Date.now().toString(36)}${ext}`;
+      const dest = path.resolve(BG_CACHE_DIR, safeName);
+      if (!dest.startsWith(BG_CACHE_DIR + path.sep)) {
+        res.status(400).json({ error: 'Invalid destination path.' });
+        return;
+      }
+      await fsp.writeFile(dest, Buffer.from(arrBuf));
+      const relPath = `bg_cache/${safeName}`;
+      res.json({
+        ok: true,
+        filename: safeName,
+        savedPath: relPath,
+        kind: 'audio',
+        ext,
+        sizeBytes: arrBuf.byteLength,
+        mime: AUDIO_MIME_BY_EXT[ext] || 'audio/mpeg',
+        streamUrl: `/api/media-stream?path=${encodeURIComponent(relPath)}`,
+      });
+    } catch (err) {
+      res.status(422).json({ error: err instanceof Error ? err.message : 'Failed to download audio track.' });
+    }
   });
 
   app.get('/api/bg-music-plan', async (req, res) => {
@@ -3273,6 +5641,389 @@ async function startServer() {
       res.json({ ok: true, plan, savedPath });
     } catch (err) {
       res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to analyze SRT for background music.' });
+    }
+  });
+
+  app.get('/api/bg-music-dynamics', async (req, res) => {
+    try {
+      const rawProjectId = typeof req.query.projectId === 'string' ? req.query.projectId.trim() : '';
+      const projDir = rawProjectId ? resolveProjectDir(rawProjectId) : null;
+      const candidates = [
+        projDir ? path.join(projDir, 'bg_music_dynamics.json') : null,
+        path.join(EXTRACTED_DIR, 'bg_music_dynamics.json'),
+      ].filter((x): x is string => Boolean(x));
+      for (const file of candidates) {
+        if (fs.existsSync(file)) {
+          const parsed = JSON.parse(await fsp.readFile(file, 'utf8'));
+          res.json({ ok: true, plan: parsed, savedPath: path.relative(process.cwd(), file).replace(/\\/g, '/') });
+          return;
+        }
+      }
+      res.json({ ok: true, plan: null, savedPath: null });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to load saved music dynamics plan.' });
+    }
+  });
+
+  app.post('/api/ai/music-dynamics', async (req, res) => {
+    try {
+      if (!process.env.GEMINI_API_KEY || !process.env.GEMINI_API_KEY.trim()) {
+        res.status(503).json({
+          error: 'GEMINI_API_KEY is not configured on the server. Set it in Settings > Secrets.',
+        });
+        return;
+      }
+      const rawSrt = typeof req.body?.srtText === 'string' ? req.body.srtText.trim() : '';
+      const durationSecRaw = Number(req.body?.durationSec);
+      const durationSec = Number.isFinite(durationSecRaw) && durationSecRaw > 0 ? durationSecRaw : undefined;
+      const styleName = typeof req.body?.styleName === 'string' ? req.body.styleName.trim() : '';
+      const rawProjectId = typeof req.body?.projectId === 'string' ? req.body.projectId.trim() : '';
+
+      if (!rawSrt) {
+        res.status(400).json({ error: 'Add or generate subtitle SRT text in the Subs tab first so Gemini can time the music curve.' });
+        return;
+      }
+
+      const srtSample = rawSrt.slice(0, 12000);
+      const durNote = durationSec ? `Total video duration: ${durationSec.toFixed(2)} seconds.` : '';
+      const interaction = await geminiAi.interactions.create({
+        model: 'gemini-helium',
+        system_instruction:
+          'You are a re-recording mixer creating dynamic background music volume automation for a spoken-word short/lecture video. Return ONLY valid JSON matching the requested schema.',
+        input: [
+          {
+            type: 'text',
+            text:
+              `Analyze this timestamped SRT transcript and design a dynamic, non-static background music volume automation curve.\n` +
+              `${durNote}${styleName ? ` Visual theme: ${styleName}.` : ''}\n` +
+              `Each segment uses a gain multiplier on top of the user's base music volume (0.12 = very quiet under intense/intimate words or pauses, 0.35-0.65 = supportive speech underscore, 0.85-1.35 = emotional swell / intro / outro / rising tension).\n` +
+              `Produce 5 to 16 contiguous monotonic non-overlapping segments covering the whole clip so the music breathes naturally instead of staying flat.\n\n` +
+              `SRT:\n${srtSample}`,
+          },
+        ],
+        response_format: {
+          type: 'text',
+          mime_type: 'application/json',
+          schema: {
+            type: 'object',
+            properties: {
+              strategy_summary: { type: 'string' },
+              segments: {
+                type: 'array',
+                items: {
+                  type: 'object',
+                  properties: {
+                    start_sec: { type: 'number' },
+                    end_sec: { type: 'number' },
+                    gain: { type: 'number' },
+                    mood_cue: { type: 'string' },
+                    reason: { type: 'string' },
+                  },
+                  required: ['start_sec', 'end_sec', 'gain', 'mood_cue', 'reason'],
+                },
+              },
+            },
+            required: ['strategy_summary', 'segments'],
+          },
+        },
+        generation_config: {
+          thinking_level: 'low',
+        },
+        store: false,
+      });
+
+      const plan = normalizeMusicDynamicsPlan(interaction.output_text ?? '{}', durationSec);
+      const projDir = rawProjectId ? resolveProjectDir(rawProjectId) : null;
+      const targetDir = projDir || EXTRACTED_DIR;
+      await fsp.mkdir(targetDir, { recursive: true });
+      const targetFile = path.join(targetDir, 'bg_music_dynamics.json');
+      await fsp.writeFile(targetFile, JSON.stringify(plan, null, 2), 'utf8');
+      const savedPath = path.relative(process.cwd(), targetFile).replace(/\\/g, '/');
+
+      res.json({ ok: true, plan, savedPath });
+    } catch (err) {
+      const status = (err as { status?: number })?.status;
+      const msg = err instanceof Error ? err.message : 'Failed to generate AI music dynamics curve.';
+      if (status === 403 || msg.includes('PERMISSION_DENIED') || msg.includes('API_KEY_INVALID')) {
+        res.status(403).json({ error: 'Gemini API key error. Check GEMINI_API_KEY in Settings > Secrets.' });
+        return;
+      }
+      if (status === 429 || msg.includes('RESOURCE_EXHAUSTED')) {
+        res.status(429).json({ error: 'Gemini quota limit reached. Wait a moment and retry.' });
+        return;
+      }
+      res.status(502).json({ error: msg });
+    }
+  });
+
+  function srtTimeToShortSec(ts: string): string {
+    const m = ts.trim().match(/^(\d+):(\d{2}):(\d{2})[,.](\d{1,3})$/);
+    if (!m) return ts.trim();
+    const total = Number(m[1]) * 3600 + Number(m[2]) * 60 + Number(m[3]) + Number(m[4].padEnd(3, '0')) / 1000;
+    return total.toFixed(1);
+  }
+
+  function compactSrtForAi(rawSrt: string, charBudget: number): { text: string; cueCount: number; sampledCount: number } {
+    const trimmed = rawSrt.trim();
+    if (!trimmed) return { text: '(empty)', cueCount: 0, sampledCount: 0 };
+    const blocks = trimmed.split(/\r?\n\r?\n/).map((b) => b.trim()).filter(Boolean);
+    const compactLines: string[] = [];
+    for (const block of blocks) {
+      const lines = block.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+      if (!lines.length) continue;
+      const timeIdx = lines.findIndex((l) => l.includes('-->'));
+      if (timeIdx === -1) {
+        compactLines.push(lines.join(' '));
+        continue;
+      }
+      const [startRaw, endRaw] = lines[timeIdx].split('-->');
+      const start = srtTimeToShortSec(startRaw || '');
+      const end = srtTimeToShortSec((endRaw || '').trim().split(/\s+/)[0] || '');
+      const body = lines.slice(timeIdx + 1).join(' ').replace(/\s+/g, ' ').trim();
+      if (body) compactLines.push(`${start}-${end}|${body}`);
+    }
+    const sourceLines = compactLines.length ? compactLines : blocks;
+    const joined = sourceLines.join('\n');
+    if (joined.length <= charBudget) {
+      return { text: joined, cueCount: sourceLines.length, sampledCount: sourceLines.length };
+    }
+    // Evenly sample cues across 0% -> 100% so Gemini covers the full video within a tight token budget
+    const avgLen = Math.max(12, Math.ceil(joined.length / sourceLines.length));
+    const maxCues = Math.max(12, Math.min(sourceLines.length, Math.floor(charBudget / (avgLen + 1))));
+    const picked: string[] = [];
+    for (let i = 0; i < maxCues; i++) {
+      const bi = Math.round((i * (sourceLines.length - 1)) / Math.max(1, maxCues - 1));
+      if (bi >= 0 && bi < sourceLines.length) picked.push(sourceLines[bi]);
+    }
+    const text = `[SAMPLED ${picked.length}/${sourceLines.length} cues across full video]\n${picked.join('\n').slice(0, charBudget)}`;
+    return { text, cueCount: sourceLines.length, sampledCount: picked.length };
+  }
+
+  app.post('/api/ai/editor-suggest', express.json({ limit: '10mb' }), async (req, res) => {
+    const analysisMode: 'text' | 'vision' = req.body?.analysisMode === 'vision' ? 'vision' : 'text';
+    const targetModel = analysisMode === 'text' ? 'gemini-3.5-flash-lite' : 'gemini-helium';
+    try {
+      if (!process.env.GEMINI_API_KEY || !process.env.GEMINI_API_KEY.trim()) {
+        res.status(503).json({
+          error: 'GEMINI_API_KEY is not configured on the server. Set it in Settings > Secrets.',
+        });
+        return;
+      }
+
+      const goalPrompt = typeof req.body?.goalPrompt === 'string' ? req.body.goalPrompt.trim() : '';
+      const memoryPrompt = typeof req.body?.memoryPrompt === 'string' ? req.body.memoryPrompt.trim() : '';
+      const ctx = (req.body?.context && typeof req.body.context === 'object')
+        ? (req.body.context as {
+            durationSec?: number;
+            currentTime?: number;
+            styleName?: string;
+            videoZoom?: number;
+            bgMusicName?: string;
+            srtText?: string;
+            faceCutTimes?: number[];
+            existingMarkers?: Array<{ timeSec: number; tag: string }>;
+            themeProfile?: {
+              name?: string;
+              rendererKind?: string;
+              subtitle?: string;
+              pacingRules?: Record<string, unknown>;
+              vfxPalette?: Array<{ id: string; layer?: string; timing?: string; description?: string }>;
+              transitions?: Array<string>;
+              notes?: string;
+            };
+            availableTransitions?: Array<{
+              name: string;
+              tag: string;
+              effectKind?: string;
+              durationSec: number;
+              description: string;
+              aiDescription?: string;
+            }>;
+          })
+        : {};
+
+      const durationSec = Math.max(1, Number(ctx.durationSec) || 10);
+      const transitionsList = Array.isArray(ctx.availableTransitions) ? ctx.availableTransitions : [];
+      const availableTags = transitionsList.map((t) => String(t.tag || '')).filter(Boolean);
+      const deepLearning = await readDeepLearningFile();
+
+      const inputParts: Array<
+        | { type: 'text'; text: string }
+        | { type: 'image'; data: string; mime_type: 'image/jpeg' | 'image/png' }
+      > = [];
+
+      let imageAttached = false;
+      if (analysisMode === 'vision') {
+        const rawImg = typeof req.body?.previewImageDataUrl === 'string' ? req.body.previewImageDataUrl.trim() : '';
+        const imgMatch = rawImg.match(/^data:(image\/(?:png|jpeg));base64,([A-Za-z0-9+/=]+)$/);
+        if (imgMatch && imgMatch[2].length <= 6 * 1024 * 1024) {
+          inputParts.push({
+            type: 'image',
+            data: imgMatch[2],
+            mime_type: imgMatch[1] as 'image/png' | 'image/jpeg',
+          });
+          imageAttached = true;
+        }
+      }
+
+      const rawSrtFull = typeof ctx.srtText === 'string' ? ctx.srtText.trim() : '';
+      const srtBudget = analysisMode === 'text' ? 9500 : 12000;
+      const compactedSrt = compactSrtForAi(rawSrtFull, srtBudget);
+      const maxSuggestions = durationSec >= 180 ? '8 to 14' : durationSec >= 60 ? '6 to 10' : '4 to 8';
+
+      const tp = ctx.themeProfile;
+      const themeLines: string[] = [];
+      if (tp) {
+        if (tp.name || tp.rendererKind) {
+          themeLines.push(`Theme: ${tp.name || ctx.styleName || 'Default'} (renderer: ${tp.rendererKind || 'standard'})`);
+        }
+        if (tp.subtitle) themeLines.push(`Look: ${tp.subtitle.slice(0, 220)}`);
+        if (tp.pacingRules && typeof tp.pacingRules === 'object') {
+          const prEntries = Object.entries(tp.pacingRules)
+            .filter(([, v]) => v !== undefined && v !== null && String(v).trim() !== '')
+            .map(([k, v]) => `${k}=${String(v)}`);
+          if (prEntries.length) themeLines.push(`Pacing rules: ${prEntries.join(', ')}`);
+        }
+        if (Array.isArray(tp.vfxPalette) && tp.vfxPalette.length) {
+          themeLines.push(
+            `Built-in theme VFX: ${tp.vfxPalette
+              .slice(0, 12)
+              .map((v) => `${v.id}${v.layer ? `(${v.layer})` : ''}${v.timing ? `[${v.timing}]` : ''}${v.description ? `: ${String(v.description).slice(0, 90)}` : ''}`)
+              .join(' | ')}`,
+          );
+        }
+        if (Array.isArray(tp.transitions) && tp.transitions.length) {
+          themeLines.push(`Theme transitions: ${tp.transitions.slice(0, 8).join(', ')}`);
+        }
+        if (tp.notes) themeLines.push(`Theme notes: ${String(tp.notes).slice(0, 200)}`);
+      }
+
+      const textPrompt = [
+        imageAttached
+          ? 'You are a senior video editor reviewing the attached live preview frame and FULL project timeline data.'
+          : 'You are a senior video editor reviewing structured project data (TEXT-ONLY: compact SRT timeline, active theme VFX blueprint, face cuts, markers, and effects library — no video image attached).',
+        `User focus: ${goalPrompt || 'Suggest high-retention transitions, overlays, speaker face zooms with exact speeds, pacing cuts, and framing/audio improvements.'}`,
+        '',
+        'PROJECT DATA:',
+        `- Duration: ${durationSec.toFixed(2)}s (playhead: ${(Number(ctx.currentTime) || 0).toFixed(2)}s)`,
+        `- Active style: ${ctx.styleName || 'Default'}`,
+        `- Speaker zoom: ${Number(ctx.videoZoom || 1).toFixed(2)}x`,
+        `- Background music: ${ctx.bgMusicName || 'None'}`,
+        `- Face-track scene cuts (s): ${Array.isArray(ctx.faceCutTimes) && ctx.faceCutTimes.length ? ctx.faceCutTimes.map((t) => Number(t).toFixed(2)).join(', ') : 'None'}`,
+        `- Existing markers: ${Array.isArray(ctx.existingMarkers) && ctx.existingMarkers.length ? ctx.existingMarkers.map((m) => `${m.tag}@${Number(m.timeSec).toFixed(1)}s`).join(', ') : 'None'}`,
+        ...(themeLines.length ? ['- Active Theme Visual Effects:', ...themeLines.map((l) => `  * ${l}`)] : []),
+        `- Effects Library (tag | kind | dur | note): ${
+          transitionsList.length
+            ? transitionsList
+                .slice(0, 30)
+                .map((t) => `${t.tag}|${t.effectKind || 'transition'}|${t.durationSec}s|${(t.aiDescription || t.description || '').slice(0, 110)}`)
+                .join(' ; ')
+            : '#Bokeh'
+        }`,
+        '',
+        `COMPACT SRT (start-end|text):`,
+        compactedSrt.text,
+        '',
+        memoryPrompt ? memoryPrompt.slice(0, 1200) : 'No prior user feedback.',
+        deepLearning.version > 0
+          ? `GLOBAL LEARNING (v${deepLearning.version}): ${deepLearning.summaryPromptBlock.slice(0, 800)}`
+          : '',
+        '',
+        `COVERAGE RULE: Spread suggestions across 0s to ${durationSec.toFixed(1)}s (intro, middle, ending). Do NOT cluster only in the opening.`,
+        `Return ${maxSuggestions} timestamped edits using exact Effects Library tags and zoom speeds (slow/medium/snappy/instant). Avoid duplicating existing markers. Return ONLY valid JSON matching the schema.`,
+      ]
+        .filter((line) => line !== undefined)
+        .join('\n');
+
+      inputParts.push({ type: 'text', text: textPrompt });
+
+      const estInputTokens = Math.ceil(textPrompt.length / 4) + (imageAttached ? 1100 : 0);
+
+      const interaction = await geminiAi.interactions.create({
+        model: targetModel,
+        system_instruction:
+          'You are a master video editor. Use exact timestamps within the video duration and exact Effects Library tags (e.g. #Bokeh). Return ONLY valid JSON.',
+        input: inputParts,
+        response_format: {
+          type: 'text',
+          mime_type: 'application/json',
+          schema: {
+            type: 'object',
+            properties: {
+              editor_summary: { type: 'string' },
+              suggestions: {
+                type: 'array',
+                items: {
+                  type: 'object',
+                  properties: {
+                    time_sec: { type: 'number' },
+                    end_sec: { type: 'number' },
+                    category: {
+                      type: 'string',
+                      enum: ['transition', 'zoom', 'pacing', 'audio', 'framing', 'subtitle'],
+                    },
+                    title: { type: 'string' },
+                    action: { type: 'string' },
+                    reason: { type: 'string' },
+                    priority: {
+                      type: 'string',
+                      enum: ['high', 'medium', 'low'],
+                    },
+                    transition_tag: { type: 'string' },
+                    zoom_target: { type: 'number' },
+                    zoom_speed: {
+                      type: 'string',
+                      enum: ['slow', 'medium', 'snappy', 'instant'],
+                    },
+                  },
+                  required: ['time_sec', 'category', 'title', 'action', 'reason', 'priority'],
+                },
+              },
+            },
+            required: ['editor_summary', 'suggestions'],
+          },
+        },
+        generation_config: {
+          thinking_level: analysisMode === 'text' ? 'minimal' : 'low',
+        },
+        store: false,
+      });
+
+      const normalized = normalizeAiEditorSuggestions(
+        interaction.output_text ?? '{}',
+        availableTags.length ? availableTags : ['#Bokeh'],
+        durationSec,
+      );
+      res.json({
+        ok: true,
+        ...normalized,
+        usage: {
+          mode: analysisMode,
+          model: targetModel,
+          imageAttached,
+          promptChars: textPrompt.length,
+          estInputTokens,
+          srtCuesTotal: compactedSrt.cueCount,
+          srtCuesSent: compactedSrt.sampledCount,
+        },
+      });
+    } catch (err) {
+      const status = (err as { status?: number })?.status;
+      const msg = err instanceof Error ? err.message : 'Ai-Editor request failed.';
+      if (status === 403 || msg.includes('PERMISSION_DENIED') || msg.includes('API_KEY_INVALID')) {
+        res.status(403).json({ error: 'Gemini API key error. Check GEMINI_API_KEY in Settings > Secrets.' });
+        return;
+      }
+      if (status === 429 || msg.includes('RESOURCE_EXHAUSTED')) {
+        res.status(429).json({
+          error:
+            analysisMode === 'vision'
+              ? 'Gemini quota limit reached for Vision mode (gemini-helium + image). Switch to Text-only (Low Quota) mode, or wait a moment / upgrade your key in Settings > Secrets.'
+              : 'Gemini quota limit reached for Text-only mode. Wait a minute for the per-minute limit to reset, use Copy Text Data Pack, or select a billing-enabled key in Settings > Secrets.',
+        });
+        return;
+      }
+      res.status(502).json({ error: msg });
     }
   });
 
@@ -3841,6 +6592,7 @@ async function startServer() {
   // ── Background & Footage Cache Manager (bg_cache/, style_cache/, temp_audio/ ai_bg_*) ──
   const BG_VIDEO_EXTS = new Set(['.mp4', '.mov', '.webm', '.mkv', '.m4v', '.avi']);
   const BG_IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif']);
+  const BG_AUDIO_EXTS = new Set(['.mp3', '.wav', '.m4a', '.ogg', '.flac', '.aac', '.opus']);
 
   app.get('/api/bg-cache', async (_req, res) => {
     try {
@@ -3856,7 +6608,7 @@ async function startServer() {
             name: string;
             folder: string;
             relPath: string;
-            kind: 'video' | 'image';
+            kind: 'video' | 'image' | 'audio';
             sizeBytes: number;
             mtimeMs: number;
             streamUrl: string;
@@ -3866,7 +6618,8 @@ async function startServer() {
             const ext = path.extname(ent.name).toLowerCase();
             const isVideo = BG_VIDEO_EXTS.has(ext);
             const isImage = BG_IMAGE_EXTS.has(ext);
-            if (!isVideo && !isImage) continue;
+            const isAudio = BG_AUDIO_EXTS.has(ext);
+            if (!isVideo && !isImage && !isAudio) continue;
             if (onlyAiBg && !ent.name.startsWith('ai_bg_')) continue;
             const full = path.join(dir, ent.name);
             const st = await fsp.stat(full).catch(() => null);
@@ -3877,7 +6630,7 @@ async function startServer() {
               name: ent.name,
               folder: folderLabel,
               relPath,
-              kind: isVideo ? 'video' : 'image',
+              kind: isVideo ? 'video' : isAudio ? 'audio' : 'image',
               sizeBytes: st.size,
               mtimeMs: st.mtimeMs,
               streamUrl: `/api/media-stream?path=${encodeURIComponent(relPath)}`,
@@ -3909,8 +6662,8 @@ async function startServer() {
         return;
       }
       const ext = path.extname(req.file.originalname).toLowerCase();
-      if (!BG_VIDEO_EXTS.has(ext) && !BG_IMAGE_EXTS.has(ext)) {
-        res.status(400).json({ error: 'Only video or image files can be stored in the background cache.' });
+      if (!BG_VIDEO_EXTS.has(ext) && !BG_IMAGE_EXTS.has(ext) && !BG_AUDIO_EXTS.has(ext)) {
+        res.status(400).json({ error: 'Only video, image, or audio files can be stored in the media cache.' });
         return;
       }
       const safeBase = path
@@ -3934,7 +6687,7 @@ async function startServer() {
           name: finalName,
           folder: 'bg_cache',
           relPath,
-          kind: BG_VIDEO_EXTS.has(ext) ? 'video' : 'image',
+          kind: BG_VIDEO_EXTS.has(ext) ? 'video' : BG_AUDIO_EXTS.has(ext) ? 'audio' : 'image',
           sizeBytes: st.size,
           mtimeMs: st.mtimeMs,
           streamUrl: `/api/media-stream?path=${encodeURIComponent(relPath)}`,

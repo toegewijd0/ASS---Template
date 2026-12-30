@@ -1,6 +1,17 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
-import { normalizeGeminiSegmentsToSrt } from './geminiSrtHelpers.ts';
+import { clampMaxWordsPerLine, normalizeGeminiSegmentsToSrt } from './geminiSrtHelpers.ts';
+
+describe('clampMaxWordsPerLine', () => {
+  it('clamps values to [1, 12] and falls back to 4 for invalid input', () => {
+    assert.equal(clampMaxWordsPerLine(undefined), 4);
+    assert.equal(clampMaxWordsPerLine('abc'), 4);
+    assert.equal(clampMaxWordsPerLine(0), 1);
+    assert.equal(clampMaxWordsPerLine(25), 12);
+    assert.equal(clampMaxWordsPerLine(3.6), 4);
+    assert.equal(clampMaxWordsPerLine(2), 2);
+  });
+});
 
 describe('normalizeGeminiSegmentsToSrt', () => {
   it('converts Gemini JSON array into formatted SRT cues', () => {
@@ -35,6 +46,23 @@ describe('normalizeGeminiSegmentsToSrt', () => {
     const res = normalizeGeminiSegmentsToSrt(raw, 8.5);
     assert.equal(res.cueCount, 1);
     assert.equal(res.cues[0].endSec, 8.5);
+  });
+
+  it('splits overlong cues proportionally to obey maxWordsPerLine with sooner endSec', () => {
+    const raw = JSON.stringify([
+      { start_sec: 1.0, end_sec: 5.0, text: 'One two three four five six seven eight' },
+    ]);
+    const res = normalizeGeminiSegmentsToSrt(raw, 10, 4);
+    assert.equal(res.cueCount, 2);
+    assert.equal(res.cues[0].text, 'One two three four');
+    assert.equal(res.cues[1].text, 'five six seven eight');
+    assert.equal(res.cues[0].startSec, 1);
+    assert.ok(res.cues[0].endSec < 5, 'first split cue must end sooner than the original cue');
+    assert.ok(res.cues[0].endSec <= res.cues[1].startSec, 'split cues must not overlap');
+    assert.equal(res.cues[1].endSec, 5);
+    for (const cue of res.cues) {
+      assert.ok(cue.text.split(/\s+/).length <= 4);
+    }
   });
 
   it('throws readable error on invalid JSON', () => {

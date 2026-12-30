@@ -1,11 +1,18 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { AssOutputView } from './components/AssOutputView';
+import { SurgeryView } from './components/SurgeryView';
 import { ColabPcView } from './components/ColabPcView';
 import { GuideView } from './components/GuideView';
 import { type ActiveTab, Header } from './components/Header';
-import { type AppliedBgSelection, BgFootageModal } from './components/BgFootageModal';
+import {
+  type AppliedBgMusicSelection,
+  type AppliedBgSelection,
+  BgFootageModal,
+} from './components/BgFootageModal';
 import { ShortsTemplateView } from './components/ShortsTemplateView';
+import { EffectsView } from './components/EffectsView';
 import { UpdatesView } from './components/UpdatesView';
+import type { SavedTransitionPreset } from './types/transitions';
+import { BUILT_IN_TRANSITIONS, mergeTransitionsBanks } from './utils/transitionsBank';
 import {
   type AudioDataSummary,
   DEFAULT_CONFIG,
@@ -63,9 +70,50 @@ export default function App() {
   const [activeTab, setActiveTab] = useState<ActiveTab>('template');
   const [bgFootageOpen, setBgFootageOpen] = useState(false);
   const [pendingBgSelection, setPendingBgSelection] = useState<AppliedBgSelection | null>(null);
+  const [pendingBgMusicSelection, setPendingBgMusicSelection] = useState<AppliedBgMusicSelection | null>(null);
   const [config, setConfig] = useState<EqualizerConfig>(DEFAULT_CONFIG);
   const [template, setTemplate] = useState<ShortsTemplateConfig>(DEFAULT_SHORTS_TEMPLATE);
   const [youtubeTemplate, setYoutubeTemplate] = useState<ShortsTemplateConfig>(DEFAULT_YOUTUBE_TEMPLATE);
+  const [transitionsBank, setTransitionsBank] = useState<SavedTransitionPreset[]>(() => {
+    try {
+      const raw = window.localStorage.getItem('ass_eq_transitions_bank_v1');
+      return raw ? mergeTransitionsBanks(JSON.parse(raw)) : BUILT_IN_TRANSITIONS;
+    } catch {
+      return BUILT_IN_TRANSITIONS;
+    }
+  });
+  useEffect(() => {
+    let active = true;
+    fetch('/api/transitions')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data: { transitions?: SavedTransitionPreset[] } | null) => {
+        if (!active || !Array.isArray(data?.transitions)) return;
+        const merged = mergeTransitionsBanks(data.transitions);
+        setTransitionsBank(merged);
+        try {
+          window.localStorage.setItem('ass_eq_transitions_bank_v1', JSON.stringify(merged));
+        } catch {
+          // ignore quota errors
+        }
+      })
+      .catch(() => undefined);
+    return () => {
+      active = false;
+    };
+  }, []);
+  const persistTransitionsBank = useCallback((next: SavedTransitionPreset[]) => {
+    setTransitionsBank(next);
+    try {
+      window.localStorage.setItem('ass_eq_transitions_bank_v1', JSON.stringify(next));
+    } catch {
+      // ignore quota errors
+    }
+    void fetch('/api/transitions', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ transitions: next }),
+    }).catch(() => undefined);
+  }, []);
   const [pcm, setPcm] = useState<LoadedPcm>(() => createDemoPcm());
   const [isDecoding, setIsDecoding] = useState(false);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
@@ -688,6 +736,9 @@ export default function App() {
             onOpenColabTab={() => setActiveTab('colab')}
             externalBgSelection={pendingBgSelection}
             onConsumeExternalBg={() => setPendingBgSelection(null)}
+            externalBgMusicSelection={pendingBgMusicSelection}
+            onConsumeExternalBgMusic={() => setPendingBgMusicSelection(null)}
+            transitionsBank={transitionsBank}
           />
         )}
 
@@ -714,16 +765,13 @@ export default function App() {
             onOpenColabTab={() => setActiveTab('colab')}
             externalBgSelection={pendingBgSelection}
             onConsumeExternalBg={() => setPendingBgSelection(null)}
+            externalBgMusicSelection={pendingBgMusicSelection}
+            onConsumeExternalBgMusic={() => setPendingBgMusicSelection(null)}
+            transitionsBank={transitionsBank}
           />
         )}
 
-        {activeTab === 'output' && (
-          <AssOutputView
-            config={config}
-            result={assResult}
-            onDownload={handleDownloadAss}
-          />
-        )}
+        {activeTab === 'surgery' && <SurgeryView />}
 
         {activeTab === 'colab' && (
           <ColabPcView eqConfig={config} template={activeTemplate} />
@@ -732,6 +780,21 @@ export default function App() {
         {activeTab === 'guide' && <GuideView />}
 
         {activeTab === 'updates' && <UpdatesView />}
+
+        {activeTab === 'effects' && (
+          <EffectsView
+            effects={transitionsBank}
+            onAddEffect={(preset) => persistTransitionsBank([...transitionsBank, preset])}
+            onUpdateEffect={(id, patch) =>
+              persistTransitionsBank(
+                transitionsBank.map((t) => (t.id === id ? { ...t, ...patch } : t)),
+              )
+            }
+            onDeleteEffect={(id) =>
+              persistTransitionsBank(transitionsBank.filter((t) => t.id !== id || t.builtIn))
+            }
+          />
+        )}
       </main>
 
       <BgFootageModal
@@ -739,6 +802,12 @@ export default function App() {
         onClose={() => setBgFootageOpen(false)}
         onUseBackground={(item) => {
           setPendingBgSelection(item);
+          if (activeTab !== 'template' && activeTab !== 'youtube') {
+            setActiveTab('template');
+          }
+        }}
+        onUseBgMusic={(item) => {
+          setPendingBgMusicSelection(item);
           if (activeTab !== 'template' && activeTab !== 'youtube') {
             setActiveTab('template');
           }

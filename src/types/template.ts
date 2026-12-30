@@ -3,6 +3,27 @@ import type { MotionBgStyle } from '../utils/motionBackgrounds';
 
 export type MediaFitMode = 'cover' | 'contain';
 export type BackgroundMode = 'default' | 'motion' | 'custom' | 'ai_auto' | 'none';
+export type BgBlendMode = 'normal' | 'screen' | 'multiply' | 'overlay' | 'lighten' | 'darken';
+export interface BackgroundLayer {
+  id: string;
+  enabled: boolean;
+  label: string;
+  mode: 'motion' | 'custom' | 'default';
+  motionStyle?: MotionBgStyle;
+  baseColor?: string;
+  accentColor?: string;
+  speed?: number;
+  intensity?: number;
+  mediaUrl?: string;
+  mediaPath?: string;
+  mediaName?: string;
+  mediaKind?: 'video' | 'image';
+  opacity: number; // 0..1
+  blendMode: BgBlendMode;
+  fit: MediaFitMode;
+  blur: number; // 0..30
+  dim: number; // 0..0.85
+}
 export type AiBgProvider = 'auto' | 'coverr' | 'pixabay' | 'unsplash' | 'wikimedia';
 export type AutoFaceEngine = 'python' | 'gemini' | 'json_only';
 export type X264Preset =
@@ -71,6 +92,8 @@ export interface ShortsTemplateConfig {
   bgDim: number; // 0..0.85
   bgBlur: number; // 0..30 px
   bgFit: MediaFitMode;
+  // Optional extra overlay background layers stacked above the base background
+  bgLayers?: BackgroundLayer[];
   // Frosted glass "Now Playing" card
   cardX: number; // center X in canvas pixels
   cardY: number; // center Y in canvas pixels
@@ -147,6 +170,9 @@ export interface ShortsTemplateConfig {
   bgMusicFadeOutSec: number; // seconds
   bgMusicLoop: boolean; // loop the track to fill the main video duration
   bgMusicAiEnabled: boolean; // enable AI SRT-based vocalless background music section
+  bgMusicSmartMode?: 'static' | 'python' | 'warm_mix' | 'gemini' | 'both'; // automatic smart music dynamics
+  bgMusicDuckLevel?: number; // 0.05..0.95 (ducked music level during speech)
+  vhsGlitchSfxVolume?: number; // 0..1 (linked VHS glitch transition sound effect volume)
   // Update #5 AI background, smart auto-face & speaker reference controls
   aiBgProvider: AiBgProvider;
   aiBgUseImage: boolean;
@@ -247,6 +273,9 @@ export const DEFAULT_SHORTS_TEMPLATE: ShortsTemplateConfig = {
   bgMusicFadeOutSec: 2,
   bgMusicLoop: true,
   bgMusicAiEnabled: true,
+  bgMusicSmartMode: 'python',
+  bgMusicDuckLevel: 0.30,
+  vhsGlitchSfxVolume: 0.55,
   aiBgProvider: 'coverr',
   aiBgUseImage: false,
   aiBgApplyEffects: true,
@@ -382,8 +411,10 @@ export interface ShortsCardLayout {
  * and mirrored in the generated Python/Colab/Flask renderers.
  */
 export function computeShortsCardLayout(tpl: ShortsTemplateConfig): ShortsCardLayout {
-  const cardW = Math.max(240, Math.min(tpl.width - 24, tpl.cardWidth));
-  const cardH = Math.max(180, Math.min(tpl.height - 80, tpl.cardHeight));
+  const rawCardW = Math.max(240, Math.min(tpl.width - 24, tpl.cardWidth));
+  const rawCardH = Math.max(180, Math.min(tpl.height - 80, tpl.cardHeight));
+  const cardW = Math.max(2, rawCardW - (rawCardW % 2));
+  const cardH = Math.max(2, rawCardH - (rawCardH % 2));
   const cardX = Math.max(0, Math.min(tpl.width - cardW, Math.round(tpl.cardX - cardW / 2)));
   const cardY = Math.max(0, Math.min(tpl.height - cardH, Math.round(tpl.cardY - cardH / 2)));
 
@@ -391,8 +422,11 @@ export function computeShortsCardLayout(tpl: ShortsTemplateConfig): ShortsCardLa
   const innerH = Math.max(80, cardH - pad * 2);
   const availW = Math.max(160, cardW - pad * 2);
   const ratio = Math.max(0.32, Math.min(0.6, tpl.videoWidthRatio));
-  const vidW = Math.round(Math.min(innerH, availW * ratio));
-  const vidH = Math.round(innerH);
+  const rawVidW = Math.round(Math.min(innerH, availW * ratio));
+  const rawVidH = Math.round(innerH);
+  // Guarantee even dimensions for libx264 yuv420p compatibility
+  const vidW = Math.max(2, rawVidW - (rawVidW % 2));
+  const vidH = Math.max(2, rawVidH - (rawVidH % 2));
   const vidX = cardX + pad;
   const vidY = cardY + Math.round((cardH - vidH) / 2);
 

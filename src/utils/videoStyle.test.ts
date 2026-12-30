@@ -15,15 +15,17 @@ import {
 } from '../types/videoStyle';
 import { buildShortsSpec, generateShortsFfmpegCommand } from './shortsExport';
 
-test('BUILT_IN_VIDEO_STYLES includes Music Player + EQ Card, VHS Red Grunge, and VHS2 (no subtitles)', () => {
+test('BUILT_IN_VIDEO_STYLES includes Music Player + EQ Card, VHS Red Grunge, and VHS2 (with subtitles & even dims)', () => {
   assert.equal(BUILT_IN_VIDEO_STYLES.length, 3);
   assert.equal(VHS_RED_GRUNGE_STYLE.id, 'vhs_red_grunge_locked_off_talkhead');
   assert.equal(VHS_RED_GRUNGE_STYLE.rendererKind, 'vhs-grunge');
   assert.equal(VHS2_FILM_STRIP_STYLE.id, 'vhs2_film_strip_talkhead');
   assert.equal(VHS2_FILM_STRIP_STYLE.name, 'VHS2');
   assert.equal(VHS2_FILM_STRIP_STYLE.rendererKind, 'vhs2');
-  const vhs2Ids = VHS2_FILM_STRIP_STYLE.motion_and_vfx_palette.map((p) => p.id);
-  assert.ok(!vhs2Ids.includes('sentence_subtitles_highlight_bar'), 'VHS2 must exclude subtitles');
+  const vhs2Fx = buildBlueprintFfmpegFilters(VHS2_FILM_STRIP_STYLE, 1080, 1920);
+  assert.equal(vhs2Fx.filmWinW % 2, 0, 'VHS2 filmWinW must be even');
+  assert.equal(vhs2Fx.filmWinH % 2, 0, 'VHS2 filmWinH must be even (fixes 1431 odd height bug)');
+  assert.equal(vhs2Fx.filmWinH, 1430);
   const ids = VHS_RED_GRUNGE_STYLE.motion_and_vfx_palette.map((p) => p.id);
   for (const required of [
     'film_strip_frame_mask',

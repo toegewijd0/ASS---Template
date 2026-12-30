@@ -3,6 +3,7 @@ import test from 'node:test';
 import {
   buildChannelAssDocument,
   buildDefaultChannelPreset,
+  extractChannelPresetMetrics,
   parseChannelAssPreset,
 } from './channelAss.ts';
 import { mergeAssDocuments } from './subtitles.ts';
@@ -113,3 +114,44 @@ Dialogue: 10,0:00:00.00,0:00:03.00,Default,,0,0,0,,Hello World
   assert.match(merged, /Masaf Fars/);
   assert.match(merged, /Hello World/);
 });
+
+test('preservePresetStyles keeps uploaded custom style lines verbatim instead of overwriting with defaults', () => {
+  const rawAss = `[Script Info]
+ScriptType: v4.00+
+PlayResX: 1080
+PlayResY: 1920
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: CustomTop,Vazirmatn,28,&H0088EEFF,&H000000FF,&H00112233,&H80000000,-1,0,0,0,100,100,3.5,0,1,2,1,5,10,10,10,1
+Style: CustomMain,IRANSansX,50,&H00FFE0AA,&H000000FF,&H00000000,&H64000000,-1,0,0,0,100,100,1.5,0,1,3,2,5,10,10,10,1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 5,0:00:00.00,0:00:10.00,CustomTop,,0,0,0,,{\\an5\\pos(540,1590)}@custom
+Dialogue: 6,0:00:00.00,0:00:10.00,CustomMain,,0,0,0,,{\\an5\\pos(540,1660)}My Channel
+`;
+  const preset = parseChannelAssPreset(rawAss, 'Uploaded Preset');
+  const metrics = extractChannelPresetMetrics(preset);
+  assert.equal(metrics.font, 'IRANSansX');
+  assert.equal(metrics.size, 50);
+  assert.equal(metrics.color, '#aae0ff');
+  assert.equal(metrics.spacing, 1.5);
+
+  const doc = buildChannelAssDocument({
+    preset,
+    width: 1080,
+    height: 1920,
+    durationSec: 20,
+    showHandle: true,
+    fontOverride: 'Georgia',
+    mainSizeOverride: 32,
+    colorOverride: '#ffffff',
+    spacingOverride: 4,
+    preservePresetStyles: true,
+  });
+  assert.match(doc, /Style: CustomTop,Vazirmatn,28,&H0088EEFF,/);
+  assert.match(doc, /Style: CustomMain,IRANSansX,50,&H00FFE0AA,/);
+  assert.doesNotMatch(doc, /Georgia/);
+});
+

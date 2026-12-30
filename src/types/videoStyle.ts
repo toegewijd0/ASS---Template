@@ -212,7 +212,7 @@ export const VHS2_FILM_STRIP_STYLE: VideoStyleBlueprint = {
   id: 'vhs2_film_strip_talkhead',
   name: 'VHS2',
   blueprint_name: 'vhs2_film_strip_talkhead',
-  subtitle: 'Reverse-engineered 35mm translucent sprocket frame, dusty rose-sepia grade, 22px CRT scanlines, audio-reactive glitch intro, red-smear dissolve & serrated 3-tier outro (no subtitles)',
+  subtitle: 'Reverse-engineered 35mm translucent sprocket frame, dusty rose-sepia grade, 22px CRT scanlines, audio-reactive glitch intro & scene cuts, red-smear dissolve & serrated 3-tier outro',
   isBuiltIn: true,
   rendererKind: 'vhs2',
   sourceType: 'builtin',
@@ -314,10 +314,11 @@ export const VHS2_FILM_STRIP_STYLE: VideoStyleBlueprint = {
   ],
   transition_palette: [
     { type: 'audio_vertical_glitch_reveal', duration_sec: 0.55, at: 'intro' },
+    { type: 'audio_vertical_glitch_cut', duration_sec: 0.45, at: 'scene_change' },
     { type: 'horizontal_red_crt_smear', duration_sec: 0.70, before: 'outro_title_card' },
   ],
   analysis_notes:
-    'Reverse-engineered directly from Source-VHS (720x1280). Scales dynamically to any main video resolution, duration, and audio waveform. Subtitles are intentionally excluded so you can burn them separately.',
+    'Reverse-engineered directly from Source-VHS (720x1280). Scales dynamically to any main video resolution, duration, and audio waveform, with even-aligned video window dimensions, optional .ass subtitles, and audio-reactive glitch transitions at intro and scene changes.',
 };
 
 export function isVhsRendererKind(kind: VideoStyleBlueprint['rendererKind'] | string | undefined): boolean {
@@ -548,10 +549,13 @@ export function buildBlueprintFfmpegFilters(
       : 6;
   const filmWinX = Math.round(width * (isVhs2 ? Number(strip?.window_x_ratio ?? 0.028) : 0.025));
   const filmWinY = isVhs2 ? filmBorderHeightPx : filmBorderHeightPx + Math.round(height * 0.01);
-  const filmWinW = Math.max(2, width - filmWinX * 2);
-  const filmWinH = isVhs2
+  const rawFilmWinW = Math.max(2, width - filmWinX * 2);
+  const rawFilmWinH = isVhs2
     ? Math.max(2, height - filmBorderHeightPx - filmBorderBottomPx)
     : Math.max(2, height - (filmBorderHeightPx + Math.round(height * 0.01)) * 2);
+  // Option A: guarantee even dimensions at the source for libx264 yuv420p compatibility (e.g. 1020x1431 -> 1020x1430)
+  const filmWinW = Math.max(2, rawFilmWinW - (rawFilmWinW % 2));
+  const filmWinH = Math.max(2, rawFilmWinH - (rawFilmWinH % 2));
 
   return {
     gradeFilters,

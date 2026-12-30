@@ -672,10 +672,10 @@ function drawVhs2OutroCard(
  * - 8-col translucent film-strip sprocket mask with warm blurred video bleed-through
  * - Dusty crimson-sepia analog color grade that kills greens/blues into rose-copper
  * - Bold ~22px sinusoidal horizontal CRT scanlines inside the footage window
- * - Dynamic audio-reactive vertical column displacement glitch reveal (0.00 - 0.55s)
+ * - Dynamic audio-reactive vertical column displacement glitch reveal at intro (0.00 - 0.55s) & scene cuts (0.45s)
  * - Horizontal red-crimson CRT tracking smear dissolve before outro (0.70s)
  * - Serrated vertical film-teeth 3-tier glowing outro card (final 2.9s)
- * - Subtitles intentionally excluded (user burns them separately).
+ * - Supports optional .ass subtitles and merged.ass preview.
  */
 export function renderVhs2BlueprintScene(params: {
   ctx: CanvasRenderingContext2D;
@@ -688,6 +688,9 @@ export function renderVhs2BlueprintScene(params: {
   currentTime: number;
   effectiveDuration: number;
   mode: 'preview' | 'overlay';
+  subtitleDoc?: ParsedPreviewSubtitleDoc | null;
+  previewMergedAss?: boolean;
+  mergedDoc?: ParsedPreviewSubtitleDoc | null;
 }) {
   const {
     ctx,
@@ -700,6 +703,9 @@ export function renderVhs2BlueprintScene(params: {
     currentTime,
     effectiveDuration,
     mode,
+    subtitleDoc = null,
+    previewMergedAss = false,
+    mergedDoc = null,
   } = params;
   const { width, height } = tpl;
 
@@ -719,8 +725,10 @@ export function renderVhs2BlueprintScene(params: {
   const botH = Math.round(height * botRatio);
   const winX = Math.round(width * xRatio);
   const winY = topH;
-  const winW = width - winX * 2;
-  const winH = height - topH - botH;
+  const rawWinW = width - winX * 2;
+  const rawWinH = height - topH - botH;
+  const winW = Math.max(2, rawWinW - (rawWinW % 2));
+  const winH = Math.max(2, rawWinH - (rawWinH % 2));
 
   ctx.clearRect(0, 0, width, height);
 
@@ -768,7 +776,18 @@ export function renderVhs2BlueprintScene(params: {
     const mW = mainEl instanceof HTMLVideoElement ? mainEl.videoWidth : mainEl.naturalWidth;
     const mH = mainEl instanceof HTMLVideoElement ? mainEl.videoHeight : mainEl.naturalHeight;
 
-    // Intro audio-reactive vertical column displacement glitch (0.00 - 0.55s)
+    // Audio-reactive vertical column displacement glitch at intro (0.00 - 0.55s) AND at scene cuts (0.45s)
+    const sceneCutDur = 0.45;
+    let activeCutStart: number | null = null;
+    if (faceTrack && Array.isArray(faceTrack.targets) && faceTrack.targets.length > 1) {
+      for (let i = 1; i < faceTrack.targets.length; i++) {
+        const st = Number(faceTrack.targets[i].startTime ?? 0);
+        if (st > introDur + 0.3 && st < smearStart - 0.2 && currentTime >= st && currentTime < st + sceneCutDur) {
+          activeCutStart = st;
+          break;
+        }
+      }
+    }
     if (currentTime >= 0 && currentTime < introDur) {
       const fadeIn = Number(intro?.fade_in_sec ?? 0.18);
       if (currentTime < fadeIn) {
@@ -797,6 +816,29 @@ export function renderVhs2BlueprintScene(params: {
         ctx.restore();
       }
       ctx.globalAlpha = 1;
+      ctx.filter = 'none';
+    } else if (activeCutStart !== null) {
+      const localT = currentTime - activeCutStart;
+      ctx.filter = 'sepia(76%) hue-rotate(-28deg) saturate(134%) contrast(124%) brightness(94%)';
+      const cols = 48;
+      const colW = winW / cols;
+      const progress = Math.max(0, Math.min(1, localT / sceneCutDur));
+      const strength = Math.sin(progress * Math.PI) * winH * 0.34;
+      for (let c = 0; c < cols; c++) {
+        const fft =
+          frame && frame.values.length > 0
+            ? frame.values[Math.min(frame.values.length - 1, Math.floor((c / cols) * frame.values.length))]
+            : 0.45;
+        const env = Math.sin((c / Math.max(1, cols - 1)) * Math.PI);
+        const wave = Math.sin(c * 1.05 + currentTime * 46) * 0.65 + Math.cos(c * 2.1 - currentTime * 33) * 0.35;
+        const dy = Math.round(wave * (0.35 + fft * 0.95) * (0.35 + env) * strength);
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(winX + c * colW, winY, colW + 1, winH);
+        ctx.clip();
+        drawCoverImage(ctx, mainEl, mW, mH, winX, winY + dy, winW, winH, tpl, faceTrack, currentTime);
+        ctx.restore();
+      }
       ctx.filter = 'none';
     } else if (currentTime >= smearStart && currentTime < outroStart) {
       // Pre-outro horizontal dark red-crimson CRT tracking smear dissolve
@@ -868,13 +910,24 @@ export function renderVhs2BlueprintScene(params: {
   // Translucent 8-column film-strip mask letting warm blurred frame bleed through sprocket holes
   drawVhs2SprocketBarMask(ctx, width, height, topH, botH, winX, winY, winW, winH, winR, bleedAlpha);
 
-  // Optional live equalizer (NO forced subtitles — user burns subtitles separately!)
+  // When "Preview: merged.ass" switch is ON, render the exact merged.ass (EQ + channel.ass + subtitles)
+  if (mode === 'preview' && previewMergedAss && mergedDoc) {
+    drawAssSubtitlesAtTime(ctx, mergedDoc, currentTime, width, height);
+    return;
+  }
+
+  // Optional live equalizer
   if (tpl.showEqualizer) {
     ctx.save();
     ctx.translate(width / 2 + tpl.eqXOffset, tpl.eqY);
     ctx.scale(tpl.eqScale, tpl.eqScale);
     drawEqualizerAtOrigin(ctx, eqConfig, frame);
     ctx.restore();
+  }
+
+  // Optional live subtitles preview
+  if (mode === 'preview' && subtitleDoc) {
+    drawAssSubtitlesAtTime(ctx, subtitleDoc, currentTime, width, height);
   }
 
   // Optional channel handle watermark

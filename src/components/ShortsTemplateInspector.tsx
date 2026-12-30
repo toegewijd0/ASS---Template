@@ -1,16 +1,24 @@
-import { AlertTriangle, Camera, Check, ChevronDown, ChevronRight, Copy, Download, FileArchive, FileJson, FolderOpen, Link2, Loader2, Music, Plus, RotateCcw, Search, Sparkles, Trash2, Upload } from 'lucide-react';
+import { AlertTriangle, ArrowDown, ArrowUp, Camera, Check, ChevronDown, ChevronRight, CloudUpload, Copy, Download, Eye, EyeOff, FileArchive, FileJson, FolderOpen, Link2, Loader2, Music, Plus, RotateCcw, Scissors, Search, Sparkles, Trash2, Upload } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   adaptTemplateForResolution,
   type AiBgProvider,
   type AutoFaceEngine,
+  type BackgroundLayer,
   type BackgroundMode,
+  type BgBlendMode,
   type MediaFitMode,
   type ShortsTemplateConfig,
   VIDEO_FORMAT_PRESETS,
   X264_PRESETS,
   type X264Preset,
 } from '../types/template';
+import {
+  DriveAuthError,
+  getCachedDriveToken,
+  signInToGoogleDrive,
+  uploadMediaToDriveBank,
+} from '../utils/googleDrive';
 import { isVhsRendererKind, type VideoStyleBlueprint } from '../types/videoStyle';
 import type { ParsedFaceTrack, RecordedFaceTrackPlan } from '../utils/faceFraming';
 import { extractSrtFromJsonText, type ExtractedSrtResult } from '../utils/jsonSrtExtractor';
@@ -27,14 +35,23 @@ import {
   validateAndBuildCustomStyle,
 } from '../utils/motionBackgrounds';
 import { generateBatchBgPrerenderScript } from '../utils/motionBatchPrerender';
+import type { BgMusicSmartMode, MusicDynamicsPlan } from '../utils/musicDynamics';
 import type { SidebarSectionId, StylePresetStore } from '../utils/stylePresets';
+import { clampSplitWordsCount, splitSrtByWordsMasaf } from '../utils/masafSplitLine';
 import type { SubtitleStyleTemplate } from '../utils/subtitles';
 import {
   type ChannelAssPreset,
   parseChannelAssPreset,
 } from '../utils/channelAss';
+import type {
+  AiEditorMemoryStore,
+  AiEditorSuggestion,
+  SavedTransitionPreset,
+  TimelineTransitionMarker,
+} from '../types/transitions';
+import { AiEditorPanel } from './AiEditorPanel';
 
-export type InspectorSubTab = 'styles' | 'layout' | 'background' | 'audio' | 'subtitles' | 'face' | 'ai';
+export type InspectorSubTab = 'styles' | 'layout' | 'background' | 'audio' | 'subtitles' | 'face' | 'ai-editor';
 
 export interface InstalledCustomFont {
   filename: string;
@@ -125,16 +142,29 @@ interface ShortsTemplateInspectorProps {
   isAnalyzingBgMusic?: boolean;
   bgMusicPlanError?: string | null;
   onAnalyzeSrtForBgMusic?: () => void;
+  bgMusicDynamicsPlan?: MusicDynamicsPlan | null;
+  bgMusicDynamicsPath?: string | null;
+  isGeneratingMusicDynamics?: boolean;
+  bgMusicDynamicsError?: string | null;
+  onGenerateMusicDynamics?: () => void;
+  onClearMusicDynamics?: () => void;
   activeProjectId?: string | null;
   onUploadBgMusic?: (file: File) => void;
-  onAttachGeneratedBgMusic?: (item: { name: string; savedPath: string }) => void;
+  onAttachGeneratedBgMusic?: (item: {
+    name: string;
+    savedPath?: string;
+    directUrl?: string;
+    directExt?: string;
+    keyEnv?: string;
+    title?: string;
+  }) => void;
   onClearBgMusic?: () => void;
   onLoadSrtFromJson?: (srtText: string, sourceField: string, cueCount: number) => void;
   mainMediaName?: string | null;
   isGeneratingGeminiSrt?: boolean;
   geminiSrtStatus?: string | null;
   geminiSrtError?: string | null;
-  onGenerateGeminiSrt?: (options: { file?: File; language: string }) => void;
+  onGenerateGeminiSrt?: (options: { file?: File; language: string; maxWordsPerLine?: number }) => void;
   fontsDir: string;
   customFonts: InstalledCustomFont[];
   isBusyFont: boolean;
@@ -202,6 +232,22 @@ interface ShortsTemplateInspectorProps {
   onSaveChannelPreset?: (preset: ChannelAssPreset) => Promise<void> | void;
   onDeleteChannelPreset?: (presetId: string) => Promise<void> | void;
   onDownloadChannelAss?: () => void;
+  // Transitions & Ai-Editor
+  transitionsBank?: SavedTransitionPreset[];
+  transitionMarkers?: TimelineTransitionMarker[];
+  aiEditorMemory?: AiEditorMemoryStore;
+  capturePreviewFrame?: () => string | null;
+  onSeekTime?: (timeSec: number) => void;
+  onAddTransitionMarker?: (timeSec: number, tag?: string, note?: string) => void;
+  onApplyAiZoom?: (zoom: number, timeSec: number) => void;
+  onRecordAiEditorFeedback?: (input: {
+    suggestion: AiEditorSuggestion;
+    rating: 'good' | 'bad';
+    note?: string;
+    applied?: boolean;
+  }) => void;
+  onDeleteAiEditorFeedback?: (entryId: string) => void;
+  onClearAiEditorMemory?: () => void;
 }
 
 const SUB_TABS: Array<{ id: InspectorSubTab; label: string }> = [
@@ -211,7 +257,7 @@ const SUB_TABS: Array<{ id: InspectorSubTab; label: string }> = [
   { id: 'audio', label: 'Audio' },
   { id: 'subtitles', label: 'Subs' },
   { id: 'face', label: 'Face' },
-  { id: 'ai', label: 'AI' },
+  { id: 'ai-editor', label: 'Ai-Editor' },
 ];
 
 export function ShortsTemplateInspector({
@@ -267,6 +313,12 @@ export function ShortsTemplateInspector({
   isAnalyzingBgMusic = false,
   bgMusicPlanError,
   onAnalyzeSrtForBgMusic,
+  bgMusicDynamicsPlan,
+  bgMusicDynamicsPath,
+  isGeneratingMusicDynamics = false,
+  bgMusicDynamicsError,
+  onGenerateMusicDynamics,
+  onClearMusicDynamics,
   activeProjectId,
   onUploadBgMusic,
   onAttachGeneratedBgMusic,
@@ -331,6 +383,16 @@ export function ShortsTemplateInspector({
   onSaveChannelPreset,
   onDeleteChannelPreset,
   onDownloadChannelAss,
+  transitionsBank = [],
+  transitionMarkers = [],
+  aiEditorMemory = { entries: [], updatedAt: '' },
+  capturePreviewFrame,
+  onSeekTime,
+  onAddTransitionMarker,
+  onApplyAiZoom,
+  onRecordAiEditorFeedback,
+  onDeleteAiEditorFeedback,
+  onClearAiEditorMemory,
 }: ShortsTemplateInspectorProps) {
   const [subTab, setSubTab] = useState<InspectorSubTab>('layout');
   const [showChannelPasteBox, setShowChannelPasteBox] = useState(false);
@@ -385,7 +447,7 @@ export function ShortsTemplateInspector({
   const [aiError, setAiError] = useState<string | null>(null);
 
   useEffect(() => {
-    if (subTab !== 'ai') return;
+    if (subTab !== 'ai-editor') return;
     let active = true;
     fetch('/api/ai/providers')
       .then((r) => (r.ok ? r.json() : null))
@@ -502,6 +564,9 @@ export function ShortsTemplateInspector({
   const geminiMediaInputRef = useRef<HTMLInputElement | null>(null);
   const jsonSrtInputRef = useRef<HTMLInputElement | null>(null);
   const [geminiLanguage, setGeminiLanguage] = useState('auto');
+  const [geminiMaxWords, setGeminiMaxWords] = useState(4);
+  const [masafSplitWords, setMasafSplitWords] = useState(4);
+  const [masafSplitStatus, setMasafSplitStatus] = useState<string | null>(null);
   const fontInputRef = useRef<HTMLInputElement | null>(null);
   const videoStyleJsonFileRef = useRef<HTMLInputElement | null>(null);
   const videoStyleZipFileRef = useRef<HTMLInputElement | null>(null);
@@ -542,6 +607,200 @@ export function ShortsTemplateInspector({
     setMozartPrompt(bgMusicPlan.mozartPrompt);
     setMozartInstrumental(true);
   }, [bgMusicPlan]);
+
+  // Playable AI Music Search state (inline <audio controls> + direct URL auto-download)
+  interface AiMusicTrackCandidate {
+    id: string;
+    provider: string;
+    title: string;
+    artist?: string;
+    durationSec?: number;
+    license?: string;
+    ext: string;
+    downloadUrl: string;
+    streamUrl: string;
+  }
+  const [aiTrackQuery, setAiTrackQuery] = useState('');
+  const [aiTracks, setAiTracks] = useState<AiMusicTrackCandidate[]>([]);
+  const [aiTrackSearching, setAiTrackSearching] = useState(false);
+  const [aiTrackError, setAiTrackError] = useState<string | null>(null);
+  const [aiTrackStatus, setAiTrackStatus] = useState<string | null>(null);
+  const [aiTrackWarnings, setAiTrackWarnings] = useState<string[]>([]);
+  const [aiTrackBusyId, setAiTrackBusyId] = useState<string | null>(null);
+
+  const handleSearchPlayableMusic = async (overrideQuery?: string) => {
+    const q = (overrideQuery ?? aiTrackQuery).trim();
+    if (!q) return;
+    setAiTrackQuery(q);
+    setAiTrackSearching(true);
+    setAiTrackError(null);
+    setAiTrackWarnings([]);
+    setAiTrackStatus(null);
+    try {
+      const resp = await fetch('/api/ai/search-music', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ query: q, provider: 'auto', instrumentalOnly: true }),
+      });
+      const data = (await resp.json().catch(() => ({}))) as {
+        candidates?: AiMusicTrackCandidate[];
+        warnings?: string[];
+        error?: string;
+      };
+      if (!resp.ok) throw new Error(data.error || `Music search failed (HTTP ${resp.status}).`);
+      const list = Array.isArray(data.candidates) ? data.candidates : [];
+      setAiTracks(list);
+      setAiTrackWarnings(Array.isArray(data.warnings) ? data.warnings : []);
+      if (list.length === 0) {
+        setAiTrackStatus('No playable tracks found for that query. Try a simpler instrumental phrase.');
+      }
+    } catch (err) {
+      setAiTrackError(err instanceof Error ? err.message : 'Music search failed.');
+    } finally {
+      setAiTrackSearching(false);
+    }
+  };
+
+  // Auto-run playable search when a fresh AI SRT music plan arrives
+  const lastAutoSearchRef = useRef<string | null>(null);
+  useEffect(() => {
+    const firstQ = bgMusicPlan?.searchQueries?.[0];
+    if (!firstQ || template.bgMusicAiEnabled === false) return;
+    const stamp = `${bgMusicPlan?.updatedAt || ''}:${firstQ}`;
+    if (lastAutoSearchRef.current === stamp) return;
+    lastAutoSearchRef.current = stamp;
+    void handleSearchPlayableMusic(firstQ);
+  }, [bgMusicPlan, template.bgMusicAiEnabled]);
+
+  const handleUsePlayableTrack = async (track: AiMusicTrackCandidate, saveToDriveBank = false) => {
+    setAiTrackBusyId(track.id);
+    setAiTrackError(null);
+    setAiTrackStatus(null);
+    try {
+      const dlResp = await fetch('/api/ai/download-music', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ url: track.downloadUrl, title: track.title, ext: track.ext }),
+      });
+      const dlData = (await dlResp.json().catch(() => ({}))) as {
+        filename?: string;
+        savedPath?: string;
+        streamUrl?: string;
+        ext?: string;
+        mime?: string;
+        error?: string;
+      };
+      if (saveToDriveBank) {
+        if (!dlResp.ok || !dlData.streamUrl || !dlData.filename) {
+          throw new Error(dlData.error || 'Could not download track for Drive Bank.');
+        }
+        const blobResp = await fetch(dlData.streamUrl);
+        if (!blobResp.ok) throw new Error('Could not read downloaded audio.');
+        const blob = await blobResp.blob();
+        let token = getCachedDriveToken();
+        if (!token) token = (await signInToGoogleDrive()).accessToken;
+        try {
+          await uploadMediaToDriveBank(token, {
+            blob,
+            filename: dlData.filename,
+            mimeType: dlData.mime || blob.type || 'audio/mpeg',
+            subFolder: 'music',
+          });
+        } catch (err) {
+          if (err instanceof DriveAuthError) {
+            token = (await signInToGoogleDrive()).accessToken;
+            await uploadMediaToDriveBank(token, {
+              blob,
+              filename: dlData.filename,
+              mimeType: dlData.mime || blob.type || 'audio/mpeg',
+              subFolder: 'music',
+            });
+          } else {
+            throw err;
+          }
+        }
+        setAiTrackStatus(`Saved "${dlData.filename}" to Drive Footage Bank (music).`);
+        return;
+      }
+
+      onAttachGeneratedBgMusic?.({
+        name: dlData.filename || `${track.title.slice(0, 40).replace(/\s+/g, '_')}${track.ext || '.mp3'}`,
+        savedPath: dlResp.ok ? dlData.savedPath : undefined,
+        directUrl: track.downloadUrl,
+        directExt: dlData.ext || track.ext || '.mp3',
+        title: track.title,
+      });
+      setAiTrackStatus(`Attached "${track.title}" (auto-downloads inside Colab ONE-GO).`);
+    } catch (err) {
+      setAiTrackError(err instanceof Error ? err.message : 'Could not attach track.');
+    } finally {
+      setAiTrackBusyId(null);
+    }
+  };
+
+  // Multi-layer overlay background helpers
+  const bgLayers = useMemo<BackgroundLayer[]>(
+    () => (Array.isArray(template.bgLayers) ? template.bgLayers : []),
+    [template.bgLayers],
+  );
+  const handleAddBgLayer = () => {
+    const idx = bgLayers.length + 1;
+    const next: BackgroundLayer = {
+      id: `bgl_${Date.now().toString(36)}_${idx}`,
+      label: `Overlay Layer ${idx}`,
+      enabled: true,
+      mode: 'motion',
+      motionStyle: template.motionBgStyle,
+      baseColor: template.motionBgBaseColor,
+      accentColor: template.motionBgAccentColor,
+      speed: template.motionBgSpeed,
+      intensity: Math.min(1, template.motionBgIntensity),
+      opacity: 0.4,
+      blendMode: 'screen',
+      fit: 'cover',
+      blur: 0,
+      dim: 0,
+    };
+    onChange({ bgLayers: [...bgLayers, next] });
+  };
+  const updateBgLayer = (id: string, patch: Partial<BackgroundLayer>) => {
+    onChange({
+      bgLayers: bgLayers.map((l) => (l.id === id ? { ...l, ...patch } : l)),
+    });
+  };
+  const moveBgLayer = (id: string, dir: -1 | 1) => {
+    const i = bgLayers.findIndex((l) => l.id === id);
+    if (i < 0) return;
+    const j = i + dir;
+    if (j < 0 || j >= bgLayers.length) return;
+    const copy = [...bgLayers];
+    const [item] = copy.splice(i, 1);
+    copy.splice(j, 0, item);
+    onChange({ bgLayers: copy });
+  };
+  const deleteBgLayer = (id: string) => {
+    onChange({ bgLayers: bgLayers.filter((l) => l.id !== id) });
+  };
+  const handleUploadBgLayerFile = async (id: string, file: File) => {
+    try {
+      const form = new FormData();
+      form.append('media', file, file.name);
+      const resp = await fetch('/api/bg-cache/upload', { method: 'POST', body: form });
+      const data = (await resp.json().catch(() => ({}))) as {
+        item?: { name: string; relPath: string; streamUrl: string; kind: string };
+      };
+      if (!resp.ok || !data.item) return;
+      updateBgLayer(id, {
+        mode: 'custom',
+        mediaKind: data.item.kind === 'video' ? 'video' : 'image',
+        mediaName: data.item.name,
+        mediaPath: data.item.relPath,
+        mediaUrl: data.item.streamUrl,
+      });
+    } catch {
+      // ignore transient upload errors
+    }
+  };
 
   const handleGenerateMozartMusic = async () => {
     const prompt = mozartPrompt.trim();
@@ -1227,11 +1486,6 @@ export function ShortsTemplateInspector({
                 </h3>
                 <SectionDefaultButton onClick={() => onResetSection?.('outro')} />
               </div>
-              {activeVideoStyle?.rendererKind === 'vhs2' && (
-                <p className="text-[10px] leading-relaxed text-[#8B939E]">
-                  Subtitles are intentionally excluded in VHS2 so you can burn them separately.
-                </p>
-              )}
               <label className="block text-[11px] text-[#9AA2AE]">
                 <span className="mb-1 block">Tier 1 · Speaker / Channel</span>
                 <input
@@ -2019,6 +2273,237 @@ export function ShortsTemplateInspector({
             </>
           )}
 
+          {/* ── Overlay Background Layers Stack (composited above base background) ── */}
+          <div className="space-y-2.5 rounded-lg border border-[#2E343D] bg-[#121417] p-3">
+            <div className="flex items-center justify-between gap-2">
+              <div>
+                <h3 className="text-[11px] font-semibold text-[#E6E9ED]">
+                  Overlay Background Layers ({bgLayers.length})
+                </h3>
+                <p className="text-[9.5px] text-[#8B939E]">
+                  Stack extra motion graphics, videos, or images above the base background with blend modes &amp; opacity.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={handleAddBgLayer}
+                className="inline-flex h-7 shrink-0 items-center gap-1 rounded bg-[#E86A33] px-2 text-[10.5px] font-semibold text-[#111315] hover:bg-[#F07A46]"
+              >
+                <Plus className="h-3 w-3" aria-hidden="true" />
+                <span>Add layer</span>
+              </button>
+            </div>
+
+            {bgLayers.length === 0 ? (
+              <p className="rounded border border-dashed border-[#2C323B] bg-[#0F1114] px-2.5 py-2 text-[10px] text-[#7E8794]">
+                No extra overlay layers yet. Click <span className="font-semibold text-[#CBD2DC]">Add layer</span> to blend another motion loop, image, or video on top.
+              </p>
+            ) : (
+              <div className="space-y-2">
+                {bgLayers.map((layer, idx) => (
+                  <div key={layer.id} className="space-y-2 rounded-md border border-[#262B33] bg-[#0F1114] p-2.5">
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => updateBgLayer(layer.id, { enabled: layer.enabled === false })}
+                        aria-label={layer.enabled === false ? 'Enable layer' : 'Disable layer'}
+                        className={`inline-flex h-6 w-6 items-center justify-center rounded border ${
+                          layer.enabled === false
+                            ? 'border-[#2E343D] text-[#66707D]'
+                            : 'border-[#2E4D3B] bg-[#14231A] text-[#9CE3B8]'
+                        }`}
+                      >
+                        {layer.enabled === false ? <EyeOff className="h-3 w-3" /> : <Eye className="h-3 w-3" />}
+                      </button>
+                      <input
+                        type="text"
+                        value={layer.label}
+                        onChange={(e) => updateBgLayer(layer.id, { label: e.target.value })}
+                        aria-label={`Layer ${idx + 1} label`}
+                        className="h-6 min-w-0 flex-1 rounded border border-[#2A3038] bg-[#16191D] px-1.5 text-[10.5px] font-medium text-[#E6E9ED]"
+                      />
+                      <button
+                        type="button"
+                        disabled={idx === 0}
+                        onClick={() => moveBgLayer(layer.id, -1)}
+                        aria-label="Move layer up"
+                        className="inline-flex h-6 w-6 items-center justify-center rounded border border-[#2A3038] text-[#9AA2AE] hover:text-[#E6E9ED] disabled:opacity-35"
+                      >
+                        <ArrowUp className="h-3 w-3" />
+                      </button>
+                      <button
+                        type="button"
+                        disabled={idx === bgLayers.length - 1}
+                        onClick={() => moveBgLayer(layer.id, 1)}
+                        aria-label="Move layer down"
+                        className="inline-flex h-6 w-6 items-center justify-center rounded border border-[#2A3038] text-[#9AA2AE] hover:text-[#E6E9ED] disabled:opacity-35"
+                      >
+                        <ArrowDown className="h-3 w-3" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => deleteBgLayer(layer.id)}
+                        aria-label="Delete layer"
+                        className="inline-flex h-6 w-6 items-center justify-center rounded border border-[#5A2D2C] bg-[#241414] text-[#F4A6A3]"
+                      >
+                        <Trash2 className="h-3 w-3" />
+                      </button>
+                    </div>
+
+                    <div className="grid grid-cols-2 gap-1.5 text-[10px] text-[#9AA2AE]">
+                      <label>
+                        <span className="mb-0.5 block">Source</span>
+                        <select
+                          value={layer.mode}
+                          onChange={(e) =>
+                            updateBgLayer(layer.id, { mode: e.target.value as 'motion' | 'custom' | 'default' })
+                          }
+                          className="h-7 w-full rounded border border-[#2E343D] bg-[#16191D] px-1.5 text-[10px] text-[#E6E9ED]"
+                        >
+                          <option value="motion">Motion graphics</option>
+                          <option value="custom">Custom image / video</option>
+                          <option value="default">Default ambient</option>
+                        </select>
+                      </label>
+                      <label>
+                        <span className="mb-0.5 block">Blend mode</span>
+                        <select
+                          value={layer.blendMode || 'normal'}
+                          onChange={(e) =>
+                            updateBgLayer(layer.id, { blendMode: e.target.value as BgBlendMode })
+                          }
+                          className="h-7 w-full rounded border border-[#2E343D] bg-[#16191D] px-1.5 text-[10px] text-[#E6E9ED]"
+                        >
+                          <option value="normal">Normal</option>
+                          <option value="screen">Screen</option>
+                          <option value="multiply">Multiply</option>
+                          <option value="overlay">Overlay</option>
+                          <option value="lighten">Lighten</option>
+                          <option value="darken">Darken</option>
+                        </select>
+                      </label>
+                    </div>
+
+                    {layer.mode === 'motion' && (
+                      <div className="space-y-1.5">
+                        <select
+                          value={layer.motionStyle || template.motionBgStyle}
+                          onChange={(e) => updateBgLayer(layer.id, { motionStyle: e.target.value })}
+                          aria-label="Layer motion style"
+                          className="h-7 w-full rounded border border-[#2E343D] bg-[#16191D] px-1.5 text-[10px] text-[#E6E9ED]"
+                        >
+                          {allMotionPresets.map((p) => (
+                            <option key={p.id} value={p.id}>{p.name}</option>
+                          ))}
+                        </select>
+                        <div className="grid grid-cols-2 gap-2 text-[10px] text-[#9AA2AE]">
+                          <label className="flex items-center justify-between gap-1">
+                            <span>Base</span>
+                            <input
+                              type="color"
+                              value={layer.baseColor || template.motionBgBaseColor}
+                              onChange={(e) => updateBgLayer(layer.id, { baseColor: e.target.value })}
+                              className="h-5 w-7 cursor-pointer rounded border border-[#2F353F] bg-[#111315] p-0.5"
+                            />
+                          </label>
+                          <label className="flex items-center justify-between gap-1">
+                            <span>Accent</span>
+                            <input
+                              type="color"
+                              value={layer.accentColor || template.motionBgAccentColor}
+                              onChange={(e) => updateBgLayer(layer.id, { accentColor: e.target.value })}
+                              className="h-5 w-7 cursor-pointer rounded border border-[#2F353F] bg-[#111315] p-0.5"
+                            />
+                          </label>
+                        </div>
+                        <SliderRow
+                          id={`bgl-spd-${layer.id}`}
+                          label="Speed"
+                          value={layer.speed ?? template.motionBgSpeed}
+                          min={0.2}
+                          max={2.5}
+                          step={0.05}
+                          display={`${(layer.speed ?? template.motionBgSpeed).toFixed(2)}×`}
+                          onChange={(speed) => updateBgLayer(layer.id, { speed })}
+                        />
+                        <SliderRow
+                          id={`bgl-int-${layer.id}`}
+                          label="Intensity"
+                          value={layer.intensity ?? template.motionBgIntensity}
+                          min={0.2}
+                          max={1.5}
+                          step={0.05}
+                          display={`${Math.round((layer.intensity ?? template.motionBgIntensity) * 100)}%`}
+                          onChange={(intensity) => updateBgLayer(layer.id, { intensity })}
+                        />
+                      </div>
+                    )}
+
+                    {layer.mode === 'custom' && (
+                      <div className="space-y-1.5">
+                        <div className="flex items-center gap-1.5">
+                          <label className="inline-flex h-7 flex-1 cursor-pointer items-center justify-center gap-1 rounded border border-[#2E343D] bg-[#181B1F] px-2 text-[10px] text-[#E6E9ED] hover:bg-[#232830]">
+                            <Upload className="h-3 w-3" aria-hidden="true" />
+                            <span className="truncate">{layer.mediaName || 'Upload image / video'}</span>
+                            <input
+                              type="file"
+                              accept="image/*,video/*"
+                              className="hidden"
+                              onChange={(e) => {
+                                const f = e.target.files?.[0];
+                                if (f) void handleUploadBgLayerFile(layer.id, f);
+                                e.target.value = '';
+                              }}
+                            />
+                          </label>
+                          <FitToggle value={layer.fit || 'cover'} onChange={(fit) => updateBgLayer(layer.id, { fit })} />
+                        </div>
+                        <input
+                          type="text"
+                          value={layer.mediaPath || ''}
+                          onChange={(e) => updateBgLayer(layer.id, { mediaPath: e.target.value })}
+                          placeholder="bg_cache/... or /content/drive/MyDrive/..."
+                          className="h-6 w-full rounded border border-[#2A3038] bg-[#16191D] px-1.5 font-mono text-[9.5px] text-[#CBD2DC] placeholder-[#5D6572]"
+                        />
+                        <SliderRow
+                          id={`bgl-blur-${layer.id}`}
+                          label="Blur"
+                          value={layer.blur ?? 0}
+                          min={0}
+                          max={24}
+                          step={1}
+                          display={`${layer.blur ?? 0} px`}
+                          onChange={(blur) => updateBgLayer(layer.id, { blur })}
+                        />
+                      </div>
+                    )}
+
+                    <SliderRow
+                      id={`bgl-op-${layer.id}`}
+                      label="Opacity"
+                      value={layer.opacity ?? 0.5}
+                      min={0}
+                      max={1}
+                      step={0.02}
+                      display={`${Math.round((layer.opacity ?? 0.5) * 100)}%`}
+                      onChange={(opacity) => updateBgLayer(layer.id, { opacity })}
+                    />
+                    <SliderRow
+                      id={`bgl-dim-${layer.id}`}
+                      label="Dim"
+                      value={layer.dim ?? 0}
+                      min={0}
+                      max={0.8}
+                      step={0.02}
+                      display={`${Math.round((layer.dim ?? 0) * 100)}%`}
+                      onChange={(dim) => updateBgLayer(layer.id, { dim })}
+                    />
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+
           {/* ── COLLAPSIBLE SUB-TAB: Pre-render / Batch Background Motion Styles ── */}
           <div className="overflow-hidden rounded-lg border border-[#2E343D] bg-[#121417]">
             <button
@@ -2678,7 +3163,7 @@ export function ShortsTemplateInspector({
                   className="hidden"
                   onChange={(e) => {
                     const f = e.target.files?.[0];
-                    if (f) onGenerateGeminiSrt({ file: f, language: geminiLanguage });
+                    if (f) onGenerateGeminiSrt({ file: f, language: geminiLanguage, maxWordsPerLine: geminiMaxWords });
                     e.target.value = '';
                   }}
                 />
@@ -2708,6 +3193,26 @@ export function ShortsTemplateInspector({
                     <option value="German">German</option>
                   </select>
                 </div>
+                <label className="flex items-center justify-between gap-2 text-[10px] text-[#9AA2AE]">
+                  <span>Max words per line (sooner cue end timings)</span>
+                  <input
+                    type="number"
+                    data-testid="gemini-srt-max-words-input"
+                    aria-label="Max words per subtitle line"
+                    min={1}
+                    max={12}
+                    step={1}
+                    value={geminiMaxWords}
+                    disabled={isGeneratingGeminiSrt}
+                    onChange={(e) => {
+                      const v = Number(e.target.value);
+                      if (Number.isFinite(v)) {
+                        setGeminiMaxWords(Math.max(1, Math.min(12, Math.round(v))));
+                      }
+                    }}
+                    className="h-6 w-14 rounded border border-[#2F353F] bg-[#111315] px-1.5 text-center font-mono text-[10px] text-[#E6E9ED] focus:border-[#E86A33] focus:outline-none disabled:opacity-50"
+                  />
+                </label>
                 <div className="flex gap-1.5">
                   <button
                     type="button"
@@ -2715,7 +3220,7 @@ export function ShortsTemplateInspector({
                     disabled={isGeneratingGeminiSrt}
                     onClick={() => {
                       if (mainMediaName) {
-                        onGenerateGeminiSrt({ language: geminiLanguage });
+                        onGenerateGeminiSrt({ language: geminiLanguage, maxWordsPerLine: geminiMaxWords });
                       } else {
                         geminiMediaInputRef.current?.click();
                       }
@@ -2763,11 +3268,78 @@ export function ShortsTemplateInspector({
             )}
             <textarea
               value={srtText}
-              onChange={(e) => onSrtTextChange(e.target.value)}
+              onChange={(e) => {
+                setMasafSplitStatus(null);
+                onSrtTextChange(e.target.value);
+              }}
               rows={5}
               placeholder={'1\n00:00:00,500 --> 00:00:03,200\nPaste or upload your .srt cues here'}
               className="studio-scroll w-full rounded-md border border-[#2F353F] bg-[#111315] p-2.5 font-mono text-[10px] leading-relaxed text-[#CBD2DC] placeholder-[#5D6572] focus:border-[#E86A33] focus:outline-none"
             />
+            <div className="space-y-1.5 rounded-md border border-[#2F353F] bg-[#14171D] p-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <label
+                  htmlFor="masaf-split-words-input"
+                  className="text-[10px] leading-tight text-[#9AA2AE]"
+                >
+                  Split Line <span className="text-[#CBD2DC]">(Masaf timing)</span> · words/line
+                </label>
+                <div className="flex items-center gap-1.5">
+                  <input
+                    id="masaf-split-words-input"
+                    type="number"
+                    data-testid="masaf-split-words-input"
+                    aria-label="Words per line for Split Line"
+                    min={1}
+                    max={20}
+                    step={1}
+                    value={masafSplitWords}
+                    onChange={(e) => {
+                      const v = Number(e.target.value);
+                      if (Number.isFinite(v)) {
+                        setMasafSplitWords(clampSplitWordsCount(v, 4));
+                        setMasafSplitStatus(null);
+                      }
+                    }}
+                    className="h-7 w-14 rounded border border-[#2F353F] bg-[#111315] px-1.5 text-center font-mono text-[10px] text-[#E6E9ED] focus:border-[#E86A33] focus:outline-none"
+                  />
+                  <button
+                    type="button"
+                    data-testid="masaf-split-line-btn"
+                    disabled={srtCueCount === 0}
+                    onClick={() => {
+                      const res = splitSrtByWordsMasaf(srtText, masafSplitWords);
+                      if (res.originalCueCount === 0) {
+                        setMasafSplitStatus('No valid SRT cues found to split.');
+                        return;
+                      }
+                      if (res.splitCueCount === 0) {
+                        setMasafSplitStatus(
+                          `All ${res.originalCueCount} cue${res.originalCueCount === 1 ? '' : 's'} already have ≤ ${masafSplitWords} word${masafSplitWords === 1 ? '' : 's'}.`,
+                        );
+                        return;
+                      }
+                      onSrtTextChange(res.srtText);
+                      setMasafSplitStatus(
+                        `Split ${res.splitCueCount} line${res.splitCueCount === 1 ? '' : 's'} → ${res.outputCueCount} cues (max ${masafSplitWords} word${masafSplitWords === 1 ? '' : 's'}/line, Masaf timing).`,
+                      );
+                    }}
+                    className="inline-flex h-7 items-center gap-1 rounded border border-[#3B4252] bg-[#1E232A] px-2.5 text-[10.5px] font-medium text-[#E6E9ED] hover:border-[#E86A33]/70 hover:bg-[#262C35] disabled:opacity-40"
+                  >
+                    <Scissors className="h-3 w-3 text-[#F6B86B]" aria-hidden="true" />
+                    <span>Split Line</span>
+                  </button>
+                </div>
+              </div>
+              {masafSplitStatus && (
+                <div
+                  data-testid="masaf-split-status"
+                  className="rounded border border-[#2E4D3B] bg-[#14231A] px-2 py-1 text-[10px] text-[#9CE3B8]"
+                >
+                  {masafSplitStatus}
+                </div>
+              )}
+            </div>
             {srtError && (
               <div className="rounded border border-[#6E2D2C] bg-[#2B1718] px-2.5 py-1.5 text-[10px] text-[#F4A6A3]">
                 {srtError}
@@ -3290,6 +3862,148 @@ export function ShortsTemplateInspector({
               <span>Loop music to fill the main video duration</span>
               <input type="checkbox" checked={template.bgMusicLoop} onChange={(e) => onChange({ bgMusicLoop: e.target.checked })} className="h-4 w-4 accent-[#E86A33]" />
             </label>
+
+            {/* Smart Dynamic Background Music Adjustment (Python Auto-Duck / Gemini AI / Both) */}
+            <div className="mt-2 space-y-2.5 rounded-md border border-[#2E343D] bg-[#14171D] p-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[11px] font-semibold text-[#E6E9ED]">Smart Music Dynamics</span>
+                <span className="font-mono text-[9.5px] uppercase tracking-wider text-[#F6B86B]">
+                  {(template.bgMusicSmartMode ?? 'python') === 'both'
+                    ? 'Python + Gemini'
+                    : (template.bgMusicSmartMode ?? 'python') === 'warm_mix'
+                      ? 'Warm Mix (Ref)'
+                      : template.bgMusicSmartMode ?? 'python'}
+                </span>
+              </div>
+              <div className="grid grid-cols-2 gap-1.5" role="group" aria-label="Smart music adjustment mode">
+                {(
+                  [
+                    { id: 'static', label: 'Static (Flat)' },
+                    { id: 'python', label: 'Python Auto-Duck' },
+                    { id: 'warm_mix', label: 'Warm Mix (Ref)' },
+                    { id: 'gemini', label: 'Gemini AI Curve' },
+                    { id: 'both', label: 'Both (Hybrid)' },
+                  ] as Array<{ id: BgMusicSmartMode; label: string }>
+                ).map((opt) => {
+                  const active = (template.bgMusicSmartMode ?? 'python') === opt.id;
+                  return (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      data-testid={`smart-music-mode-${opt.id}`}
+                      aria-pressed={active}
+                      onClick={() => onChange({ bgMusicSmartMode: opt.id })}
+                      className={`h-7 rounded border px-2 text-[10px] font-medium transition-colors ${
+                        opt.id === 'both' ? 'col-span-2 ' : ''
+                      }${
+                        active
+                          ? 'border-[#E86A33] bg-[#E86A33]/20 text-[#F6B86B]'
+                          : 'border-[#2E343D] bg-[#111315] text-[#9AA2AE] hover:border-[#414957] hover:text-[#E6E9ED]'
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  );
+                })}
+              </div>
+              {(template.bgMusicSmartMode ?? 'python') !== 'static' && (
+                <p className="text-[10px] leading-relaxed text-[#8B939E]">
+                  {(template.bgMusicSmartMode ?? 'python') === 'warm_mix'
+                    ? 'Reverse-engineered broadcast preset: levels center speech, widens & warms stereo music bed, ducks deeply under voice, and glues with a soft peak limiter.'
+                    : (template.bgMusicSmartMode ?? 'python') === 'python'
+                      ? 'FFmpeg sidechain ducking + vocal-pocket EQ automatically lowers music under speech and swells in pauses.'
+                      : (template.bgMusicSmartMode ?? 'python') === 'gemini'
+                        ? 'Gemini reads your timestamped SRT and builds a dynamic emotional volume curve across the video.'
+                        : 'Combines Gemini emotional macro-swells with real-time Python/FFmpeg speech ducking.'}
+                </p>
+              )}
+              {((template.bgMusicSmartMode ?? 'python') === 'python' ||
+                (template.bgMusicSmartMode ?? 'python') === 'warm_mix' ||
+                (template.bgMusicSmartMode ?? 'python') === 'both') && (
+                <SliderRow
+                  id="tpl-bg-music-duck"
+                  label="Duck level under speech"
+                  value={template.bgMusicDuckLevel ?? 0.3}
+                  min={0.05}
+                  max={0.95}
+                  step={0.05}
+                  display={`${Math.round((template.bgMusicDuckLevel ?? 0.3) * 100)}%`}
+                  onChange={(v) => onChange({ bgMusicDuckLevel: v })}
+                />
+              )}
+              {((template.bgMusicSmartMode ?? 'python') === 'gemini' ||
+                (template.bgMusicSmartMode ?? 'python') === 'both') && (
+                <div className="space-y-2">
+                  <div className="flex gap-1.5">
+                    <button
+                      type="button"
+                      data-testid="generate-music-dynamics-btn"
+                      disabled={isGeneratingMusicDynamics || !srtText.trim()}
+                      onClick={() => onGenerateMusicDynamics?.()}
+                      className="inline-flex h-8 flex-1 items-center justify-center gap-1.5 rounded-md border border-[#E86A33]/70 bg-[#E86A33]/18 px-2.5 text-[10.5px] font-semibold text-[#F6B86B] hover:bg-[#E86A33]/28 disabled:opacity-45"
+                    >
+                      {isGeneratingMusicDynamics ? (
+                        <>
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                          <span>Building AI curve…</span>
+                        </>
+                      ) : (
+                        <>
+                          <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
+                          <span>{bgMusicDynamicsPlan ? 'Regenerate AI Mix Curve' : 'Generate AI Mix Curve'}</span>
+                        </>
+                      )}
+                    </button>
+                    {bgMusicDynamicsPlan && onClearMusicDynamics && (
+                      <button
+                        type="button"
+                        onClick={() => onClearMusicDynamics()}
+                        aria-label="Clear AI music dynamics curve"
+                        className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-md border border-[#2E343D] bg-[#111315] text-[#8B939E] hover:text-[#F4A6A3]"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                      </button>
+                    )}
+                  </div>
+                  {bgMusicDynamicsError && (
+                    <div role="alert" className="rounded border border-[#6E2D2C] bg-[#2B1718] px-2 py-1 text-[10px] text-[#F4A6A3]">
+                      {bgMusicDynamicsError}
+                    </div>
+                  )}
+                  {bgMusicDynamicsPlan && (
+                    <div className="space-y-1.5 rounded border border-[#2A2F38] bg-[#101216] p-2 text-[10px]">
+                      <div className="text-[#CBD2DC]">{bgMusicDynamicsPlan.strategySummary}</div>
+                      <div className="max-h-28 space-y-1 overflow-y-auto studio-scroll pr-1">
+                        {bgMusicDynamicsPlan.segments.map((seg, i) => (
+                          <div key={`${seg.start_sec}-${i}`} className="flex items-center justify-between gap-2 font-mono text-[9.5px] text-[#9AA2AE]">
+                            <span>{seg.start_sec.toFixed(1)}–{seg.end_sec.toFixed(1)}s · {seg.mood_cue}</span>
+                            <span className="text-[#F6B86B]">{Math.round(seg.gain * 100)}%</span>
+                          </div>
+                        ))}
+                      </div>
+                      {bgMusicDynamicsPath && (
+                        <div className="truncate font-mono text-[9px] text-[#6E7681]">Saved: {bgMusicDynamicsPath}</div>
+                      )}
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+
+            {activeVideoStyle?.rendererKind === 'vhs2' && (
+              <div className="mt-2 rounded-md border border-[#2E343D] bg-[#14171D] p-2.5">
+                <SliderRow
+                  id="tpl-vhs-glitch-sfx-vol"
+                  label="VHS glitch transition SFX"
+                  value={template.vhsGlitchSfxVolume ?? 0.55}
+                  min={0}
+                  max={1}
+                  step={0.05}
+                  display={`${Math.round((template.vhsGlitchSfxVolume ?? 0.55) * 100)}%`}
+                  onChange={(v) => onChange({ vhsGlitchSfxVolume: v })}
+                />
+              </div>
+            )}
           </div>
 
           {/* AI SRT-based Vocalless Background Music Finder */}
@@ -3355,12 +4069,25 @@ export function ShortsTemplateInspector({
                     </div>
                     {bgMusicPlan.searchQueries.length > 0 && (
                       <div className="space-y-1 pt-1">
-                        <div className="text-[9.5px] font-medium text-[#8B939E]">Search vocalless royalty-free tracks:</div>
+                        <div className="text-[9.5px] font-medium text-[#8B939E]">Suggested queries (click to load playable tracks):</div>
                         <div className="space-y-1">
                           {bgMusicPlan.searchQueries.map((q) => (
                             <div key={q} className="flex items-center justify-between gap-1.5 rounded border border-[#262B33] bg-[#0E1115] px-2 py-1">
-                              <span className="min-w-0 truncate text-[#E6E9ED]">{q}</span>
+                              <button
+                                type="button"
+                                onClick={() => void handleSearchPlayableMusic(q)}
+                                className="min-w-0 flex-1 truncate text-left text-[#E6E9ED] hover:text-[#F6B86B]"
+                              >
+                                {q}
+                              </button>
                               <div className="flex shrink-0 items-center gap-1">
+                                <button
+                                  type="button"
+                                  onClick={() => void handleSearchPlayableMusic(q)}
+                                  className="rounded border border-[#E86A33]/60 bg-[#E86A33]/15 px-1.5 py-0.5 text-[9px] text-[#F6B86B] hover:bg-[#E86A33]/25"
+                                >
+                                  Search
+                                </button>
                                 <a
                                   href={`https://pixabay.com/music/search/${encodeURIComponent(q)}/`}
                                   target="_blank"
@@ -3368,14 +4095,6 @@ export function ShortsTemplateInspector({
                                   className="rounded border border-[#323842] bg-[#181B1F] px-1.5 py-0.5 text-[9px] text-[#9CE3B8] hover:border-[#9CE3B8]"
                                 >
                                   Pixabay
-                                </a>
-                                <a
-                                  href={`https://freesound.org/search/?q=${encodeURIComponent(q)}`}
-                                  target="_blank"
-                                  rel="noopener noreferrer"
-                                  className="rounded border border-[#323842] bg-[#181B1F] px-1.5 py-0.5 text-[9px] text-[#CBD2DC] hover:border-[#E86A33]"
-                                >
-                                  Freesound
                                 </a>
                               </div>
                             </div>
@@ -3390,6 +4109,88 @@ export function ShortsTemplateInspector({
                     )}
                   </div>
                 )}
+
+                {/* Playable free/instrumental audio search */}
+                <div className="space-y-2 rounded-md border border-[#2A2F38] bg-[#121519] p-2.5">
+                  <div className="flex items-center gap-1.5">
+                    <input
+                      type="text"
+                      value={aiTrackQuery}
+                      onChange={(e) => setAiTrackQuery(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') void handleSearchPlayableMusic();
+                      }}
+                      placeholder="Search playable audio (e.g. ambient drone, soft piano)..."
+                      className="h-7 min-w-0 flex-1 rounded border border-[#2F353F] bg-[#0D1014] px-2 text-[10.5px] text-[#E6E9ED] placeholder-[#5D6572] focus:border-[#E86A33] focus:outline-none"
+                    />
+                    <button
+                      type="button"
+                      disabled={aiTrackSearching || !aiTrackQuery.trim()}
+                      onClick={() => void handleSearchPlayableMusic()}
+                      className="inline-flex h-7 shrink-0 items-center gap-1 rounded bg-[#E86A33] px-2.5 text-[10px] font-semibold text-[#111315] hover:bg-[#F07A46] disabled:opacity-45"
+                    >
+                      {aiTrackSearching ? <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" /> : <Search className="h-3 w-3" aria-hidden="true" />}
+                      <span>Find</span>
+                    </button>
+                  </div>
+
+                  {aiTrackError && (
+                    <div role="alert" className="rounded border border-[#5A2D2C] bg-[#241414] px-2 py-1 text-[10px] text-[#F4A6A3]">
+                      {aiTrackError}
+                    </div>
+                  )}
+                  {aiTrackWarnings.length > 0 && (
+                    <div className="text-[9.5px] text-[#F6B86B]">{aiTrackWarnings.join(' · ')}</div>
+                  )}
+                  {aiTrackStatus && (
+                    <div className="rounded border border-[#2E4D3B] bg-[#14231A] px-2 py-1 text-[10px] text-[#9CE3B8]">
+                      {aiTrackStatus}
+                    </div>
+                  )}
+
+                  {aiTracks.length > 0 && (
+                    <div className="studio-scroll max-h-64 space-y-2 overflow-y-auto pr-0.5">
+                      {aiTracks.slice(0, 8).map((track) => {
+                        const busy = aiTrackBusyId === track.id;
+                        return (
+                          <div key={track.id} className="space-y-1.5 rounded border border-[#262B33] bg-[#0D1014] p-2">
+                            <div className="min-w-0">
+                              <div className="truncate text-[10.5px] font-medium text-[#E6E9ED]" title={track.title}>
+                                {track.title}
+                              </div>
+                              <div className="font-mono text-[9px] text-[#8B939E]">
+                                {track.provider}
+                                {track.durationSec ? ` · ${Math.round(track.durationSec)}s` : ''}
+                                {track.license ? ` · ${track.license}` : ''}
+                              </div>
+                            </div>
+                            <audio controls preload="none" src={track.streamUrl} className="h-7 w-full" />
+                            <div className="flex items-center gap-1.5">
+                              <button
+                                type="button"
+                                disabled={busy}
+                                onClick={() => void handleUsePlayableTrack(track, false)}
+                                className="inline-flex h-6 flex-1 items-center justify-center gap-1 rounded bg-[#E86A33] px-2 text-[9.5px] font-semibold text-[#111315] hover:bg-[#F07A46] disabled:opacity-50"
+                              >
+                                {busy ? <Loader2 className="h-2.5 w-2.5 animate-spin" aria-hidden="true" /> : <Check className="h-2.5 w-2.5" aria-hidden="true" />}
+                                <span>Use for Render</span>
+                              </button>
+                              <button
+                                type="button"
+                                disabled={busy}
+                                onClick={() => void handleUsePlayableTrack(track, true)}
+                                className="inline-flex h-6 items-center gap-1 rounded border border-[#2F353F] bg-[#16191D] px-2 text-[9.5px] text-[#F6B86B] hover:bg-[#232830] disabled:opacity-50"
+                              >
+                                <CloudUpload className="h-2.5 w-2.5" aria-hidden="true" />
+                                <span>Save to Bank</span>
+                              </button>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
               </div>
             ) : (
               <p className="text-[10px] text-[#6E7785]">
@@ -3804,314 +4605,58 @@ export function ShortsTemplateInspector({
         </div>
       )}
 
-      {subTab === 'ai' && (
-        <div className="divide-y divide-[#262A30]">
-          {/* Section 1: Stock Background Providers (Coverr replaces deactivated Pexels) */}
-          <div className="p-4 space-y-3">
-            <div className="flex items-start justify-between gap-2">
-              <div>
-                <h2 className="flex items-center gap-1.5 text-xs font-semibold text-[#E6E9ED]">
-                  <Sparkles className="h-3.5 w-3.5 text-[#E86A33]" aria-hidden="true" />
-                  <span>AI Background Finder</span>
-                </h2>
-                <p className="mt-0.5 text-[10px] leading-relaxed text-[#8B939E]">
-                  Matches your transcript mood with HD stock backgrounds from Coverr, Pixabay, Unsplash, or Wikimedia.
-                </p>
-              </div>
-            </div>
-
-            {/* Provider status grid (keys live safely in server env / Colab Secrets — never browser inputs) */}
-            {aiProviders.length > 0 && (
-              <div className="grid grid-cols-2 gap-1.5">
-                {aiProviders.map((prov) => (
-                  <button
-                    key={prov.id}
-                    type="button"
-                    onClick={() => onChange({ aiBgProvider: prov.id as AiBgProvider })}
-                    className={`rounded border px-2 py-1.5 text-left transition-colors ${
-                      template.aiBgProvider === prov.id
-                        ? 'border-[#E86A33] bg-[#E86A33]/12'
-                        : 'border-[#2E343D] bg-[#121417] hover:border-[#464E5B]'
-                    }`}
-                  >
-                    <div className="flex items-center justify-between gap-1">
-                      <span className="truncate text-[10.5px] font-semibold text-[#E6E9ED]">{prov.label}</span>
-                      <span
-                        className={`shrink-0 text-[9px] font-semibold ${
-                          prov.configured ? 'text-[#9CE3B8]' : 'text-[#7E8794]'
-                        }`}
-                      >
-                        {prov.configured ? 'Ready' : 'No key'}
-                      </span>
-                    </div>
-                    <div className="truncate text-[9px] text-[#7E8794]">
-                      {prov.supportsVideo ? 'Video + Photo' : 'Photos only'}
-                    </div>
-                  </button>
-                ))}
-              </div>
-            )}
-
-            <label className="block text-xs text-[#9AA2AE]">
-              <span className="mb-1 block">Active stock platform</span>
-              <select
-                value={template.aiBgProvider}
-                onChange={(e) => onChange({ aiBgProvider: e.target.value as AiBgProvider })}
-                className="h-8 w-full rounded-md border border-[#2F353F] bg-[#111315] px-2.5 text-xs text-[#E6E9ED] focus:border-[#E86A33] focus:outline-none"
-              >
-                <option value="auto">Auto (Coverr → Pixabay → Unsplash → Wikimedia)</option>
-                <option value="coverr">Coverr (recommended Pexels replacement)</option>
-                <option value="pixabay">Pixabay (videos &amp; photos)</option>
-                <option value="unsplash">Unsplash (photos)</option>
-                <option value="wikimedia">Wikimedia Commons (no key, photos)</option>
-              </select>
-            </label>
-
-            <p className="rounded border border-[#262A30] bg-[#121417] px-2.5 py-1.5 text-[10px] leading-relaxed text-[#8B939E]">
-              API keys are read server-side from environment secrets (<span className="font-mono text-[#CBD2DC]">COVERR_API_KEY</span>, <span className="font-mono text-[#CBD2DC]">PIXABAY_API_KEY</span>, <span className="font-mono text-[#CBD2DC]">UNSPLASH_ACCESS_KEY</span>) and Colab Secrets.
-            </p>
-
-            <div className="space-y-1.5 text-[11px] text-[#9AA2AE]">
-              <label className="flex cursor-pointer items-center justify-between gap-2">
-                <span>Use stock photo instead of video</span>
-                <input
-                  type="checkbox"
-                  checked={template.aiBgUseImage}
-                  onChange={(e) => onChange({ aiBgUseImage: e.target.checked })}
-                  className="h-3.5 w-3.5 accent-[#E86A33]"
-                />
-              </label>
-              <label className="flex cursor-pointer items-center justify-between gap-2">
-                <span>Apply AI recommended blur &amp; dim</span>
-                <input
-                  type="checkbox"
-                  checked={template.aiBgApplyEffects}
-                  onChange={(e) => onChange({ aiBgApplyEffects: e.target.checked })}
-                  className="h-3.5 w-3.5 accent-[#E86A33]"
-                />
-              </label>
-              <label className="flex cursor-pointer items-center justify-between gap-2">
-                <span>Enable AI auto-background in Colab export</span>
-                <input
-                  type="checkbox"
-                  checked={template.bgMode === 'ai_auto'}
-                  onChange={(e) => onChange({ bgMode: e.target.checked ? 'ai_auto' : 'custom' })}
-                  className="h-3.5 w-3.5 accent-[#E86A33]"
-                />
-              </label>
-            </div>
-
-            <label className="block text-xs text-[#9AA2AE]">
-              <span className="mb-1 block">Mood / topic hint (optional if SRT is loaded)</span>
-              <input
-                type="text"
-                value={aiTopicHint}
-                onChange={(e) => setAiTopicHint(e.target.value)}
-                placeholder="e.g. calm night reflection, spiritual speech, dark epic..."
-                className="h-8 w-full rounded-md border border-[#2F353F] bg-[#111315] px-2.5 text-xs text-[#E6E9ED] placeholder-[#5D6572] focus:border-[#E86A33] focus:outline-none"
-              />
-            </label>
-
-            <button
-              type="button"
-              disabled={aiBusyPlan || aiBusySearch}
-              onClick={() => void handleAiAnalyzeAndSearch()}
-              className="flex h-8 w-full items-center justify-center gap-1.5 rounded-md bg-[#E86A33] px-3 text-xs font-semibold text-[#111315] transition-colors hover:bg-[#F07A46] disabled:opacity-50"
-            >
-              {aiBusyPlan ? (
-                <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
-              ) : (
-                <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
-              )}
-              <span>{aiBusyPlan ? 'Analyzing mood…' : 'Analyze Mood & Find Background'}</span>
-            </button>
-
-            <div className="flex gap-1.5">
-              <input
-                type="text"
-                value={aiSearchQuery}
-                onChange={(e) => setAiSearchQuery(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter') {
-                    e.preventDefault();
-                    void handleAiSearch();
-                  }
-                }}
-                placeholder="Or search stock directly..."
-                className="h-8 flex-1 rounded-md border border-[#2F353F] bg-[#111315] px-2.5 text-xs text-[#E6E9ED] placeholder-[#5D6572] focus:border-[#E86A33] focus:outline-none"
-              />
-              <button
-                type="button"
-                disabled={aiBusySearch}
-                onClick={() => void handleAiSearch()}
-                className="inline-flex h-8 items-center gap-1 rounded-md border border-[#323842] bg-[#121417] px-2.5 text-[11px] font-medium text-[#E6E9ED] hover:border-[#E86A33] disabled:opacity-50"
-              >
-                {aiBusySearch ? <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" /> : <Search className="h-3.5 w-3.5" aria-hidden="true" />}
-                <span>Find</span>
-              </button>
-            </div>
-
-            {aiError && (
-              <div role="alert" className="rounded border border-[#6E2D2C] bg-[#2B1718] px-2.5 py-2 text-[10.5px] leading-relaxed text-[#F4A6A3]">
-                {aiError}
-              </div>
-            )}
-
-            {aiWarnings.length > 0 && (
-              <div className="rounded border border-[#4A3B24] bg-[#221B11] px-2.5 py-2 text-[10px] leading-relaxed text-[#F6B86B]">
-                {aiWarnings.join(' · ')}
-              </div>
-            )}
-
-            {aiPlan && (
-              <div className="rounded-md border border-[#2E343D] bg-[#121417] p-2.5 space-y-2">
-                <div className="flex items-center justify-between gap-2">
-                  <span className="text-[11px] font-semibold text-[#E6E9ED]">{aiPlan.atmosphere}</span>
-                  <span className="font-mono text-[9.5px] text-[#9AA2AE]">
-                    blur {aiPlan.recommendedBlur}px · dim {Math.round(aiPlan.recommendedDim * 100)}%
-                  </span>
-                </div>
-                <p className="text-[10px] leading-relaxed text-[#9AA2AE]">{aiPlan.themeSummary}</p>
-                {aiPlan.searchQueries.length > 0 && (
-                  <div className="flex flex-wrap gap-1">
-                    {aiPlan.searchQueries.map((q) => (
-                      <button
-                        key={q}
-                        type="button"
-                        onClick={() => {
-                          setAiSearchQuery(q);
-                          void handleAiSearch(q);
-                        }}
-                        className="rounded border border-[#2E343D] bg-[#181B1F] px-1.5 py-0.5 text-[9.5px] text-[#CBD2DC] hover:border-[#E86A33] hover:text-[#F6B86B]"
-                      >
-                        {q}
-                      </button>
-                    ))}
-                  </div>
-                )}
-                {aiPlan.rationale && (
-                  <p className="text-[9.5px] leading-relaxed text-[#7E8794]">{aiPlan.rationale}</p>
-                )}
-              </div>
-            )}
-
-            {aiCandidates.length > 0 && (
-              <div className="space-y-1.5">
-                <div className="text-[10px] font-medium text-[#9AA2AE]">Results ({aiCandidates.length})</div>
-                <div className="grid grid-cols-2 gap-1.5">
-                  {aiCandidates.map((cand) => {
-                    const isApplying = aiApplyingId === cand.id;
-                    return (
-                      <div key={cand.id} className="overflow-hidden rounded border border-[#2E343D] bg-[#121417]">
-                        <div className="relative h-20 w-full bg-[#0D0F12]">
-                          {cand.kind === 'image' || !/\.(mp4|webm|mov)(\?|$)/i.test(cand.previewUrl) ? (
-                            <img
-                              src={cand.previewUrl}
-                              alt={cand.title}
-                              className="h-full w-full object-cover"
-                            />
-                          ) : (
-                            <video
-                              src={cand.previewUrl}
-                              muted
-                              playsInline
-                              preload="metadata"
-                              className="h-full w-full object-cover"
-                            />
-                          )}
-                          <span className="absolute left-1 top-1 rounded bg-black/75 px-1 py-0.5 text-[8.5px] font-semibold uppercase text-[#E6E9ED]">
-                            {cand.provider}
-                          </span>
-                        </div>
-                        <div className="p-1.5 space-y-1">
-                          <div className="truncate text-[9.5px] text-[#CBD2DC]" title={cand.title}>
-                            {cand.title}
-                          </div>
-                          <button
-                            type="button"
-                            disabled={Boolean(aiApplyingId) || !onApplyAiBackground}
-                            onClick={async () => {
-                              if (!onApplyAiBackground) return;
-                              setAiApplyingId(cand.id);
-                              setAiError(null);
-                              try {
-                                await onApplyAiBackground({
-                                  downloadUrl: cand.downloadUrl,
-                                  title: cand.title,
-                                  ext: cand.ext,
-                                  kind: cand.kind,
-                                  provider: cand.provider,
-                                  recommendedBlur: template.aiBgApplyEffects ? aiPlan?.recommendedBlur : undefined,
-                                  recommendedDim: template.aiBgApplyEffects ? aiPlan?.recommendedDim : undefined,
-                                });
-                              } catch (err) {
-                                setAiError(err instanceof Error ? err.message : 'Failed to apply background.');
-                              } finally {
-                                setAiApplyingId(null);
-                              }
-                            }}
-                            className="flex h-6 w-full items-center justify-center gap-1 rounded border border-[#E86A33]/60 bg-[#E86A33]/12 text-[9.5px] font-semibold text-[#F6B86B] hover:bg-[#E86A33]/25 disabled:opacity-50"
-                          >
-                            {isApplying ? <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" /> : null}
-                            <span>{isApplying ? 'Loading…' : 'Use background'}</span>
-                          </button>
-                        </div>
-                      </div>
-                    );
-                  })}
-                </div>
-              </div>
-            )}
-          </div>
-
-          {/* Section 2: Pointer to dedicated Face Tracking tab */}
-          <div className="p-4 space-y-2">
-            <div className="flex items-center justify-between gap-2">
-              <h2 className="text-xs font-semibold text-[#E6E9ED]">Face Tracking &amp; Speaker Ref</h2>
-              <button
-                type="button"
-                onClick={() => setSubTab('face')}
-                className="inline-flex items-center gap-1 rounded border border-[#E86A33]/60 bg-[#E86A33]/12 px-2 py-0.5 text-[10px] font-semibold text-[#F6B86B] hover:bg-[#E86A33]/25"
-              >
-                <span>Open Face tab →</span>
-              </button>
-            </div>
-            <p className="text-[10px] leading-relaxed text-[#8B939E]">
-              Snap a speaker reference frame, lock your current XY/Zoom sample, and run <span className="font-mono text-[#CBD2DC]">Create Face Track JSON</span> inside the dedicated <span className="font-semibold text-[#E6E9ED]">Face</span> tab.
-            </p>
-          </div>
-
-          {/* Section 3: AI Transcription & SRT Pipeline Summary */}
-          <div className="p-4 space-y-2.5">
-            <div className="flex items-center justify-between gap-2">
-              <h2 className="text-xs font-semibold text-[#E6E9ED]">Subtitle AI Pipeline</h2>
-              <span className="font-mono text-[9.5px] text-[#9CE3B8]">
-                {aiGeminiConfigured === false ? 'Key missing' : aiTranscriptionModel}
-              </span>
-            </div>
-            <p className="text-[10px] leading-relaxed text-[#8B939E]">
-              Studio transcription uses the active <span className="font-mono text-[#CBD2DC]">{aiTranscriptionModel}</span> model (unchanged).
-            </p>
-            <label className="flex cursor-pointer items-center justify-between gap-2 text-[11px] text-[#9AA2AE]">
-              <span>Use existing SRT (skip AI edit)</span>
-              <input
-                type="checkbox"
-                checked={template.useExistingSrt}
-                onChange={(e) => onChange({ useExistingSrt: e.target.checked })}
-                className="h-3.5 w-3.5 accent-[#E86A33]"
-              />
-            </label>
-            <label className="flex cursor-pointer items-center justify-between gap-2 text-[11px] text-[#9AA2AE]">
-              <span>Spell-check SRT with Gemini</span>
-              <input
-                type="checkbox"
-                checked={template.spellCheckSrtWithGemini}
-                onChange={(e) => onChange({ spellCheckSrtWithGemini: e.target.checked })}
-                className="h-3.5 w-3.5 accent-[#E86A33]"
-              />
-            </label>
-          </div>
-        </div>
+      {subTab === 'ai-editor' && (
+        <AiEditorPanel
+          memoryStore={aiEditorMemory}
+          transitions={transitionsBank}
+          transitionMarkers={transitionMarkers}
+          currentTime={currentTime}
+          durationSec={renderDuration > 0 ? renderDuration : 8}
+          srtText={srtText}
+          faceCutTimes={
+            faceTrack?.targets
+              ? faceTrack.targets
+                  .map((t) => Number(t.startTime))
+                  .filter((v, i, arr) => Number.isFinite(v) && v > 0 && (i === 0 || Math.abs(v - arr[i - 1]) > 0.05))
+              : []
+          }
+          styleName={activeVideoStyle?.name || template.bgMode}
+          themeProfile={
+            activeVideoStyle
+              ? {
+                  name: activeVideoStyle.name,
+                  rendererKind: activeVideoStyle.rendererKind,
+                  subtitle: activeVideoStyle.subtitle,
+                  pacingRules: activeVideoStyle.pacing_rules,
+                  vfxPalette: (activeVideoStyle.motion_and_vfx_palette || []).map((item) => ({
+                    id: item.id,
+                    layer: item.layer,
+                    timing: item.timing,
+                    description: item.description,
+                  })),
+                  transitions: (activeVideoStyle.transition_palette || [])
+                    .map((t) => String((t as { type?: unknown }).type || ''))
+                    .filter(Boolean),
+                  notes: activeVideoStyle.analysis_notes,
+                }
+              : undefined
+          }
+          videoZoom={template.videoZoom}
+          bgMusicName={bgMusicName ?? null}
+          capturePreviewFrame={capturePreviewFrame}
+          onSeek={(t) => onSeekTime?.(t)}
+          onApplyTransition={(t, tag, note) => onAddTransitionMarker?.(t, tag, note)}
+          onApplyZoom={(zoom, t) => {
+            if (onApplyAiZoom) {
+              onApplyAiZoom(zoom, t);
+            } else {
+              onChange({ videoZoom: Number(Math.max(1, Math.min(5, zoom)).toFixed(2)) });
+            }
+          }}
+          onRecordFeedback={(input) => onRecordAiEditorFeedback?.(input)}
+          onDeleteFeedbackEntry={(id) => onDeleteAiEditorFeedback?.(id)}
+          onClearMemory={() => onClearAiEditorMemory?.()}
+        />
       )}
     </aside>
   );

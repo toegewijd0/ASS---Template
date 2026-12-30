@@ -275,6 +275,37 @@ export function parseChannelAssPreset(rawAss: string, presetName?: string): Chan
   };
 }
 
+function assColorToHex(assColor: string): string | undefined {
+  const m = String(assColor || '').trim().match(/^&H(?:[0-9A-Fa-f]{2})?([0-9A-Fa-f]{2})([0-9A-Fa-f]{2})([0-9A-Fa-f]{2})&?$/);
+  if (!m) return undefined;
+  const [, bb, gg, rr] = m;
+  return `#${rr}${gg}${bb}`.toLowerCase();
+}
+
+export function extractChannelPresetMetrics(preset: ChannelAssPreset): {
+  font?: string;
+  size?: number;
+  color?: string;
+  spacing?: number;
+} {
+  const mainStyleName = (preset.lines.find((l) => l.role === 'main')?.style || '').toLowerCase();
+  const styleLine =
+    preset.styleLines.find((ln) => {
+      const name = ln.replace(/^style:\s*/i, '').split(',')[0]?.trim().toLowerCase();
+      return mainStyleName && name === mainStyleName;
+    }) || preset.styleLines[0];
+  if (!styleLine) return {};
+  const parts = styleLine.replace(/^style:\s*/i, '').split(',');
+  if (parts.length < 15) return {};
+  const font = (parts[1] || '').trim() || undefined;
+  const sizeNum = Number(parts[2]);
+  const size = Number.isFinite(sizeNum) && sizeNum >= 8 ? Math.round(sizeNum) : undefined;
+  const color = assColorToHex(parts[3]);
+  const spacingNum = Number(parts[13]);
+  const spacing = Number.isFinite(spacingNum) && spacingNum >= 0 ? Number(spacingNum.toFixed(1)) : undefined;
+  return { font, size, color, spacing };
+}
+
 export interface BuildChannelAssOptions {
   preset?: ChannelAssPreset | null;
   width: number;
@@ -297,6 +328,8 @@ export interface BuildChannelAssOptions {
   colorOverride?: string;
   /** Optional letter spacing override applied to primary handle style. */
   spacingOverride?: number;
+  /** When true, keep the preset's exact [V4+ Styles] definitions verbatim (only scaling Fontsize if PlayResY differs). */
+  preservePresetStyles?: boolean;
 }
 
 /**
@@ -322,29 +355,32 @@ export function buildChannelAssDocument(opts: BuildChannelAssOptions): string {
 
   const endStr = formatAssTime(Math.max(0.5, opts.durationSec || 60));
   const evKind = opts.showHandle ? 'Dialogue' : 'Comment';
+  const keepVerbatim = Boolean(opts.preservePresetStyles);
 
   const mainStyleName = (preset.lines.find((l) => l.role === 'main')?.style || '').toLowerCase();
   const rescaledStyles = preset.styleLines.map((rawLn) => {
     const parts = rawLn.replace(/^style:\s*/i, '').split(',');
     if (parts.length < 23) return rawLn;
     const styleName = parts[0].trim().toLowerCase();
-    // Rescale fontsize, outline, shadow, margins to target resolution
+    // Rescale fontsize to target resolution when PlayResY differs
     if (Math.abs(sy - 1) > 0.001) {
       const fs = Number(parts[2]);
       if (Number.isFinite(fs) && fs > 0) parts[2] = String(Math.max(8, Math.round(fs * sy)));
     }
     let stLine = `Style: ${parts.join(',')}`;
-    const isMain = mainStyleName && styleName === mainStyleName;
-    if (isMain) {
-      stLine = replaceStyleFontAndSize(
-        stLine,
-        opts.fontOverride,
-        opts.mainSizeOverride,
-        opts.colorOverride,
-        opts.spacingOverride,
-      );
-    } else if (opts.fontOverride && opts.fontOverride.trim() && preset.lines.length > 1) {
-      stLine = replaceStyleFontAndSize(stLine, opts.fontOverride, undefined, opts.colorOverride, undefined);
+    if (!keepVerbatim) {
+      const isMain = mainStyleName && styleName === mainStyleName;
+      if (isMain) {
+        stLine = replaceStyleFontAndSize(
+          stLine,
+          opts.fontOverride,
+          opts.mainSizeOverride,
+          opts.colorOverride,
+          opts.spacingOverride,
+        );
+      } else if (opts.fontOverride && opts.fontOverride.trim() && preset.lines.length > 1) {
+        stLine = replaceStyleFontAndSize(stLine, opts.fontOverride, undefined, opts.colorOverride, undefined);
+      }
     }
     return stLine;
   });

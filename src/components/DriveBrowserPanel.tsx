@@ -76,8 +76,19 @@ export function DriveBrowserPanel({ onSelectFile, disabled }: DriveBrowserPanelP
       setUser(session.user);
       setToken(session.accessToken);
       await loadFiles(session.accessToken, search);
-    } catch {
-      setAuthNotice('Sign-in was cancelled or blocked. Please allow pop-ups and try again.');
+    } catch (err) {
+      const code =
+        typeof err === 'object' && err !== null && 'code' in err ? String((err as { code?: unknown }).code) : '';
+      const message = err instanceof Error ? err.message : '';
+      if (code === 'auth/popup-closed-by-user') {
+        setAuthNotice('Sign-in popup was closed before completing. Please try again.');
+      } else if (code === 'auth/popup-blocked') {
+        setAuthNotice('Pop-up was blocked by the browser. Please allow pop-ups for this site and try again.');
+      } else if (message) {
+        setAuthNotice(`Google Drive sign-in failed: ${message}`);
+      } else {
+        setAuthNotice('Sign-in failed. Please allow pop-ups and try again.');
+      }
     } finally {
       setIsSigningIn(false);
     }

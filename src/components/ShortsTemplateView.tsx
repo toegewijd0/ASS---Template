@@ -50,6 +50,7 @@ import {
   loadCustomMotionStyles,
   saveCustomMotionStyles,
 } from '../utils/motionBackgrounds';
+import type { MusicDynamicsPlan } from '../utils/musicDynamics';
 import {
   generateShortsAiPrompt,
   generateShortsFfmpegCommand,
@@ -91,9 +92,18 @@ import {
   buildChannelAssDocument,
   buildDefaultChannelPreset,
   type ChannelAssPreset,
+  extractChannelPresetMetrics,
   loadChannelPresetsFromStorage,
   saveChannelPresetsToStorage,
 } from '../utils/channelAss';
+import {
+  computeTimelineRanges,
+  createTimelineClip,
+  findActiveClipAtTime,
+  removeTimelineClip,
+  reorderTimelineClip,
+  type TimelineClip,
+} from '../utils/timelineClips';
 import {
   type MediaDimensions,
   type MediaSourceHandle,
@@ -106,7 +116,28 @@ import {
   type InstalledCustomFont,
   ShortsTemplateInspector,
 } from './ShortsTemplateInspector';
-import type { AppliedBgSelection } from './BgFootageModal';
+import { TimelineEditor } from './TimelineEditor';
+import type { AppliedBgMusicSelection, AppliedBgSelection } from './BgFootageModal';
+import type {
+  AiEditorMemoryStore,
+  AiEditorSuggestion,
+  SavedTransitionPreset,
+  TimelineTransitionMarker,
+} from '../types/transitions';
+import {
+  BUILT_IN_TRANSITIONS,
+  createTransitionMarker,
+  sortTransitionMarkers,
+} from '../utils/transitionsBank';
+import {
+  addFeedbackEntry,
+  DEFAULT_AI_EDITOR_MEMORY,
+  removeFeedbackEntry,
+  sanitizeMemoryStore,
+} from '../utils/aiEditorMemory';
+
+const TRANSITION_MARKERS_STORAGE_KEY = 'ass_eq_transition_markers_v1';
+const AI_EDITOR_MEMORY_STORAGE_KEY = 'ass_eq_ai_editor_memory_v1';
 
 interface ShortsTemplateViewProps {
   studioMode?: 'shorts' | 'youtube';
@@ -130,6 +161,9 @@ interface ShortsTemplateViewProps {
   onOpenColabTab: () => void;
   externalBgSelection?: AppliedBgSelection | null;
   onConsumeExternalBg?: () => void;
+  externalBgMusicSelection?: AppliedBgMusicSelection | null;
+  onConsumeExternalBgMusic?: () => void;
+  transitionsBank?: SavedTransitionPreset[];
 }
 
 type ExportScriptTab =
@@ -182,6 +216,9 @@ export function ShortsTemplateView({
   onOpenColabTab,
   externalBgSelection,
   onConsumeExternalBg,
+  externalBgMusicSelection,
+  onConsumeExternalBgMusic,
+  transitionsBank = BUILT_IN_TRANSITIONS,
 }: ShortsTemplateViewProps) {
   const isYoutubeMode = studioMode === 'youtube' || template.width > template.height;
   const formatSlug = isYoutubeMode ? 'youtube' : 'shorts';
@@ -204,6 +241,128 @@ export function ShortsTemplateView({
   const [timelineThumbs, setTimelineThumbs] = useState<Array<{ timeSec: number; url: string }>>([]);
   const [thumbsLoading, setThumbsLoading] = useState(false);
   const [thumbsError, setThumbsError] = useState<string | null>(null);
+
+  // Timeline transition markers (e.g. #Bokeh)
+  const [transitionMarkers, setTransitionMarkers] = useState<TimelineTransitionMarker[]>(() => {
+    try {
+      const raw = window.localStorage.getItem(TRANSITION_MARKERS_STORAGE_KEY);
+      if (!raw) return [];
+      const parsed = JSON.parse(raw);
+      return Array.isArray(parsed) ? sortTransitionMarkers(parsed) : [];
+    } catch {
+      return [];
+    }
+  });
+  const [selectedTransitionMarkerId, setSelectedTransitionMarkerId] = useState<string | null>(null);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(TRANSITION_MARKERS_STORAGE_KEY, JSON.stringify(transitionMarkers));
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, [transitionMarkers]);
+
+  // Ai-Editor learned feedback memory bank (universal root + localStorage fallback)
+  const [aiEditorMemory, setAiEditorMemory] = useState<AiEditorMemoryStore>(() => {
+    try {
+      const raw = window.localStorage.getItem(AI_EDITOR_MEMORY_STORAGE_KEY);
+      if (!raw) return DEFAULT_AI_EDITOR_MEMORY;
+      return sanitizeMemoryStore(JSON.parse(raw));
+    } catch {
+      return DEFAULT_AI_EDITOR_MEMORY;
+    }
+  });
+
+  useEffect(() => {
+    let active = true;
+    fetch('/api/ai-editor-memory')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data: { memory?: unknown } | null) => {
+        if (!active || !data?.memory) return;
+        const clean = sanitizeMemoryStore(data.memory);
+        setAiEditorMemory(clean);
+        try {
+          window.localStorage.setItem(AI_EDITOR_MEMORY_STORAGE_KEY, JSON.stringify(clean));
+        } catch {
+          // ignore
+        }
+      })
+      .catch(() => {
+        // Offline/local fallback remains active
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const persistAiEditorMemory = useCallback((next: AiEditorMemoryStore) => {
+    const clean = sanitizeMemoryStore(next);
+    setAiEditorMemory(clean);
+    try {
+      window.localStorage.setItem(AI_EDITOR_MEMORY_STORAGE_KEY, JSON.stringify(clean));
+    } catch {
+      // ignore
+    }
+    fetch('/api/ai-editor-memory', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ memory: clean }),
+    }).catch(() => {
+      // Keep localStorage fallback
+    });
+  }, []);
+
+  const handleAddTransitionMarker = useCallback(
+    (timeSec: number, tag?: string, note?: string) => {
+      const defaultTag = transitionsBank[0]?.tag || '#Bokeh';
+      const marker = createTransitionMarker(timeSec, tag || defaultTag, transitionsBank, note);
+      setTransitionMarkers((prev) => sortTransitionMarkers([...prev, marker]));
+      setSelectedTransitionMarkerId(marker.id);
+    },
+    [transitionsBank],
+  );
+
+  const handleUpdateTransitionMarker = useCallback(
+    (id: string, patch: Partial<TimelineTransitionMarker>) => {
+      setTransitionMarkers((prev) =>
+        sortTransitionMarkers(prev.map((m) => (m.id === id ? { ...m, ...patch } : m))),
+      );
+    },
+    [],
+  );
+
+  const handleRemoveTransitionMarker = useCallback((id: string) => {
+    setTransitionMarkers((prev) => prev.filter((m) => m.id !== id));
+    setSelectedTransitionMarkerId((cur) => (cur === id ? null : cur));
+  }, []);
+
+  const handleRecordAiEditorFeedback = useCallback(
+    (input: {
+      suggestion: AiEditorSuggestion;
+      rating: 'good' | 'bad';
+      note?: string;
+      applied?: boolean;
+    }) => {
+      const next = addFeedbackEntry(aiEditorMemory, {
+        ...input,
+        projectContextSummary: `${formatSlug} · ${mainMedia?.name || 'untitled'}`,
+      });
+      persistAiEditorMemory(next);
+    },
+    [aiEditorMemory, formatSlug, mainMedia?.name, persistAiEditorMemory],
+  );
+
+  const handleDeleteAiEditorFeedback = useCallback(
+    (entryId: string) => {
+      persistAiEditorMemory(removeFeedbackEntry(aiEditorMemory, entryId));
+    },
+    [aiEditorMemory, persistAiEditorMemory],
+  );
+
+  const handleClearAiEditorMemory = useCallback(() => {
+    persistAiEditorMemory({ entries: [], updatedAt: new Date().toISOString() });
+  }, [persistAiEditorMemory]);
 
   const loadVideoThumbnails = useCallback(async (savedPath: string) => {
     setThumbsLoading(true);
@@ -525,6 +684,8 @@ export function ShortsTemplateView({
     headroomBias: number;
   } | null>(null);
   const [oneGoOverlayDataUrl, setOneGoOverlayDataUrl] = useState<string | null>(null);
+  const [oneGoPreviewOnly, setOneGoPreviewOnly] = useState(false);
+  const [oneGoPreviewTimeSec, setOneGoPreviewTimeSec] = useState(2);
   useEffect(() => {
     // Prevent a cached overlay PNG from a previous theme (e.g. Music Player glass card)
     // from leaking into ONE-GO bundles after switching themes (e.g. VHS Red Grunge).
@@ -607,6 +768,10 @@ export function ShortsTemplateView({
     bgMusicSavedPath?: string;
     bgMusicDriveColabPath?: string;
     bgMusicDriveFileId?: string;
+    bgMusicDirectUrl?: string;
+    bgMusicDirectExt?: string;
+    bgMusicKeyEnv?: string;
+    bgMusicTitle?: string;
     mainDriveColabPath?: string;
     bgDriveColabPath?: string;
   }
@@ -652,14 +817,58 @@ export function ShortsTemplateView({
     file?: File;
     driveColabPath?: string;
     driveFileId?: string;
+    directUrl?: string;
+    directExt?: string;
+    keyEnv?: string;
+    title?: string;
   } | null>(null);
   const [bgMusicPlan, setBgMusicPlan] = useState<BgMusicAiPlan | null>(null);
   const [bgMusicPlanPath, setBgMusicPlanPath] = useState<string | null>(null);
   const [isAnalyzingBgMusic, setIsAnalyzingBgMusic] = useState(false);
   const [bgMusicPlanError, setBgMusicPlanError] = useState<string | null>(null);
+  const [bgMusicDynamicsPlan, setBgMusicDynamicsPlan] = useState<MusicDynamicsPlan | null>(null);
+  const [bgMusicDynamicsPath, setBgMusicDynamicsPath] = useState<string | null>(null);
+  const [isGeneratingMusicDynamics, setIsGeneratingMusicDynamics] = useState(false);
+  const [bgMusicDynamicsError, setBgMusicDynamicsError] = useState<string | null>(null);
   const [isUploadingBgMusicToDrive, setIsUploadingBgMusicToDrive] = useState(false);
   const [bgMusicDriveStatus, setBgMusicDriveStatus] = useState<string | null>(null);
   const [bgMusicDriveError, setBgMusicDriveError] = useState<string | null>(null);
+  const bgAudioRef = useRef<HTMLAudioElement | null>(null);
+  const [bgMusicMuted, setBgMusicMuted] = useState(false);
+  const [bgMusicObjectUrl, setBgMusicObjectUrl] = useState<string | null>(null);
+
+  // Premiere Pro-style multi-clip sequence timeline (Clip 1 stays synced with primary main/bg inputs)
+  const [extraClips, setExtraClips] = useState<TimelineClip[]>([]);
+  const [primaryClipId] = useState('clip_primary_0');
+  const [primaryClipLabel, setPrimaryClipLabel] = useState('Clip 1');
+  const [primaryClipTrimStart, setPrimaryClipTrimStart] = useState(0);
+  const [primaryClipNote, setPrimaryClipNote] = useState('');
+  const [primaryClipOrder, setPrimaryClipOrder] = useState<string[]>([ 'clip_primary_0' ]);
+  const [selectedTimelineClipId, setSelectedTimelineClipId] = useState('clip_primary_0');
+  const [sequenceOffsetSec, setSequenceOffsetSec] = useState<number | null>(null);
+
+  useEffect(() => {
+    if (!bgMusic?.file) {
+      setBgMusicObjectUrl(null);
+      return;
+    }
+    const url = URL.createObjectURL(bgMusic.file);
+    setBgMusicObjectUrl(url);
+    return () => {
+      URL.revokeObjectURL(url);
+    };
+  }, [bgMusic?.file]);
+
+  const bgMusicPreviewUrl = useMemo(() => {
+    if (bgMusicObjectUrl) return bgMusicObjectUrl;
+    if (bgMusic?.savedPath) {
+      return `/api/media-stream?path=${encodeURIComponent(bgMusic.savedPath)}`;
+    }
+    if (bgMusic?.directUrl && /^https?:\/\//i.test(bgMusic.directUrl)) {
+      return bgMusic.directUrl;
+    }
+    return null;
+  }, [bgMusicObjectUrl, bgMusic?.savedPath, bgMusic?.directUrl]);
 
   const buildSnapshot = useCallback(
     (): ProjectSnapshot => ({
@@ -677,6 +886,10 @@ export function ShortsTemplateView({
       bgMusicSavedPath: bgMusic?.savedPath,
       bgMusicDriveColabPath: bgMusic?.driveColabPath,
       bgMusicDriveFileId: bgMusic?.driveFileId,
+      bgMusicDirectUrl: bgMusic?.directUrl,
+      bgMusicDirectExt: bgMusic?.directExt,
+      bgMusicKeyEnv: bgMusic?.keyEnv,
+      bgMusicTitle: bgMusic?.title,
       mainDriveColabPath: drivePaths.main,
       bgDriveColabPath: drivePaths.bg,
     }),
@@ -703,6 +916,10 @@ export function ShortsTemplateView({
               file: undefined,
               driveColabPath: snap.bgMusicDriveColabPath,
               driveFileId: snap.bgMusicDriveFileId,
+              directUrl: snap.bgMusicDirectUrl,
+              directExt: snap.bgMusicDirectExt,
+              keyEnv: snap.bgMusicKeyEnv,
+              title: snap.bgMusicTitle,
             }
           : null,
       );
@@ -1637,12 +1854,13 @@ export function ShortsTemplateView({
         showHandle: Boolean(template.showHandle),
         groupX: template.handleX ?? Math.round(template.width / 2),
         groupY: template.handleY,
-        topLineText: template.handleTopLine ?? '@far',
+        topLineText: activeChannelPreset.isBuiltIn ? (template.handleTopLine ?? '@far') : template.handleTopLine,
         mainLineText: template.handleText,
-        fontOverride: template.handleFont,
-        mainSizeOverride: template.handleSize,
-        colorOverride: template.handleColor,
-        spacingOverride: template.handleSpacing,
+        fontOverride: activeChannelPreset.isBuiltIn ? template.handleFont : undefined,
+        mainSizeOverride: activeChannelPreset.isBuiltIn ? template.handleSize : undefined,
+        colorOverride: activeChannelPreset.isBuiltIn ? template.handleColor : undefined,
+        spacingOverride: activeChannelPreset.isBuiltIn ? template.handleSpacing : undefined,
+        preservePresetStyles: !activeChannelPreset.isBuiltIn,
       }),
     [
       activeChannelPreset,
@@ -1725,13 +1943,30 @@ export function ShortsTemplateView({
     template,
   ]);
 
-  // Real audio must finish extracting/decoding before baking .ass files into ONE-GO Colab.
-  // When undone, ONE-GO embeds ZERO .ass files and lets Colab generate EQ.ass automatically.
+  // Real audio must finish extracting/decoding before baking EQ .ass files into ONE-GO Colab.
+  // Subtitles (subtitle.ass) are lightweight and MUST always embed when burnSubtitlesSelected & cues exist,
+  // even for Drive-linked videos where browser audio isn't decoded yet.
   const hasRealAudio =
     !isDecoding &&
     mainUploadPct === null &&
     audioSummary.sourceMethod !== 'demo' &&
     audioSummary.duration > 0;
+
+  const resolvedEmbeddedSubtitleAss = useMemo(() => {
+    if (!burnSubtitlesSelected) return undefined;
+    if (subtitleAssResult.cueCount > 0 && subtitleAssResult.fullAss.length <= 512 * 1024) {
+      return subtitleAssResult.fullAss;
+    }
+    if (
+      finalizedAssText &&
+      finalizedAssText.includes('[Script Info]') &&
+      finalizedAssText.includes('[Events]') &&
+      finalizedAssText.length <= 512 * 1024
+    ) {
+      return finalizedAssText;
+    }
+    return undefined;
+  }, [burnSubtitlesSelected, subtitleAssResult, finalizedAssText]);
 
   const exportMeta = useMemo<ShortsExportMeta>(
     () => ({
@@ -1752,7 +1987,7 @@ export function ShortsTemplateView({
       faceTargets: faceTrack?.targets ?? [],
       recordedFaceTrack,
       includeAssInRender,
-      includeSubtitlesInRender: includeSubtitles && subtitleAssResult.cueCount > 0 && burnSubtitlesSelected,
+      includeSubtitlesInRender: Boolean(resolvedEmbeddedSubtitleAss) || (includeSubtitles && subtitleAssResult.cueCount > 0 && burnSubtitlesSelected),
       overlayFilename: `${formatSlug}_card_overlay_transparent.png`,
       assFilename: eqAssFilename,
       channelAssFilename: 'channel.ass',
@@ -1770,6 +2005,15 @@ export function ShortsTemplateView({
       bgMusicSavedPath: bgMusic?.savedPath,
       bgMusicDriveColabPath: bgMusic?.driveColabPath,
       bgMusicDriveFileId: bgMusic?.driveFileId,
+      bgMusicDirectUrl: bgMusic?.directUrl,
+      bgMusicDirectExt: bgMusic?.directExt,
+      bgMusicKeyEnv: bgMusic?.keyEnv,
+      bgMusicTitle: bgMusic?.title,
+      bgMusicSmartMode: template.bgMusicSmartMode ?? 'python',
+      bgMusicDuckLevel: template.bgMusicDuckLevel ?? 0.30,
+      bgMusicAutomation: bgMusicDynamicsPlan?.segments ?? [],
+      vhsGlitchSfxVolume: template.vhsGlitchSfxVolume ?? 0.55,
+      bgLayers: template.bgLayers,
       assBurnMode: burnMode,
       includeColabFramingParams: showColabFraming,
       includeColabAudioParams: showColabAudio,
@@ -1797,17 +2041,13 @@ export function ShortsTemplateView({
       channelPresetStyleLines: activeChannelPreset.styleLines,
       channelPresetPlayResX: activeChannelPreset.playResX,
       channelPresetPlayResY: activeChannelPreset.playResY,
-      embeddedSubtitleAssText:
-        hasRealAudio &&
-        includeSubtitles &&
-        subtitleAssResult.cueCount > 0 &&
-        subtitleAssResult.fullAss.length <= 512 * 1024
-          ? subtitleAssResult.fullAss
-          : undefined,
+      embeddedSubtitleAssText: resolvedEmbeddedSubtitleAss,
       embeddedMergedAssText: undefined,
       embeddedFaceJsonText: rawFaceJsonText ?? undefined,
       embeddedOverlayPngDataUrl:
         activeVideoStyle.rendererKind === 'glass-card' ? (oneGoOverlayDataUrl ?? undefined) : undefined,
+      oneGoPreviewOnly,
+      oneGoPreviewTimeSec,
       sampleFraming: sampleFraming ?? {
         offsetX: template.videoOffsetX,
         offsetY: template.videoOffsetY,
@@ -1829,6 +2069,8 @@ export function ShortsTemplateView({
       customMotionStyleId: activeCustomMotionStyle?.id,
       customMotionPySnippet: activeCustomMotionStyle?.pySnippet,
       videoStyle: activeVideoStyle,
+      transitionMarkers,
+      transitionsBank,
     }),
     [
       appRoot,
@@ -1868,6 +2110,10 @@ export function ShortsTemplateView({
       activeVideoStyle,
       activeProjectId,
       bgMusic,
+      bgMusicDynamicsPlan,
+      template.bgMusicSmartMode,
+      template.bgMusicDuckLevel,
+      template.vhsGlitchSfxVolume,
       burnMode,
       burnSubtitlesSelected,
       showColabFraming,
@@ -1878,9 +2124,349 @@ export function ShortsTemplateView({
       selectedAiBgInfo,
       rawFaceJsonText,
       oneGoOverlayDataUrl,
+      oneGoPreviewOnly,
+      oneGoPreviewTimeSec,
       sampleFraming,
       hasRealAudio,
+      resolvedEmbeddedSubtitleAss,
+      transitionMarkers,
+      transitionsBank,
     ],
+  );
+
+  // Synced background music preview playback
+  useEffect(() => {
+    const el = bgAudioRef.current;
+    if (!el || !bgMusicPreviewUrl) return;
+    el.volume = bgMusicMuted ? 0 : Math.max(0, Math.min(1, template.bgMusicVolume));
+    el.loop = Boolean(template.bgMusicLoop);
+    if (isPlaying) {
+      el.play().catch(() => {
+        // Ignore browser autoplay block until user interacts
+      });
+    } else {
+      el.pause();
+    }
+  }, [isPlaying, bgMusicPreviewUrl, template.bgMusicVolume, template.bgMusicLoop, bgMusicMuted]);
+
+  useEffect(() => {
+    const el = bgAudioRef.current;
+    if (!el || !bgMusicPreviewUrl) return;
+    const dur = Number.isFinite(el.duration) && el.duration > 0 ? el.duration : 0;
+    const target = dur > 0 && template.bgMusicLoop ? currentTime % dur : currentTime;
+    if (Math.abs(el.currentTime - target) > 0.35) {
+      try {
+        el.currentTime = Math.max(0, target);
+      } catch {
+        // ignore seek before metadata loaded
+      }
+    }
+  }, [currentTime, bgMusicPreviewUrl, template.bgMusicLoop]);
+
+  // Build ordered timeline clips (Clip 1 synced with primary main/bg inputs)
+  const timelineClips = useMemo<TimelineClip[]>(() => {
+    const primaryClip: TimelineClip = {
+      id: primaryClipId,
+      label: primaryClipLabel,
+      durationSec: Math.max(0.5, effectiveDuration),
+      trimStartSec: primaryClipTrimStart,
+      video: mainMedia
+        ? {
+            name: mainMedia.name,
+            url: mainMedia.url,
+            type: mainMedia.type,
+            fallbackImageUrl: mainMedia.fallbackImageUrl,
+            width: mainMeta?.width,
+            height: mainMeta?.height,
+            duration: mainMeta?.duration,
+            savedPath: savedMediaPaths.main,
+            drivePath: drivePaths.main,
+            driveId: drivePaths.mainId,
+          }
+        : null,
+      bgMode: template.bgMode === 'none' ? 'none' : bgMedia ? 'custom' : 'inherit',
+      bg: bgMedia
+        ? {
+            name: bgMedia.name,
+            url: bgMedia.url,
+            type: bgMedia.type,
+            fallbackImageUrl: bgMedia.fallbackImageUrl,
+            width: bgMeta?.width,
+            height: bgMeta?.height,
+            duration: bgMeta?.duration,
+            savedPath: savedMediaPaths.bg,
+            drivePath: drivePaths.bg,
+            driveId: drivePaths.bgId,
+          }
+        : null,
+      bgMusicOverride: null,
+      faceJsonName: faceTrack?.sourceName,
+      note: primaryClipNote,
+    };
+    const byId = new Map<string, TimelineClip>();
+    byId.set(primaryClipId, primaryClip);
+    for (const c of extraClips) byId.set(c.id, c);
+    const ordered: TimelineClip[] = [];
+    for (const id of primaryClipOrder) {
+      const found = byId.get(id);
+      if (found) {
+        ordered.push(found);
+        byId.delete(id);
+      }
+    }
+    for (const remaining of byId.values()) ordered.push(remaining);
+    return ordered.length > 0 ? ordered : [primaryClip];
+  }, [
+    primaryClipId,
+    primaryClipLabel,
+    effectiveDuration,
+    primaryClipTrimStart,
+    primaryClipNote,
+    mainMedia,
+    mainMeta,
+    bgMedia,
+    bgMeta,
+    template.bgMode,
+    savedMediaPaths.main,
+    savedMediaPaths.bg,
+    drivePaths.main,
+    drivePaths.mainId,
+    drivePaths.bg,
+    drivePaths.bgId,
+    faceTrack?.sourceName,
+    extraClips,
+    primaryClipOrder,
+  ]);
+
+  const { ranges: timelineRanges, totalDurationSec: masterSequenceDuration } = useMemo(
+    () => computeTimelineRanges(timelineClips),
+    [timelineClips],
+  );
+
+  const masterSequenceTime = useMemo(() => {
+    if (timelineClips.length <= 1) return Math.min(masterSequenceDuration, currentTime);
+    if (sequenceOffsetSec !== null) return Math.min(masterSequenceDuration, Math.max(0, sequenceOffsetSec));
+    return Math.min(masterSequenceDuration, currentTime);
+  }, [timelineClips.length, masterSequenceDuration, sequenceOffsetSec, currentTime]);
+
+  const activeTimelinePos = useMemo(
+    () => findActiveClipAtTime(timelineRanges, masterSequenceTime),
+    [timelineRanges, masterSequenceTime],
+  );
+
+  const activeCanvasMainMedia = useMemo<MediaSourceHandle | null>(() => {
+    const clip = activeTimelinePos?.clip;
+    if (!clip || clip.id === primaryClipId) return mainMedia;
+    if (!clip.video) return null;
+    return {
+      url: clip.video.url,
+      type: clip.video.type,
+      name: clip.video.name,
+      fallbackImageUrl: clip.video.fallbackImageUrl,
+    };
+  }, [activeTimelinePos?.clip, primaryClipId, mainMedia]);
+
+  const activeCanvasBgMedia = useMemo<MediaSourceHandle | null>(() => {
+    const clip = activeTimelinePos?.clip;
+    if (!clip || clip.id === primaryClipId) return bgMedia;
+    if (clip.bgMode === 'none') return null;
+    if (clip.bgMode === 'custom' && clip.bg) {
+      return {
+        url: clip.bg.url,
+        type: clip.bg.type,
+        name: clip.bg.name,
+        fallbackImageUrl: clip.bg.fallbackImageUrl,
+      };
+    }
+    return bgMedia;
+  }, [activeTimelinePos?.clip, primaryClipId, bgMedia]);
+
+  const activeCanvasLocalTime = activeTimelinePos?.mediaTimeSec ?? currentTime;
+
+  const handleSequenceSeek = useCallback(
+    (timeSec: number) => {
+      const clamped = Math.max(0, Math.min(masterSequenceDuration, timeSec));
+      if (timelineClips.length > 1) {
+        setSequenceOffsetSec(clamped);
+        const pos = findActiveClipAtTime(timelineRanges, clamped);
+        if (pos) {
+          onSeek(pos.localTimeSec);
+          return;
+        }
+      } else {
+        setSequenceOffsetSec(null);
+      }
+      onSeek(clamped);
+    },
+    [masterSequenceDuration, timelineClips.length, timelineRanges, onSeek],
+  );
+
+  const handleAddTimelineClip = useCallback(() => {
+    const newClip = createTimelineClip(timelineClips.length, {
+      durationSec: 8,
+      bgMode: 'inherit',
+    });
+    setExtraClips((prev) => [...prev, newClip]);
+    setPrimaryClipOrder((prev) => [...prev, newClip.id]);
+    setSelectedTimelineClipId(newClip.id);
+    showToast(`Added "${newClip.label}" to the end of the timeline.`);
+  }, [timelineClips.length, showToast]);
+
+  const handleDuplicateTimelineClip = useCallback(
+    (clipId: string) => {
+      const src = timelineClips.find((c) => c.id === clipId);
+      if (!src) return;
+      const dup = createTimelineClip(timelineClips.length, {
+        ...src,
+        id: undefined,
+        label: `${src.label} Copy`,
+      });
+      setExtraClips((prev) => [...prev, dup]);
+      setPrimaryClipOrder((prev) => [...prev, dup.id]);
+      setSelectedTimelineClipId(dup.id);
+    },
+    [timelineClips],
+  );
+
+  const handleRemoveTimelineClip = useCallback(
+    (clipId: string) => {
+      if (clipId === primaryClipId || timelineClips.length <= 1) return;
+      const next = removeTimelineClip(timelineClips, clipId);
+      setExtraClips((prev) => prev.filter((c) => c.id !== clipId));
+      setPrimaryClipOrder((prev) => prev.filter((id) => id !== clipId));
+      if (selectedTimelineClipId === clipId) {
+        setSelectedTimelineClipId(next[0]?.id ?? primaryClipId);
+      }
+      setSequenceOffsetSec(null);
+    },
+    [primaryClipId, timelineClips, selectedTimelineClipId],
+  );
+
+  const handleMoveTimelineClip = useCallback(
+    (fromIndex: number, toIndex: number) => {
+      const ids = timelineClips.map((c) => c.id);
+      const nextIds = reorderTimelineClip(
+        timelineClips,
+        fromIndex,
+        toIndex,
+      ).map((c) => c.id);
+      if (nextIds.join('|') === ids.join('|')) return;
+      setPrimaryClipOrder(nextIds);
+    },
+    [timelineClips],
+  );
+
+  const handleUpdateTimelineClip = useCallback(
+    (clipId: string, patch: Partial<TimelineClip>) => {
+      if (clipId === primaryClipId) {
+        if (patch.label !== undefined) setPrimaryClipLabel(patch.label);
+        if (patch.trimStartSec !== undefined) setPrimaryClipTrimStart(Math.max(0, patch.trimStartSec));
+        if (patch.note !== undefined) setPrimaryClipNote(patch.note);
+        if (patch.durationSec !== undefined && patch.durationSec > 0) {
+          onTemplateChange({ mainDurationSec: patch.durationSec });
+        }
+        if (patch.bgMode === 'none') {
+          onTemplateChange({ bgMode: 'none' });
+        } else if (patch.bgMode === 'inherit' && template.bgMode === 'none') {
+          onTemplateChange({ bgMode: 'motion' });
+        }
+        return;
+      }
+      setExtraClips((prev) => prev.map((c) => (c.id === clipId ? { ...c, ...patch } : c)));
+    },
+    [primaryClipId, onTemplateChange, template.bgMode],
+  );
+
+  const handlePickTimelineClipVideo = useCallback(
+    (clipId: string, file: File) => {
+      if (clipId === primaryClipId) {
+        handleSelectMedia('main', file);
+        return;
+      }
+      const isVideo = file.type.startsWith('video/') || /\.(mp4|mov|webm|mkv|avi)$/i.test(file.name);
+      const url = URL.createObjectURL(file);
+      const updateDur = (dur?: number, w?: number, h?: number) => {
+        setExtraClips((prev) =>
+          prev.map((c) =>
+            c.id === clipId
+              ? {
+                  ...c,
+                  durationSec: dur && dur > 0.5 ? Number(dur.toFixed(1)) : c.durationSec,
+                  video: { name: file.name, url, type: isVideo ? 'video' : 'image', duration: dur, width: w, height: h },
+                }
+              : c,
+          ),
+        );
+      };
+      updateDur();
+      if (isVideo) {
+        const probe = document.createElement('video');
+        probe.preload = 'metadata';
+        probe.src = url;
+        probe.onloadedmetadata = () => {
+          updateDur(probe.duration, probe.videoWidth, probe.videoHeight);
+        };
+      }
+    },
+    [primaryClipId, handleSelectMedia],
+  );
+
+  const handlePickTimelineClipBg = useCallback(
+    (clipId: string, file: File) => {
+      if (clipId === primaryClipId) {
+        handleSelectMedia('bg', file);
+        return;
+      }
+      const isVideo = file.type.startsWith('video/') || /\.(mp4|mov|webm|mkv|avi)$/i.test(file.name);
+      const url = URL.createObjectURL(file);
+      setExtraClips((prev) =>
+        prev.map((c) =>
+          c.id === clipId
+            ? {
+                ...c,
+                bgMode: 'custom',
+                bg: { name: file.name, url, type: isVideo ? 'video' : 'image' },
+              }
+            : c,
+        ),
+      );
+    },
+    [primaryClipId, handleSelectMedia],
+  );
+
+  const handlePickTimelineClipMusic = useCallback(
+    (clipId: string, file: File) => {
+      if (clipId === primaryClipId) {
+        void handleUploadBgMusic(file);
+        return;
+      }
+      const url = URL.createObjectURL(file);
+      setExtraClips((prev) =>
+        prev.map((c) =>
+          c.id === clipId
+            ? { ...c, bgMusicOverride: { name: file.name, url, file } }
+            : c,
+        ),
+      );
+    },
+    [primaryClipId],
+  );
+
+  const handlePickTimelineClipFaceJson = useCallback(
+    (clipId: string, file: File) => {
+      if (clipId === primaryClipId) {
+        void handleUploadFaceJson(file);
+        return;
+      }
+      file.text().then((txt) => {
+        setExtraClips((prev) =>
+          prev.map((c) =>
+            c.id === clipId ? { ...c, faceJsonName: file.name, faceJsonText: txt } : c,
+          ),
+        );
+      }).catch(() => {});
+    },
+    [primaryClipId],
   );
 
   // Lazy script generation: only build the currently visible tab when Render Code Zone is open.
@@ -2143,7 +2729,15 @@ export function ShortsTemplateView({
     }
   };
 
-  const handleGenerateGeminiSrt = async ({ file, language }: { file?: File; language: string }) => {
+  const handleGenerateGeminiSrt = async ({
+    file,
+    language,
+    maxWordsPerLine = 4,
+  }: {
+    file?: File;
+    language: string;
+    maxWordsPerLine?: number;
+  }) => {
     setGeminiSrtError(null);
     setGeminiSrtStatus(null);
     setSrtError(null);
@@ -2155,6 +2749,7 @@ export function ShortsTemplateView({
       return;
     }
 
+    const safeMaxWords = Math.max(1, Math.min(12, Math.round(Number(maxWordsPerLine) || 4)));
     setIsGeneratingGeminiSrt(true);
     try {
       let resp: Response;
@@ -2167,12 +2762,14 @@ export function ShortsTemplateView({
             projectId: activeProjectId ?? undefined,
             filename: mainMedia?.name ?? undefined,
             language,
+            maxWordsPerLine: safeMaxWords,
           }),
         });
       } else {
         const form = new FormData();
         form.append('media', targetFile!, targetFile!.name);
         form.append('language', language);
+        form.append('maxWordsPerLine', String(safeMaxWords));
         resp = await fetch('/api/generate-srt-gemini', {
           method: 'POST',
           body: form,
@@ -2186,6 +2783,7 @@ export function ShortsTemplateView({
         savedSrtPath?: string | null;
         savedJsonPath?: string | null;
         durationSec?: number | null;
+        maxWordsPerLine?: number;
       };
       if (!resp.ok) {
         throw new Error(payload.error || `Gemini transcription failed (HTTP ${resp.status}).`);
@@ -2204,8 +2802,9 @@ export function ShortsTemplateView({
       setFinalizedAssText(null);
       const savedNote = payload.savedSrtPath ? ` · saved to ${payload.savedSrtPath}` : '';
       const durNote = payload.durationSec ? ` (${payload.durationSec.toFixed(1)}s)` : '';
-      setGeminiSrtStatus(`Generated ${cueCount} cue${cueCount === 1 ? '' : 's'}${durNote}${savedNote}.`);
-      showToast(`Gemini generated ${cueCount} SRT cue(s) — loaded into subtitle editor.`);
+      const wordsNote = ` · max ${payload.maxWordsPerLine ?? safeMaxWords} words/line`;
+      setGeminiSrtStatus(`Generated ${cueCount} cue${cueCount === 1 ? '' : 's'}${durNote}${wordsNote}${savedNote}.`);
+      showToast(`Gemini generated ${cueCount} SRT cue(s) (max ${payload.maxWordsPerLine ?? safeMaxWords} words/line).`);
       if (template.bgMusicAiEnabled !== false) {
         void handleAnalyzeSrtForBgMusic(payload.srtText, 'gemini-srt');
       }
@@ -2311,6 +2910,28 @@ export function ShortsTemplateView({
     showToast(`Applied background "${externalBgSelection.name}".`);
     onConsumeExternalBg?.();
   }, [externalBgSelection, onConsumeExternalBg, onTemplateChange, showToast]);
+
+  const lastExternalBgMusicIdRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!externalBgMusicSelection || externalBgMusicSelection.id === lastExternalBgMusicIdRef.current) return;
+    lastExternalBgMusicIdRef.current = externalBgMusicSelection.id;
+    setBgMusic({
+      name: externalBgMusicSelection.name,
+      savedPath: externalBgMusicSelection.savedPath,
+      driveColabPath: externalBgMusicSelection.driveColabPath,
+      driveFileId: externalBgMusicSelection.driveFileId,
+      directUrl: externalBgMusicSelection.directUrl,
+      directExt: externalBgMusicSelection.directExt,
+      title: externalBgMusicSelection.title,
+    });
+    setBgMusicDriveStatus(
+      externalBgMusicSelection.sourceLabel ||
+        (externalBgMusicSelection.directUrl ? 'Direct URL linked for Colab ONE-GO auto-download.' : null),
+    );
+    setBgMusicDriveError(null);
+    showToast(`Attached background music "${externalBgMusicSelection.name}".`);
+    onConsumeExternalBgMusic?.();
+  }, [externalBgMusicSelection, onConsumeExternalBgMusic, showToast]);
 
   const handleUseCurrentFramingAsSample = () => {
     const anchor = {
@@ -2756,10 +3377,55 @@ export function ShortsTemplateView({
         setBgMusicPlanPath(data.savedPath ?? null);
       })
       .catch(() => undefined);
+    fetch(`/api/bg-music-dynamics${qs}`)
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data: { plan?: MusicDynamicsPlan | null; savedPath?: string | null } | null) => {
+        if (cancelled || !data) return;
+        setBgMusicDynamicsPlan(data.plan ?? null);
+        setBgMusicDynamicsPath(data.savedPath ?? null);
+      })
+      .catch(() => undefined);
     return () => {
       cancelled = true;
     };
   }, [activeProjectId]);
+
+  const handleGenerateMusicDynamics = async () => {
+    const targetSrt = srtText.trim();
+    if (!targetSrt) {
+      setBgMusicDynamicsError('Add or generate subtitle SRT text in the Subs tab first.');
+      return;
+    }
+    setIsGeneratingMusicDynamics(true);
+    setBgMusicDynamicsError(null);
+    try {
+      const resp = await fetch('/api/ai/music-dynamics', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          srtText: targetSrt,
+          durationSec: effectiveDuration || undefined,
+          styleName: activeVideoStyle?.name || '',
+          projectId: activeProjectId || undefined,
+        }),
+      });
+      const payload = (await resp.json().catch(() => ({}))) as {
+        error?: string;
+        plan?: MusicDynamicsPlan;
+        savedPath?: string;
+      };
+      if (!resp.ok || !payload.plan) {
+        throw new Error(payload.error || `AI music dynamics failed (HTTP ${resp.status}).`);
+      }
+      setBgMusicDynamicsPlan(payload.plan);
+      setBgMusicDynamicsPath(payload.savedPath ?? null);
+      showToast(`Generated ${payload.plan.segments.length} smart music volume cue(s).`);
+    } catch (err) {
+      setBgMusicDynamicsError(err instanceof Error ? err.message : 'Failed to generate AI music dynamics.');
+    } finally {
+      setIsGeneratingMusicDynamics(false);
+    }
+  };
 
   const handleAnalyzeSrtForBgMusic = async (
     srtOverride?: string,
@@ -2904,11 +3570,27 @@ export function ShortsTemplateView({
     showToast('Background music removed.');
   };
 
-  const handleAttachGeneratedBgMusic = (item: { name: string; savedPath: string }) => {
-    setBgMusic({ name: item.name, savedPath: item.savedPath });
-    setBgMusicDriveStatus(null);
+  const handleAttachGeneratedBgMusic = (item: {
+    name: string;
+    savedPath?: string;
+    directUrl?: string;
+    directExt?: string;
+    keyEnv?: string;
+    title?: string;
+  }) => {
+    setBgMusic({
+      name: item.name,
+      savedPath: item.savedPath,
+      directUrl: item.directUrl,
+      directExt: item.directExt,
+      keyEnv: item.keyEnv,
+      title: item.title,
+    });
+    setBgMusicDriveStatus(
+      item.directUrl ? 'Direct audio URL attached — Colab ONE-GO will auto-download it.' : null,
+    );
     setBgMusicDriveError(null);
-    showToast(`Attached generated music "${item.name}" as background track.`);
+    showToast(`Attached background music "${item.name}".`);
   };
 
   const handleGenerateRenderCodeZone = async () => {
@@ -3198,6 +3880,17 @@ export function ShortsTemplateView({
         </span>
       </div>
 
+      {/* Synced hidden background music preview player */}
+      {bgMusicPreviewUrl && (
+        <audio
+          ref={bgAudioRef}
+          src={bgMusicPreviewUrl}
+          loop={template.bgMusicLoop}
+          preload="auto"
+          className="hidden"
+        />
+      )}
+
       {/* 2-column workspace: STICKY left preview + scrollable right inspector */}
       <div className="grid grid-cols-1 gap-5 lg:grid-cols-[minmax(0,1fr)_356px] lg:items-start">
         <div className="min-w-0 space-y-3 lg:sticky lg:top-[72px] lg:self-start">
@@ -3207,14 +3900,14 @@ export function ShortsTemplateView({
             eqConfig={eqConfig}
             frame={activeFrame}
             progressRatio={progressRatio}
-            bgMedia={bgMedia}
-            mainMedia={mainMedia}
+            bgMedia={activeCanvasBgMedia}
+            mainMedia={activeCanvasMainMedia}
             faceTrack={faceTrack}
             isPlaying={isPlaying}
-            currentTime={currentTime}
-            effectiveDuration={effectiveDuration}
+            currentTime={activeCanvasLocalTime}
+            effectiveDuration={activeTimelinePos?.clip.durationSec ?? effectiveDuration}
             videoStyle={activeVideoStyle}
-            finalizedSubtitleAss={includeSubtitles ? finalizedAssText : null}
+            finalizedSubtitleAss={(includeSubtitles || burnSubtitlesSelected) && subtitleAssResult.cueCount > 0 ? subtitleAssResult.fullAss : (includeSubtitles ? finalizedAssText : null)}
             previewMergedAss={previewMergedAss}
             mergedAssText={mergedPreviewAssText}
             channelPreset={activeChannelPreset}
@@ -3268,7 +3961,7 @@ export function ShortsTemplateView({
                   </button>
                 </div>
                 <span className="font-mono text-xs text-[#8B939E] tabular-nums">
-                  {formatShortDur(currentTime)} / {formatShortDur(effectiveDuration)}
+                  {formatShortDur(masterSequenceTime)} / {formatShortDur(masterSequenceDuration)}
                 </span>
               </div>
 
@@ -3283,7 +3976,7 @@ export function ShortsTemplateView({
               </label>
             </div>
 
-            {/* Scrubber slider */}
+            {/* Master sequence scrubber slider */}
             <div className="flex items-center gap-3">
               <label htmlFor="shorts-scrub" className="sr-only">
                 Preview timeline position
@@ -3292,13 +3985,63 @@ export function ShortsTemplateView({
                 id="shorts-scrub"
                 type="range"
                 min={0}
-                max={Number(effectiveDuration.toFixed(2))}
+                max={Number(masterSequenceDuration.toFixed(2))}
                 step={0.05}
-                value={Math.min(effectiveDuration, currentTime)}
-                onChange={(e) => onSeek(Number(e.target.value))}
+                value={Math.min(masterSequenceDuration, masterSequenceTime)}
+                onChange={(e) => handleSequenceSeek(Number(e.target.value))}
                 className="studio-slider"
               />
             </div>
+
+            {/* Premiere Pro-style multi-clip timeline & synced BG music bar */}
+            <TimelineEditor
+              clips={timelineClips}
+              selectedClipId={selectedTimelineClipId}
+              activeClipId={activeTimelinePos?.clip.id ?? primaryClipId}
+              currentTime={masterSequenceTime}
+              totalDurationSec={masterSequenceDuration}
+              bgMusicName={bgMusic?.name ?? null}
+              bgMusicVolume={template.bgMusicVolume}
+              bgMusicLoop={template.bgMusicLoop}
+              bgMusicHasPreview={Boolean(bgMusicPreviewUrl)}
+              bgMusicMuted={bgMusicMuted}
+              bgMusicUrlLabel={bgMusic && !bgMusicPreviewUrl && bgMusic.driveColabPath ? 'drive-only' : null}
+              hasEq={Boolean(template.showEqualizer)}
+              hasSubs={Boolean(resolvedEmbeddedSubtitleAss) || subtitleAssResult.cueCount > 0}
+              hasChannel={Boolean(template.showHandle)}
+              primaryBgLabel={
+                template.bgMode === 'none'
+                  ? 'No BG'
+                  : bgMedia?.name || 'Motion / Default BG'
+              }
+              primaryVideoLabel={mainMedia?.name || 'Main video'}
+              onSeek={handleSequenceSeek}
+              onSelectClip={(cid) => setSelectedTimelineClipId(cid)}
+              onAddClip={handleAddTimelineClip}
+              onDuplicateClip={handleDuplicateTimelineClip}
+              onRemoveClip={handleRemoveTimelineClip}
+              onMoveClip={handleMoveTimelineClip}
+              onUpdateClip={handleUpdateTimelineClip}
+              onPickClipVideo={handlePickTimelineClipVideo}
+              onPickClipBg={handlePickTimelineClipBg}
+              onPickClipMusic={handlePickTimelineClipMusic}
+              onPickClipFaceJson={handlePickTimelineClipFaceJson}
+              onToggleBgMusicMute={() => setBgMusicMuted((m) => !m)}
+              onBgMusicVolumeChange={(v) => {
+                setBgMusicMuted(v <= 0);
+                onTemplateChange({ bgMusicVolume: Number(Math.max(0, Math.min(1, v)).toFixed(2)) });
+              }}
+              transitionMarkers={transitionMarkers}
+              transitionsBank={transitionsBank}
+              selectedTransitionMarkerId={selectedTransitionMarkerId}
+              onSelectTransitionMarker={setSelectedTransitionMarkerId}
+              onAddTransitionMarker={(timeSec, tag) => {
+                handleAddTransitionMarker(timeSec, tag);
+                showToast(`Added ${tag || transitionsBank[0]?.tag || '#Bokeh'} transition marker at ${timeSec.toFixed(1)}s.`);
+              }}
+              onUpdateTransitionMarker={handleUpdateTransitionMarker}
+              onRemoveTransitionMarker={handleRemoveTransitionMarker}
+            />
 
             {/* VK.com-style lightweight timeline thumbnail strip (no full video download) */}
             {(thumbsLoading || timelineThumbs.length > 0 || thumbsError) && (
@@ -3693,6 +4436,33 @@ export function ShortsTemplateView({
                   <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
                   <span>ONE-GO Colab</span>
                 </button>
+                <label className="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-md border border-[#2F353F] bg-[#111315] px-2.5 text-[11px] text-[#CBD2DC]">
+                  <input
+                    type="checkbox"
+                    data-testid="one-go-preview-toggle"
+                    checked={oneGoPreviewOnly}
+                    onChange={(e) => setOneGoPreviewOnly(e.target.checked)}
+                    className="h-3.5 w-3.5 accent-[#E86A33]"
+                  />
+                  <span>Preview 1 frame</span>
+                </label>
+                {oneGoPreviewOnly && (
+                  <label className="inline-flex h-8 items-center gap-1 rounded-md border border-[#2F353F] bg-[#111315] px-2 text-[11px] text-[#9AA2AE]">
+                    <span>at</span>
+                    <input
+                      type="number"
+                      data-testid="one-go-preview-time-input"
+                      aria-label="ONE-GO preview frame time in seconds"
+                      min={0}
+                      max={36000}
+                      step={0.5}
+                      value={oneGoPreviewTimeSec}
+                      onChange={(e) => setOneGoPreviewTimeSec(Math.max(0, Number(e.target.value) || 0))}
+                      className="w-14 bg-transparent text-right font-mono text-[11px] text-[#E6E9ED] focus:outline-none"
+                    />
+                    <span>s</span>
+                  </label>
+                )}
               </div>
               <button
                 type="button"
@@ -3856,6 +4626,16 @@ export function ShortsTemplateView({
           isAnalyzingBgMusic={isAnalyzingBgMusic}
           bgMusicPlanError={bgMusicPlanError}
           onAnalyzeSrtForBgMusic={() => void handleAnalyzeSrtForBgMusic(undefined, 'manual')}
+          bgMusicDynamicsPlan={bgMusicDynamicsPlan}
+          bgMusicDynamicsPath={bgMusicDynamicsPath}
+          isGeneratingMusicDynamics={isGeneratingMusicDynamics}
+          bgMusicDynamicsError={bgMusicDynamicsError}
+          onGenerateMusicDynamics={() => void handleGenerateMusicDynamics()}
+          onClearMusicDynamics={() => {
+            setBgMusicDynamicsPlan(null);
+            setBgMusicDynamicsPath(null);
+            setBgMusicDynamicsError(null);
+          }}
           activeProjectId={activeProjectId}
           onUploadBgMusic={(file) => void handleUploadBgMusic(file)}
           onAttachGeneratedBgMusic={handleAttachGeneratedBgMusic}
@@ -3930,11 +4710,15 @@ export function ShortsTemplateView({
             if (!found) return;
             const topLn = found.lines.find((l) => l.role === 'top')?.text;
             const mainLn = found.lines.find((l) => l.role === 'main')?.text;
+            const metrics = extractChannelPresetMetrics(found);
             const sx = template.width / Math.max(1, found.playResX || template.width);
             const sy = template.height / Math.max(1, found.playResY || template.height);
             onTemplateChange({
               channelPresetId: found.id,
-              handleFont: found.defaultFont || template.handleFont,
+              handleFont: metrics.font || found.defaultFont || template.handleFont,
+              ...(metrics.size ? { handleSize: Math.round(metrics.size * sy) } : {}),
+              ...(metrics.color ? { handleColor: metrics.color } : {}),
+              ...(metrics.spacing !== undefined ? { handleSpacing: metrics.spacing } : {}),
               handleX: Math.round(found.anchorX * sx),
               handleY: Math.round(found.anchorY * sy),
               ...(topLn !== undefined ? { handleTopLine: topLn } : {}),
@@ -3967,11 +4751,15 @@ export function ShortsTemplateView({
             }
             const topLn = preset.lines.find((l) => l.role === 'top')?.text;
             const mainLn = preset.lines.find((l) => l.role === 'main')?.text;
+            const metrics = extractChannelPresetMetrics(preset);
             const sx = template.width / Math.max(1, preset.playResX || template.width);
             const sy = template.height / Math.max(1, preset.playResY || template.height);
             onTemplateChange({
               channelPresetId: preset.id,
-              handleFont: preset.defaultFont || template.handleFont,
+              handleFont: metrics.font || preset.defaultFont || template.handleFont,
+              ...(metrics.size ? { handleSize: Math.round(metrics.size * sy) } : {}),
+              ...(metrics.color ? { handleColor: metrics.color } : {}),
+              ...(metrics.spacing !== undefined ? { handleSpacing: metrics.spacing } : {}),
               handleX: Math.round(preset.anchorX * sx),
               handleY: Math.round(preset.anchorY * sy),
               ...(topLn !== undefined ? { handleTopLine: topLn } : {}),
@@ -4003,6 +4791,24 @@ export function ShortsTemplateView({
           rawFaceJsonText={rawFaceJsonText}
           onClearFaceTrack={handleClearFaceTrack}
           onApplyAiBackground={handleApplyAiBackground}
+          transitionsBank={transitionsBank}
+          transitionMarkers={transitionMarkers}
+          aiEditorMemory={aiEditorMemory}
+          capturePreviewFrame={() => canvasRef.current?.renderPngDataUrl('preview') ?? null}
+          onSeekTime={handleSequenceSeek}
+          onAddTransitionMarker={(timeSec, tag, note) => {
+            handleAddTransitionMarker(timeSec, tag, note);
+            showToast(`Added ${tag || transitionsBank[0]?.tag || '#Bokeh'} marker at ${timeSec.toFixed(1)}s.`);
+          }}
+          onApplyAiZoom={(zoom, t) => {
+            handleSequenceSeek(t);
+            const clamped = Number(Math.max(1, Math.min(5, zoom)).toFixed(2));
+            onTemplateChange({ videoZoom: clamped });
+            showToast(`Applied ${clamped.toFixed(2)}× zoom at ${t.toFixed(1)}s.`);
+          }}
+          onRecordAiEditorFeedback={handleRecordAiEditorFeedback}
+          onDeleteAiEditorFeedback={handleDeleteAiEditorFeedback}
+          onClearAiEditorMemory={handleClearAiEditorMemory}
         />
       </div>
 
