@@ -1,4 +1,4 @@
-import { Download, Film } from 'lucide-react';
+import { Film } from 'lucide-react';
 
 export type ActiveTab = 'template' | 'youtube' | 'surgery' | 'colab' | 'guide' | 'updates' | 'effects';
 
@@ -6,8 +6,6 @@ interface HeaderProps {
   activeTab: ActiveTab;
   onTabChange: (tab: ActiveTab) => void;
   onOpenBgFootageModal: () => void;
-  onDownload: () => void;
-  disableDownload: boolean;
 }
 
 const NAV_ITEMS: Array<{ id: ActiveTab; label: string; mobileLabel?: string }> = [
@@ -24,8 +22,6 @@ export function Header({
   activeTab,
   onTabChange,
   onOpenBgFootageModal,
-  onDownload,
-  disableDownload,
 }: HeaderProps) {
   return (
     <header className="sticky top-0 z-30 border-b border-[#262A30] bg-[#111315]/95 backdrop-blur-sm">
@@ -39,7 +35,7 @@ export function Header({
           ASS EQ Studio
         </button>
 
-        {/* Zone 2: Primary navigation tabs + Footage & BG popup button (desktop) */}
+        {/* Zone 2: Primary navigation tabs (desktop) */}
         <nav
           aria-label="Workspace views"
           className="hidden md:flex items-center gap-6"
@@ -66,26 +62,18 @@ export function Header({
               </button>
             );
           })}
-          <button
-            type="button"
-            onClick={onOpenBgFootageModal}
-            className="inline-flex h-8 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md border border-[#323842] bg-[#181B1F] px-2.5 text-xs font-medium text-[#CBD2DC] transition-colors hover:border-[#E86A33]/70 hover:text-[#E6E9ED]"
-          >
-            <Film className="h-3.5 w-3.5 text-[#E86A33]" aria-hidden="true" />
-            <span>Footage &amp; BG</span>
-          </button>
         </nav>
 
-        {/* Zone 3: Single primary action */}
+        {/* Zone 3: Library shortcut */}
         <div className="shrink-0">
           <button
             type="button"
-            onClick={onDownload}
-            disabled={disableDownload}
-            className="inline-flex h-9 items-center gap-2 whitespace-nowrap shrink-0 rounded-md bg-[#E86A33] px-3.5 text-xs font-semibold text-[#111315] transition-colors hover:bg-[#F07A46] disabled:cursor-not-allowed disabled:opacity-45 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#E86A33]"
+            onClick={onOpenBgFootageModal}
+            className="inline-flex h-8 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md border border-[#323842] bg-[#181B1F] px-3 text-xs font-medium text-[#CBD2DC] transition-colors hover:border-[#E86A33]/70 hover:text-[#E6E9ED] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#E86A33]"
           >
-            <Download className="h-3.5 w-3.5" aria-hidden="true" />
-            <span>Download .ass</span>
+            <Film className="h-3.5 w-3.5 text-[#E86A33]" aria-hidden="true" />
+            <span className="hidden sm:inline">Footage &amp; BG</span>
+            <span className="sm:hidden">Media</span>
           </button>
         </div>
       </div>
@@ -117,14 +105,6 @@ export function Header({
             </button>
           );
         })}
-        <button
-          type="button"
-          onClick={onOpenBgFootageModal}
-          className="inline-flex h-6 shrink-0 items-center gap-1 whitespace-nowrap rounded border border-[#323842] bg-[#181B1F] px-2 text-[11px] font-medium text-[#CBD2DC]"
-        >
-          <Film className="h-3 w-3 text-[#E86A33]" aria-hidden="true" />
-          <span>BG</span>
-        </button>
       </nav>
     </header>
   );

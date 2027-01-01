@@ -16,7 +16,7 @@ export interface VideoStyleBlueprint {
   blueprint_name: string;
   subtitle?: string;
   isBuiltIn?: boolean;
-  rendererKind: 'glass-card' | 'vhs-grunge' | 'vhs2' | 'blueprint';
+  rendererKind: 'glass-card' | 'vhs-grunge' | 'vhs2' | 'blueprint' | 'tafsir-cinema';
   sourceType?: 'builtin' | 'json' | 'zip';
   zipAssets?: string[];
   pacing_rules?: {
@@ -321,6 +321,151 @@ export const VHS2_FILM_STRIP_STYLE: VideoStyleBlueprint = {
     'Reverse-engineered directly from Source-VHS (720x1280). Scales dynamically to any main video resolution, duration, and audio waveform, with even-aligned video window dimensions, optional .ass subtitles, and audio-reactive glitch transitions at intro and scene changes.',
 };
 
+export const TAFSIR_CINEMA_STYLE: VideoStyleBlueprint = {
+  id: 'tafsir_cinema_duality',
+  name: 'Tafsir Cinema',
+  blueprint_name: 'tafsir_cinema_duality',
+  subtitle:
+    'Topic-agnostic 2.17:1 duality cinema engine: warm amber & silver B&W polarity, 14° slanted split-screen echoes, face-aware gold callouts (auto RTL/LTR), ramped blur dissolves & Gemini Helium Python engine',
+  isBuiltIn: true,
+  rendererKind: 'tafsir-cinema',
+  sourceType: 'builtin',
+  pacing_rules: {
+    target_avg_cut_interval_sec: 17.1,
+    j_cut_lead_sec: 0.2,
+    remove_pauses_longer_than_sec: 1.4,
+    camera_motion: 'locked_framing_with_face_tracked_duality_splits_and_ramped_blur_dissolves',
+  },
+  topic_grouping_rules: {
+    max_segment_sec: 35,
+    break_on: [
+      'key_quote_stat_or_citation',
+      'thesis_or_contrast_shift',
+      'emotional_reflection_pause',
+      'major_topic_shift',
+    ],
+  },
+  motion_and_vfx_palette: [
+    {
+      id: 'cinema_scope_letterbox',
+      layer: 'foreground_mask',
+      render_type: 'static_overlay',
+      description: 'Symmetric pure #000000 2.17:1 Univisium cinema matte bars top and bottom (~9.3% each on 16:9).',
+      parameters: {
+        bar_ratio_16x9: 0.093,
+        bar_ratio_9x16: 0.055,
+        bar_color: '#000000',
+        active_aspect: '2.17:1',
+      },
+      motion: 'static',
+    },
+    {
+      id: 'warm_amber_umber_grade',
+      layer: 'color_grade',
+      render_type: 'ffmpeg_filter',
+      description: 'Deep burnt-umber shadows (#2E201F) with natural warm golden-ivory skin highlights and subtle oval vignette.',
+      parameters: {
+        tint_shadows: '#2E201F',
+        tint_highlights: '#E8CFA8',
+        eq_contrast: 1.12,
+        eq_saturation: 0.96,
+        eq_gamma: 0.96,
+        vignette_angle: 'PI/4.6',
+        grain_intensity: 0.04,
+      },
+    },
+    {
+      id: 'monochrome_contemplative_grade',
+      trigger: 'ai_selected_reflective_beats',
+      layer: 'color_grade',
+      render_type: 'transient_grade',
+      description: 'True silver-gelatin monochrome (|R-B|=0) with crisp editorial contrast during dramatic, solemn, or pivotal moments.',
+      parameters: {
+        eq_contrast: 1.22,
+        eq_brightness: -0.02,
+        eq_gamma: 0.95,
+        max_runtime_share: 0.30,
+      },
+    },
+    {
+      id: 'slanted_duality_split_screen',
+      trigger: 'intro_hook_and_climax_echo',
+      layer: 'composite',
+      render_type: 'diagonal_mask_composite',
+      description: '14° slanted diagonal split (/) pairing warm color footage against a face-tracked zoomed monochrome B&W echo with dark feathered seam. Flips polarity on the climax.',
+      parameters: {
+        angle_deg: 14.0,
+        seam_width_px: 10,
+        seam_shadow_alpha: 0.85,
+        echo_zoom: 1.28,
+        intro_polarity: 'color_left_bw_right',
+        climax_polarity: 'bw_left_color_right',
+      },
+    },
+    {
+      id: 'face_aware_gold_callouts',
+      trigger: 'ai_extracted_key_ideas_or_citations',
+      layer: 'captions',
+      render_type: 'ass_dynamic_callout',
+      description: 'Two-tier warm gold (#F1C553 / #FDCD7B) headline with muted cream (#EFE2C6) kicker generated dynamically from each video transcript, auto-detecting RTL/LTR and placed opposite the speaker face.',
+      parameters: {
+        headline_color: '#F1C553',
+        headline_glow_color: '#FDCD7B',
+        kicker_color: '#EFE2C6',
+        shadow_color: '#140C04',
+        fade_in_ms: 350,
+        fade_out_ms: 300,
+        max_headline_words: 5,
+        auto_opposite_face: true,
+        auto_text_direction: true,
+      },
+    },
+    {
+      id: 'whip_focus_blur_dissolve',
+      trigger: 'cut_or_grade_polarity_shift',
+      layer: 'transition_vfx',
+      render_type: 'transient_effect',
+      description: 'Ramped Gaussian rack-focus blur dissolve peaking at sigma=24 across 0.55s at speech pauses and color/B&W transitions.',
+      parameters: {
+        duration_sec: 0.55,
+        blur_sigma: 24,
+      },
+    },
+    {
+      id: 'lecture_credit_card',
+      trigger: 'final_credit_card',
+      layer: 'outro_card',
+      render_type: 'static_title_card',
+      description: 'Pure #000000 closing card with centered crisp 3-tier white credits (speaker/creator, topic, date) derived from user inputs or inferred from the video transcript.',
+      parameters: {
+        duration_sec: 2.8,
+        background: '#000000',
+        text_color: '#FFFFFF',
+      },
+    },
+    {
+      id: 'custom_brand_bumper',
+      trigger: 'optional_user_brand_outro',
+      layer: 'outro_bumper',
+      render_type: 'optional_logo_card',
+      description: 'Optional user-branded closing bumper (disabled by default). Accepts custom PNG logo, background hex, and accent color so no source-channel branding leaks.',
+      parameters: {
+        enabled_by_default: false,
+        duration_sec: 2.4,
+        background: '#16202A',
+        emblem_color: '#F1C553',
+      },
+    },
+  ],
+  transition_palette: [
+    { type: 'slanted_split_reveal', angle_deg: 14.0, at: 'intro_and_climax' },
+    { type: 'ramped_gaussian_blur_dissolve', duration_sec: 0.55, sigma: 24, at: 'speech_pause_or_grade_shift' },
+    { type: 'hard_cut_in_pause', lead_sec: 0.2 },
+  ],
+  analysis_notes:
+    'Learned cinematic grammar (2.17:1 scope framing, warm/B&W polarity, face-tracked slanted duality splits, opposite-face gold callouts, ramped blur dissolves, 3-tier credit card, -14 LUFS mastering) with zero hardcoded video text or source branding. Adapts dynamically to any topic and language via Gemini Helium (tafsir_cinema_engine.py).',
+};
+
 export function isVhsRendererKind(kind: VideoStyleBlueprint['rendererKind'] | string | undefined): boolean {
   return kind === 'vhs-grunge' || kind === 'vhs2';
 }
@@ -329,6 +474,7 @@ export const BUILT_IN_VIDEO_STYLES: VideoStyleBlueprint[] = [
   MUSIC_PLAYER_EQ_STYLE,
   VHS_RED_GRUNGE_STYLE,
   VHS2_FILM_STRIP_STYLE,
+  TAFSIR_CINEMA_STYLE,
 ];
 
 /** Extracts typed parameters object for a palette item id if present */
@@ -454,8 +600,226 @@ export function parseVideoStyleBlueprintJson(
   };
 }
 
+export interface BlueprintOverlayConfig {
+  hasTornBand: boolean;
+  bandTopRatio: number;
+  bandBottomRatio: number;
+  bandCenterRatio: number;
+  bandHeightRatio: number;
+  bandColor: string;
+  bandOpacity: number;
+  bandShadowColor: string;
+  bandJitterRatio: number;
+  hasTypewriterCaptions: boolean;
+  captionColor: string;
+  captionCenterYRatio: number;
+  captionFontRatio: number;
+  captionRevealSec: number;
+  captionFadeOutSec: number;
+  captionMaxChars: number;
+  captionRtl: boolean;
+  hasIntroBanner: boolean;
+  introBannerDurSec: number;
+  introBannerColor: string;
+  introBannerTopRatio: number;
+  introBannerBottomRatio: number;
+  introBannerTextColor: string;
+  introBannerTextHeightRatio: number;
+  hasCoolGrade: boolean;
+  gradeShadowsHex: string;
+  gradeHighlightsHex: string;
+  gradeSaturation: number;
+  gradeGamma: number;
+  gradeContrast: number;
+  gradeGrainIntensity: number;
+  gradeFilters: string[];
+  hasSlowPushIn: boolean;
+  pushInScaleStart: number;
+  pushInScaleEnd: number;
+  pushInDurationSec: number;
+  hasWatermarkPair: boolean;
+  watermarkOpacity: number;
+  watermarkTextHeightRatio: number;
+  watermarkYRatio: number;
+  watermarkLeftRange: [number, number];
+  watermarkRightRange: [number, number];
+}
+
+function findPaletteByMatch(
+  blueprint: VideoStyleBlueprint | null | undefined,
+  exactIds: string[],
+  keywords: string[],
+): Record<string, unknown> | null {
+  const palette = blueprint?.motion_and_vfx_palette;
+  if (!palette?.length) return null;
+  for (const id of exactIds) {
+    const exact = palette.find((p) => p.id === id);
+    if (exact?.parameters && typeof exact.parameters === 'object') return exact.parameters;
+  }
+  const fuzzy = palette.find((p) => {
+    const hay = `${p.id} ${p.layer || ''}`.toLowerCase();
+    return keywords.every((kw) => hay.includes(kw));
+  });
+  return fuzzy?.parameters && typeof fuzzy.parameters === 'object' ? fuzzy.parameters : null;
+}
+
+function numParam(obj: Record<string, unknown> | null, key: string, fallback: number, min?: number, max?: number): number {
+  const raw = obj?.[key];
+  const n = typeof raw === 'number' ? raw : typeof raw === 'string' ? Number(raw) : fallback;
+  let v = Number.isFinite(n) ? n : fallback;
+  if (min !== undefined) v = Math.max(min, v);
+  if (max !== undefined) v = Math.min(max, v);
+  return v;
+}
+
+function strParam(obj: Record<string, unknown> | null, key: string, fallback: string): string {
+  const raw = obj?.[key];
+  return typeof raw === 'string' && raw.trim() ? raw.trim() : fallback;
+}
+
+function rangeParam(
+  obj: Record<string, unknown> | null,
+  key: string,
+  fallback: [number, number],
+): [number, number] {
+  const raw = obj?.[key];
+  if (Array.isArray(raw) && raw.length >= 2) {
+    const a = Number(raw[0]);
+    const b = Number(raw[1]);
+    if (Number.isFinite(a) && Number.isFinite(b) && b > a) {
+      return [Math.max(0, Math.min(1, a)), Math.max(0, Math.min(1, b))];
+    }
+  }
+  return fallback;
+}
+
 /**
- * Translates a VHS Red Grunge (or custom blueprint with matching palette keys) into
+ * Extracts structured visual rules from any custom JSON `rendererKind: 'blueprint'` style
+ * (e.g. `rtl_talkshow_torn_teal_band_typewriter`) so preview, overlay export, and FFmpeg/Colab
+ * renders honor the pasted blueprint instead of falling back to the Music Player glass card.
+ */
+export function extractBlueprintOverlayConfig(
+  blueprint: VideoStyleBlueprint | null | undefined,
+): BlueprintOverlayConfig {
+  const band = findPaletteByMatch(
+    blueprint,
+    ['torn_teal_band_subtitles', 'caption_band', 'torn_band_subtitles'],
+    ['band', 'subtitle'],
+  ) || findPaletteByMatch(blueprint, [], ['torn', 'band']);
+
+  const caps = findPaletteByMatch(
+    blueprint,
+    ['typewriter_captions_white_heavy', 'typewriter_captions'],
+    ['caption'],
+  );
+
+  const intro = findPaletteByMatch(
+    blueprint,
+    ['intro_title_card_torn_yellow_banner', 'intro_title_banner'],
+    ['intro', 'banner'],
+  );
+
+  const grade = findPaletteByMatch(
+    blueprint,
+    ['cool_broadcast_grade', 'broadcast_grade', 'color_grade'],
+    ['grade'],
+  );
+
+  const pushIn = findPaletteByMatch(
+    blueprint,
+    ['slow_push_in_within_takes', 'slow_push_in'],
+    ['push_in'],
+  );
+
+  const wm = findPaletteByMatch(
+    blueprint,
+    ['channel_watermark_pair', 'watermark_pair'],
+    ['watermark'],
+  );
+
+  const bandTopRatio = numParam(band, 'band_top_ratio', 0.606, 0.05, 0.9);
+  const bandBottomRatio = numParam(band, 'band_bottom_ratio', 0.702, bandTopRatio + 0.02, 0.98);
+  const bandHeightRatio = numParam(band, 'band_height_ratio', bandBottomRatio - bandTopRatio, 0.03, 0.4);
+  const bandCenterRatio = numParam(band, 'band_center_ratio', (bandTopRatio + bandBottomRatio) / 2, 0.08, 0.95);
+
+  const gradeShadowsHex = strParam(grade, 'tint_shadows', '#202A3A');
+  const gradeHighlightsHex = strParam(grade, 'tint_highlights', '#B8C4D8');
+  const gradeSaturation = numParam(grade, 'eq_saturation', 1.0, 0.2, 2.0);
+  const gradeGamma = numParam(grade, 'eq_gamma', 1.0, 0.5, 1.8);
+  const gradeContrast = numParam(grade, 'eq_contrast', 1.0, 0.6, 1.8);
+  const gradeGrainIntensity = numParam(grade, 'grain_intensity', 0.0, 0.0, 0.6);
+
+  const gradeFilters: string[] = [];
+  if (grade) {
+    const eqParts: string[] = [];
+    if (Math.abs(gradeContrast - 1.0) > 0.01) eqParts.push(`contrast=${gradeContrast.toFixed(2)}`);
+    if (Math.abs(gradeSaturation - 1.0) > 0.01) eqParts.push(`saturation=${gradeSaturation.toFixed(2)}`);
+    if (Math.abs(gradeGamma - 1.0) > 0.01) eqParts.push(`gamma=${gradeGamma.toFixed(2)}`);
+    if (eqParts.length) gradeFilters.push(`eq=${eqParts.join(':')}`);
+    const sh = hexToRgbTuple(gradeShadowsHex, [32, 42, 58]);
+    const hi = hexToRgbTuple(gradeHighlightsHex, [184, 196, 216]);
+    const rs = (((sh[0] - 40) / 255) * 0.28).toFixed(3);
+    const gs = (((sh[1] - 40) / 255) * 0.28).toFixed(3);
+    const bs = (((sh[2] - 40) / 255) * 0.34).toFixed(3);
+    const rh = (((hi[0] - 196) / 255) * 0.28).toFixed(3);
+    const gh = (((hi[1] - 196) / 255) * 0.28).toFixed(3);
+    const bh = (((hi[2] - 196) / 255) * 0.34).toFixed(3);
+    gradeFilters.push(`colorbalance=rs=${rs}:gs=${gs}:bs=${bs}:rh=${rh}:gh=${gh}:bh=${bh}`);
+    if (gradeGrainIntensity > 0.005) {
+      gradeFilters.push(`noise=alls=${Math.min(4, Math.max(1, Math.round(gradeGrainIntensity * 90)))}:allf=t`);
+    }
+  }
+
+  const motionStr = strParam(caps, 'motion', '').toLowerCase();
+
+  return {
+    hasTornBand: Boolean(band),
+    bandTopRatio,
+    bandBottomRatio,
+    bandCenterRatio,
+    bandHeightRatio,
+    bandColor: strParam(band, 'fill_color', '#0F5069'),
+    bandOpacity: numParam(band, 'opacity', 0.75, 0.1, 1.0),
+    bandShadowColor: strParam(band, 'backing_shadow_color', '#0A1208'),
+    bandJitterRatio: numParam(band, 'edge_jitter_ratio_of_band_height', 0.03, 0.005, 0.12),
+    hasTypewriterCaptions: Boolean(caps),
+    captionColor: strParam(caps, 'text_color', '#FFFFFF'),
+    captionCenterYRatio: numParam(caps, 'vertical_center_ratio', bandCenterRatio, 0.1, 0.95),
+    captionFontRatio: numParam(caps, 'font_height_ratio', 0.034, 0.015, 0.09),
+    captionRevealSec: numParam(caps, 'reveal_sec', 0.33, 0.0, 1.5),
+    captionFadeOutSec: numParam(caps, 'fade_out_sec', 0.2, 0.0, 1.0),
+    captionMaxChars: Math.round(numParam(caps, 'max_chars_per_line', 42, 12, 80)),
+    captionRtl: motionStr.includes('rtl') || motionStr.includes('right_to_left'),
+    hasIntroBanner: Boolean(intro),
+    introBannerDurSec: numParam(intro, 'duration_sec', 0.37, 0.1, 3.0),
+    introBannerColor: strParam(intro, 'banner_color', '#F5BD0E'),
+    introBannerTopRatio: numParam(intro, 'banner_top_ratio', 0.023, 0.0, 0.5),
+    introBannerBottomRatio: numParam(intro, 'banner_bottom_ratio', 0.125, 0.05, 0.6),
+    introBannerTextColor: strParam(intro, 'text_color', '#101316'),
+    introBannerTextHeightRatio: numParam(intro, 'text_height_ratio', 0.07, 0.02, 0.15),
+    hasCoolGrade: Boolean(grade),
+    gradeShadowsHex,
+    gradeHighlightsHex,
+    gradeSaturation,
+    gradeGamma,
+    gradeContrast,
+    gradeGrainIntensity,
+    gradeFilters,
+    hasSlowPushIn: Boolean(pushIn),
+    pushInScaleStart: numParam(pushIn, 'scale_start', 1.0, 1.0, 1.25),
+    pushInScaleEnd: numParam(pushIn, 'scale_end', 1.08, 1.0, 1.35),
+    pushInDurationSec: numParam(pushIn, 'duration_sec', 4.0, 0.8, 30.0),
+    hasWatermarkPair: Boolean(wm),
+    watermarkOpacity: numParam(wm, 'opacity', 0.55, 0.1, 1.0),
+    watermarkTextHeightRatio: numParam(wm, 'text_height_ratio', 0.019, 0.01, 0.05),
+    watermarkYRatio: numParam(wm, 'y_ratio', 0.953, 0.5, 0.99),
+    watermarkLeftRange: rangeParam(wm, 'left_mark_x_ratio', [0.24, 0.69]),
+    watermarkRightRange: rangeParam(wm, 'right_mark_x_ratio', [0.76, 0.99]),
+  };
+}
+
+/**
+ * Translates a VHS Red Grunge, VHS2, or custom JSON blueprint into
  * real FFmpeg filter expressions for PC/Colab video rendering.
  */
 export function buildBlueprintFfmpegFilters(
@@ -477,6 +841,54 @@ export function buildBlueprintFfmpegFilters(
   grainIntensity: number;
   vignetteExpr: string | null;
 } {
+  if (blueprint?.rendererKind === 'tafsir-cinema') {
+    const isPortrait = height > width;
+    const barRatio = isPortrait ? 0.055 : 0.093;
+    const barH = Math.round(height * barRatio);
+    const evenW = Math.max(2, width - (width % 2));
+    const winH = Math.max(2, height - barH * 2);
+    const evenWinH = Math.max(2, winH - (winH % 2));
+    return {
+      gradeFilters: [
+        'eq=contrast=1.12:saturation=0.96:gamma=0.96',
+        'colorbalance=rs=0.04:gs=-0.01:bs=-0.05:rm=0.05:gm=0.01:bm=-0.04:rh=0.06:gh=0.02:bh=-0.03',
+        'vignette=angle=PI/4.6:eval=init',
+        'noise=alls=4:allf=t',
+      ],
+      scanlineFilter: null,
+      filmBorderHeightPx: barH,
+      filmBorderBottomPx: barH,
+      filmBorderColor: '#000000',
+      sprocketCount: 0,
+      filmWinRadiusPx: 0,
+      filmWinX: 0,
+      filmWinY: barH,
+      filmWinW: evenW,
+      filmWinH: evenWinH,
+      grainIntensity: 0.04,
+      vignetteExpr: 'PI/4.6',
+    };
+  }
+  if (blueprint?.rendererKind === 'blueprint') {
+    const bp = extractBlueprintOverlayConfig(blueprint);
+    const evenW = Math.max(2, width - (width % 2));
+    const evenH = Math.max(2, height - (height % 2));
+    return {
+      gradeFilters: bp.gradeFilters,
+      scanlineFilter: null,
+      filmBorderHeightPx: 0,
+      filmBorderBottomPx: 0,
+      filmBorderColor: '#0f1620',
+      sprocketCount: 0,
+      filmWinRadiusPx: 0,
+      filmWinX: 0,
+      filmWinY: 0,
+      filmWinW: evenW,
+      filmWinH: evenH,
+      grainIntensity: bp.gradeGrainIntensity,
+      vignetteExpr: null,
+    };
+  }
   const isVhs2 = blueprint?.rendererKind === 'vhs2';
   const grade = getPaletteParams(blueprint, 'red_sepia_crush_grade');
   const scan = getPaletteParams(blueprint, 'crt_scanline_overlay');

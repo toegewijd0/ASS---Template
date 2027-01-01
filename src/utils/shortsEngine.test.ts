@@ -152,7 +152,7 @@ test('generateColabRenderEngine hides removed @params, gates Framing/Audio, reor
   assert.match(cell, /\[SKIP EQ GEN\]/);
   assert.match(cell, /\[SKIP SRT GEN\]/);
   assert.match(cell, /\[FONTS WARNING\]/);
-  assert.match(cell, /PROTECTED_CACHE_DIRS = \("style_cache", "fonts", "styles", "video_styles"\)/);
+  assert.match(cell, /PROTECTED_CACHE_DIRS = \("style_cache", "fonts", "styles", "video_styles", "ai_library"\)/);
   assert.match(cell, /def _merge_dir_add_only\(/);
   assert.match(cell, /def _sync_repo_non_destructive\(/);
   assert.match(cell, /def _derive_output_mp4_name\(/);
@@ -1025,3 +1025,53 @@ test('transition markers emit apply_bokeh_transition_markers with exact Bokeh 1/
     fs.rmSync(tmpPy, { force: true });
   }
 });
+
+test('4 new equalizer styles emit valid ASS vector drawings and are registered in THEME_PRESETS', async () => {
+  const { THEME_PRESETS } = await import('../types/equalizer');
+  const { buildFrameDrawings } = await import('./assGenerator');
+  const expectedStyles = ['segmented-led', 'dual-wave', 'dot-matrix', 'pulse-ring'] as const;
+  const sampleFrame = {
+    time: 0,
+    values: Array.from({ length: 16 }, (_, i) => 0.25 + 0.55 * Math.sin(i * 0.4)),
+    peaks: Array.from({ length: 16 }, (_, i) => 0.45 + 0.45 * Math.sin(i * 0.4)),
+  };
+
+  for (const style of expectedStyles) {
+    const preset = THEME_PRESETS.find((t) => t.patch.style === style);
+    assert.ok(preset, `Missing THEME_PRESETS entry for style "${style}"`);
+    const cfg = { ...DEFAULT_CONFIG, ...preset.patch, bandCount: 16 };
+    const { primary, secondary } = buildFrameDrawings(sampleFrame, cfg);
+    assert.ok(primary.startsWith('m '), `Expected primary ASS path for "${style}" to start with "m "`);
+    assert.ok(secondary.length === 0 || secondary.startsWith('m '), `Invalid secondary ASS path for "${style}"`);
+  }
+});
+
+test('One-Go Colab burnMode=none still builds EQ/subtitle/merged .ass and skips FFmpeg ass= burn', () => {
+  const script = generateColabOneGoEngine(DEFAULT_CONFIG, DEFAULT_SHORTS_TEMPLATE, {
+    mainFilename: 'speaker_clip.mp4',
+    assBurnMode: 'none',
+    includeAssInRender: false,
+    includeSubtitlesInRender: false,
+    embeddedSubtitleAssText: '[Script Info]\nScriptType: v4.00+\n[Events]\nDialogue: 0,0:00:00.00,0:00:02.00,Default,,0,0,0,,Hello\n',
+  });
+
+  // Strict ASCII requirement
+  assert.ok(/^[\x00-\x7F]*$/.test(script), 'One-Go script must remain 100% pure ASCII');
+  assert.match(script, /"ass_burn_mode":\s*"none"/);
+  assert.match(script, /"build_ass_without_burn":\s*True/);
+  assert.match(script, /"generate_eq_ass":\s*True/);
+  assert.match(script, /"eq_ass_path":\s*"[^"]*_equalizer\.ass"/);
+  assert.match(script, /"subtitle_ass_path":\s*"[^"]*subtitle\.ass"/);
+  assert.match(script, /"merged_ass_path":\s*"[^"]*merged_eq_and_subs\.ass"/);
+  assert.ok(script.includes('skip_ass_burn = burn_mode_str == "none"'));
+  assert.ok(script.includes('CONFIG.get("build_ass_without_burn")'));
+
+  const tmpPy = path.join(os.tmpdir(), `onego_noburn_${Date.now()}.py`);
+  fs.writeFileSync(tmpPy, script, 'utf8');
+  try {
+    execFileSync('python3', ['-m', 'py_compile', tmpPy], { stdio: 'pipe' });
+  } finally {
+    fs.rmSync(tmpPy, { force: true });
+  }
+});
+

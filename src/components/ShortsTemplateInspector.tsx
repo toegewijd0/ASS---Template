@@ -49,7 +49,20 @@ import type {
   SavedTransitionPreset,
   TimelineTransitionMarker,
 } from '../types/transitions';
+import type { DirectorEdlPlan } from '../types/aiCatalog';
 import { AiEditorPanel } from './AiEditorPanel';
+import {
+  generateTafsirCinemaColabCell,
+  generateTafsirCinemaPythonEngine,
+  TAFSIR_CINEMA_PY_FILENAME,
+} from '../utils/tafsirCinemaEngine';
+import {
+  ENGINE_PY_FILENAME,
+  generateEnginePyColabCell,
+  generateEnginePyScript,
+} from '../utils/enginePy';
+import { validateEnginePyPlan, type EnginePyPlan } from '../types/enginePy';
+import { formatEnginePySummary } from '../utils/enginePyRunner';
 
 export type InspectorSubTab = 'styles' | 'layout' | 'background' | 'audio' | 'subtitles' | 'face' | 'ai-editor';
 
@@ -91,6 +104,7 @@ interface ShortsTemplateInspectorProps {
   template: ShortsTemplateConfig;
   faceTrack: ParsedFaceTrack | null;
   renderDuration: number;
+  videoDurationSec?: number;
   customMotionStyles: CustomMotionBgStyle[];
   onAddCustomMotionStyle: (style: CustomMotionBgStyle) => void;
   onDeleteCustomMotionStyle: (id: string) => void;
@@ -149,6 +163,12 @@ interface ShortsTemplateInspectorProps {
   onGenerateMusicDynamics?: () => void;
   onClearMusicDynamics?: () => void;
   activeProjectId?: string | null;
+  savedMainPath?: string | null;
+  mainDriveColabPath?: string;
+  enginePyPlan?: EnginePyPlan | null;
+  onChangeEnginePyPlan?: (plan: EnginePyPlan | null) => void;
+  enginePyIncludeBumper?: boolean;
+  onChangeEnginePyIncludeBumper?: (next: boolean) => void;
   onUploadBgMusic?: (file: File) => void;
   onAttachGeneratedBgMusic?: (item: {
     name: string;
@@ -235,6 +255,9 @@ interface ShortsTemplateInspectorProps {
   // Transitions & Ai-Editor
   transitionsBank?: SavedTransitionPreset[];
   transitionMarkers?: TimelineTransitionMarker[];
+  edlPlan?: DirectorEdlPlan | null;
+  onApplyEdlPlan?: (plan: DirectorEdlPlan) => void;
+  onClearEdlPlan?: () => void;
   aiEditorMemory?: AiEditorMemoryStore;
   capturePreviewFrame?: () => string | null;
   onSeekTime?: (timeSec: number) => void;
@@ -264,6 +287,7 @@ export function ShortsTemplateInspector({
   template,
   faceTrack,
   renderDuration,
+  videoDurationSec,
   customMotionStyles,
   onAddCustomMotionStyle,
   onDeleteCustomMotionStyle,
@@ -385,6 +409,9 @@ export function ShortsTemplateInspector({
   onDownloadChannelAss,
   transitionsBank = [],
   transitionMarkers = [],
+  edlPlan = null,
+  onApplyEdlPlan,
+  onClearEdlPlan,
   aiEditorMemory = { entries: [], updatedAt: '' },
   capturePreviewFrame,
   onSeekTime,
@@ -393,6 +420,12 @@ export function ShortsTemplateInspector({
   onRecordAiEditorFeedback,
   onDeleteAiEditorFeedback,
   onClearAiEditorMemory,
+  savedMainPath,
+  mainDriveColabPath = '',
+  enginePyPlan = null,
+  onChangeEnginePyPlan,
+  enginePyIncludeBumper = false,
+  onChangeEnginePyIncludeBumper,
 }: ShortsTemplateInspectorProps) {
   const [subTab, setSubTab] = useState<InspectorSubTab>('layout');
   const [showChannelPasteBox, setShowChannelPasteBox] = useState(false);
@@ -445,6 +478,201 @@ export function ShortsTemplateInspector({
   const [aiBusySearch, setAiBusySearch] = useState(false);
   const [aiApplyingId, setAiApplyingId] = useState<string | null>(null);
   const [aiError, setAiError] = useState<string | null>(null);
+  const [tafsirIncludeBumperLocal, setTafsirIncludeBumperLocal] = useState(false);
+  const tafsirIncludeBumper = onChangeEnginePyIncludeBumper ? enginePyIncludeBumper : tafsirIncludeBumperLocal;
+  const setTafsirIncludeBumper = onChangeEnginePyIncludeBumper ?? setTafsirIncludeBumperLocal;
+  const [tafsirCopiedColab, setTafsirCopiedColab] = useState(false);
+  const [enginePyPlanOnly, setEnginePyPlanOnly] = useState(true);
+  const [enginePyCopiedColab, setEnginePyCopiedColab] = useState(false);
+  const [enginePyUseCreditHints, setEnginePyUseCreditHints] = useState(false);
+  const [enginePyWordJsonName, setEnginePyWordJsonName] = useState<string | null>(null);
+  const [enginePyWordJsonText, setEnginePyWordJsonText] = useState<string>('');
+  const [enginePyRunning, setEnginePyRunning] = useState(false);
+  const [enginePyError, setEnginePyError] = useState<string | null>(null);
+  const [enginePyResult, setEnginePyResult] = useState<{
+    plan: EnginePyPlan;
+    summary: string;
+    savedPath: string;
+    signalMode: 'server_video_full' | 'srt_and_face';
+    elapsedMs: number;
+  } | null>(null);
+  const [enginePyCopiedPlan, setEnginePyCopiedPlan] = useState(false);
+  const [enginePyCopiedRenderCell, setEnginePyCopiedRenderCell] = useState(false);
+  const [savedPlansDrawerOpen, setSavedPlansDrawerOpen] = useState(true);
+  const [savedPlansLoading, setSavedPlansLoading] = useState(false);
+  const [savedPlansList, setSavedPlansList] = useState<
+    Array<{
+      id: string;
+      label: string;
+      source: 'project' | 'history' | 'latest';
+      relPath: string;
+      projectId: string | null;
+      modifiedAt: number;
+      deletable: boolean;
+      language: string;
+      direction: 'rtl' | 'ltr';
+      topicDomain: string;
+      durationSec: number;
+      cueCount: number;
+      splitCount: number;
+      bwSharePct: number;
+      calloutCount: number;
+      dissolveCount: number;
+    }>
+  >([]);
+  const [loadingPlanRelPath, setLoadingPlanRelPath] = useState<string | null>(null);
+  const enginePyWordInputRef = useRef<HTMLInputElement | null>(null);
+  const enginePyPlanInputRef = useRef<HTMLInputElement | null>(null);
+
+  const activeEnginePyPlan = enginePyPlan ?? enginePyResult?.plan ?? null;
+
+  const refreshSavedEnginePyPlans = async () => {
+    setSavedPlansLoading(true);
+    try {
+      const resp = await fetch('/api/enginepy/plans');
+      if (!resp.ok) return;
+      const data = (await resp.json()) as {
+        ok?: boolean;
+        plans?: typeof savedPlansList;
+      };
+      if (data.ok && Array.isArray(data.plans)) {
+        setSavedPlansList(data.plans);
+      }
+    } catch {
+      // Ignore transient list errors
+    } finally {
+      setSavedPlansLoading(false);
+    }
+  };
+
+  const enginePyCurrentRenderer = (videoStyles.find((s) => s.id === template.videoStyleId) ?? videoStyles[0])?.rendererKind;
+  useEffect(() => {
+    if (enginePyCurrentRenderer !== 'tafsir-cinema') return;
+    void refreshSavedEnginePyPlans();
+  }, [enginePyCurrentRenderer, activeProjectId]);
+
+  const handleLoadSavedEnginePyPlan = async (relPath: string) => {
+    setEnginePyError(null);
+    setLoadingPlanRelPath(relPath);
+    try {
+      const resp = await fetch(`/api/enginepy/plan?relPath=${encodeURIComponent(relPath)}`);
+      const data = (await resp.json().catch(() => ({}))) as {
+        ok?: boolean;
+        error?: string;
+        plan?: EnginePyPlan;
+        summary?: string;
+        relPath?: string;
+      };
+      if (!resp.ok || !data.plan) {
+        throw new Error(data.error || 'Could not load saved plan.');
+      }
+      onChangeEnginePyPlan?.(data.plan);
+      setEnginePyResult({
+        plan: data.plan,
+        summary: data.summary || formatEnginePySummary(data.plan),
+        savedPath: data.relPath || relPath,
+        signalMode: data.plan.media.silence_count > 0 ? 'server_video_full' : 'srt_and_face',
+        elapsedMs: 0,
+      });
+    } catch (err) {
+      setEnginePyError(err instanceof Error ? err.message : 'Failed to load saved plan.');
+    } finally {
+      setLoadingPlanRelPath(null);
+    }
+  };
+
+  const handleDeleteSavedEnginePyPlan = async (relPath: string) => {
+    try {
+      const resp = await fetch(`/api/enginepy/plan?relPath=${encodeURIComponent(relPath)}`, {
+        method: 'DELETE',
+      });
+      if (resp.ok) {
+        setSavedPlansList((prev) => prev.filter((item) => item.relPath !== relPath));
+      }
+    } catch {
+      // Ignore delete error
+    }
+  };
+
+  const handleImportEnginePyPlanJson = (rawText: string) => {
+    setEnginePyError(null);
+    try {
+      const parsed = JSON.parse(rawText);
+      const checked = validateEnginePyPlan(parsed);
+      if (!checked.ok || !checked.plan) {
+        throw new Error(checked.errors[0] || 'Invalid enginepy.v1 JSON schema.');
+      }
+      onChangeEnginePyPlan?.(checked.plan);
+      setEnginePyResult({
+        plan: checked.plan,
+        summary: formatEnginePySummary(checked.plan),
+        savedPath: 'imported enginepy_plan.json',
+        signalMode: checked.plan.media.silence_count > 0 ? 'server_video_full' : 'srt_and_face',
+        elapsedMs: 0,
+      });
+    } catch (err) {
+      setEnginePyError(err instanceof Error ? err.message : 'Failed to parse EnginePY plan JSON.');
+    }
+  };
+
+  const handleRunEnginePyInStudio = async () => {
+    setEnginePyError(null);
+    if (!srtText.trim() && !savedMainPath) {
+      setEnginePyError(
+        'Load an SRT subtitle file in the Subs tab (or upload a video to the Studio server) first, then click Run EnginePY Here.',
+      );
+      return;
+    }
+    setEnginePyRunning(true);
+    try {
+      const resp = await fetch('/api/enginepy/run', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          srtText,
+          transcriptionJsonText: enginePyWordJsonText || undefined,
+          faceTrack: faceTrack ?? undefined,
+          savedMainPath: savedMainPath || undefined,
+          sourceVideoName: mainMediaName || undefined,
+          activeProjectId: activeProjectId || undefined,
+          durationSec: videoDurationSec || renderDuration || undefined,
+          width: template.width,
+          height: template.height,
+          fps: template.fps,
+          title: enginePyUseCreditHints ? template.outroTitle || undefined : undefined,
+          subtitle: enginePyUseCreditHints ? template.handleText || undefined : undefined,
+          dateLabel: enginePyUseCreditHints ? template.outroDate || undefined : undefined,
+          model: 'gemini-helium',
+          includeBrandBumper: tafsirIncludeBumper,
+        }),
+      });
+      const data = (await resp.json().catch(() => ({}))) as {
+        ok?: boolean;
+        error?: string;
+        plan?: EnginePyPlan;
+        summary?: string;
+        savedPath?: string;
+        signalMode?: 'server_video_full' | 'srt_and_face';
+        elapsedMs?: number;
+      };
+      if (!resp.ok || !data.plan) {
+        throw new Error(data.error || `EnginePY failed (${resp.status}).`);
+      }
+      onChangeEnginePyPlan?.(data.plan);
+      setEnginePyResult({
+        plan: data.plan,
+        summary: data.summary || formatEnginePySummary(data.plan),
+        savedPath: data.savedPath || 'output/enginepy_plan.json',
+        signalMode: data.signalMode || 'srt_and_face',
+        elapsedMs: data.elapsedMs || 0,
+      });
+      void refreshSavedEnginePyPlans();
+    } catch (err) {
+      setEnginePyError(err instanceof Error ? err.message : 'EnginePY run failed.');
+    } finally {
+      setEnginePyRunning(false);
+    }
+  };
 
   useEffect(() => {
     if (subTab !== 'ai-editor') return;
@@ -1161,15 +1389,17 @@ export function ShortsTemplateInspector({
                             {st.name}
                           </span>
                           <span className="shrink-0 rounded bg-[#1E2228] px-1.5 py-0.5 font-mono text-[9px] text-[#9AA2AE]">
-                            {st.rendererKind === 'vhs2'
-                              ? 'VHS2'
-                              : st.rendererKind === 'vhs-grunge'
-                                ? 'VHS'
-                                : st.rendererKind === 'glass-card'
-                                  ? 'CARD'
-                                  : st.sourceType === 'zip'
-                                    ? 'ZIP'
-                                    : 'JSON'}
+                            {st.rendererKind === 'tafsir-cinema'
+                              ? 'HELIUM'
+                              : st.rendererKind === 'vhs2'
+                                ? 'VHS2'
+                                : st.rendererKind === 'vhs-grunge'
+                                  ? 'VHS'
+                                  : st.rendererKind === 'glass-card'
+                                    ? 'CARD'
+                                    : st.sourceType === 'zip'
+                                      ? 'ZIP'
+                                      : 'JSON'}
                           </span>
                         </div>
                         {st.subtitle && (
@@ -1196,6 +1426,503 @@ export function ShortsTemplateInspector({
                         </button>
                       )}
                     </div>
+
+                    {st.rendererKind === 'tafsir-cinema' && isActive && (
+                      <div className="mt-2 space-y-2 rounded-md border border-[#F1C553]/35 bg-[#0F1114] p-2.5">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-[10.5px] font-semibold text-[#F1C553]">
+                            Tafsir Cinema Engine (Gemini Helium)
+                          </span>
+                          <span className="font-mono text-[9px] text-[#9AA2AE]">gemini-helium</span>
+                        </div>
+                        <p className="text-[10px] leading-relaxed text-[#8B939E]">
+                          Topic-agnostic Python engine: learns your video&apos;s own topic, language (auto RTL/LTR), key callouts, credit card, face-tracked 14° duality splits, ramped blur dissolves, and -14 LUFS master via Gemini Helium.
+                        </p>
+                        <label className="flex cursor-pointer items-center justify-between gap-2 text-[10.5px] text-[#CBD2DC]">
+                          <span>Include optional closing brand bumper</span>
+                          <input
+                            type="checkbox"
+                            checked={tafsirIncludeBumper}
+                            onChange={(e) => setTafsirIncludeBumper(e.target.checked)}
+                            className="h-3.5 w-3.5 accent-[#F1C553]"
+                          />
+                        </label>
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const engineSrc = generateTafsirCinemaPythonEngine({
+                                model: 'gemini-helium',
+                                includeTealBumper: tafsirIncludeBumper,
+                                title: template.outroTitle || undefined,
+                                subtitle: template.handleText || undefined,
+                                dateLabel: template.outroDate || undefined,
+                                isPortrait: template.height > template.width,
+                              });
+                              const blob = new Blob([engineSrc], { type: 'text/x-python;charset=utf-8' });
+                              const url = URL.createObjectURL(blob);
+                              const a = document.createElement('a');
+                              a.href = url;
+                              a.download = TAFSIR_CINEMA_PY_FILENAME;
+                              document.body.appendChild(a);
+                              a.click();
+                              a.remove();
+                              window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+                            }}
+                            className="inline-flex h-7 flex-1 items-center justify-center gap-1.5 whitespace-nowrap rounded border border-[#F1C553]/55 bg-[#F1C553]/12 px-2.5 text-[10px] font-semibold text-[#F1C553] hover:bg-[#F1C553]/22"
+                          >
+                            <Download className="h-3 w-3 shrink-0" aria-hidden="true" />
+                            <span>Download .py</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const cell = generateTafsirCinemaColabCell({
+                                model: 'gemini-helium',
+                                includeTealBumper: tafsirIncludeBumper,
+                                title: template.outroTitle || undefined,
+                                subtitle: template.handleText || undefined,
+                                dateLabel: template.outroDate || undefined,
+                                isPortrait: template.height > template.width,
+                              });
+                              void navigator.clipboard?.writeText(cell).then(() => {
+                                setTafsirCopiedColab(true);
+                                window.setTimeout(() => setTafsirCopiedColab(false), 2000);
+                              });
+                            }}
+                            className="inline-flex h-7 flex-1 items-center justify-center gap-1.5 rounded border border-[#323842] bg-[#181B1F] px-2.5 text-[10.5px] font-medium text-[#E6E9ED] hover:border-[#F1C553]"
+                          >
+                            {tafsirCopiedColab ? (
+                              <Check className="h-3 w-3 text-[#9CE3B8]" aria-hidden="true" />
+                            ) : (
+                              <Copy className="h-3 w-3" aria-hidden="true" />
+                            )}
+                            <span>{tafsirCopiedColab ? 'Copied!' : 'Copy Colab Cell'}</span>
+                          </button>
+                        </div>
+
+                        <div className="space-y-1.5 border-t border-[#F1C553]/25 pt-2">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-[10.5px] font-semibold text-[#9CE3B8]">
+                              EnginePY (Phase 1 · enginepy.v1)
+                            </span>
+                            <span className="font-mono text-[9px] text-[#8B939E]">dry-run + solver</span>
+                          </div>
+                          <p className="text-[9.5px] leading-relaxed text-[#8B939E]">
+                            Keeps word-level <span className="font-mono text-[#CBD2DC]">transcription.json</span> local in Python for ms snapping, tags each SRT cue with acoustic RMS/WPM/pause deltas for Gemini Helium, fills empty stylized archetypes, and writes <span className="font-mono text-[#CBD2DC]">enginepy_plan.json</span>.
+                          </p>
+                          <label className="flex cursor-pointer items-center justify-between gap-2 text-[10px] text-[#CBD2DC]">
+                            <span>Plan-only dry run (~30-60s, no render)</span>
+                            <input
+                              type="checkbox"
+                              checked={enginePyPlanOnly}
+                              onChange={(e) => setEnginePyPlanOnly(e.target.checked)}
+                              className="h-3.5 w-3.5 accent-[#9CE3B8]"
+                            />
+                          </label>
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const src = generateEnginePyScript({
+                                  model: 'gemini-helium',
+                                  planOnly: enginePyPlanOnly,
+                                  includeBrandBumper: tafsirIncludeBumper,
+                                  title: template.outroTitle || undefined,
+                                  subtitle: template.handleText || undefined,
+                                  dateLabel: template.outroDate || undefined,
+                                });
+                                const blob = new Blob([src], { type: 'text/x-python;charset=utf-8' });
+                                const url = URL.createObjectURL(blob);
+                                const a = document.createElement('a');
+                                a.href = url;
+                                a.download = ENGINE_PY_FILENAME;
+                                document.body.appendChild(a);
+                                a.click();
+                                a.remove();
+                                window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+                              }}
+                              className="inline-flex h-7 flex-1 items-center justify-center gap-1.5 whitespace-nowrap rounded border border-[#9CE3B8]/50 bg-[#9CE3B8]/10 px-2 text-[10px] font-semibold text-[#9CE3B8] hover:bg-[#9CE3B8]/20"
+                            >
+                              <Download className="h-3 w-3 shrink-0" aria-hidden="true" />
+                              <span>engine_py.py</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const cell = generateEnginePyColabCell({
+                                  model: 'gemini-helium',
+                                  planOnly: enginePyPlanOnly,
+                                  includeBrandBumper: tafsirIncludeBumper,
+                                  title: enginePyUseCreditHints ? template.outroTitle || undefined : undefined,
+                                  subtitle: enginePyUseCreditHints ? template.handleText || undefined : undefined,
+                                  dateLabel: enginePyUseCreditHints ? template.outroDate || undefined : undefined,
+                                });
+                                void navigator.clipboard?.writeText(cell).then(() => {
+                                  setEnginePyCopiedColab(true);
+                                  window.setTimeout(() => setEnginePyCopiedColab(false), 2000);
+                                });
+                              }}
+                              className="inline-flex h-7 flex-1 items-center justify-center gap-1.5 rounded border border-[#323842] bg-[#181B1F] px-2.5 text-[10px] font-medium text-[#E6E9ED] hover:border-[#9CE3B8]"
+                            >
+                              {enginePyCopiedColab ? (
+                                <Check className="h-3 w-3 text-[#9CE3B8]" aria-hidden="true" />
+                              ) : (
+                                <Copy className="h-3 w-3" aria-hidden="true" />
+                              )}
+                              <span>{enginePyCopiedColab ? 'Copied!' : 'Copy EnginePY Cell'}</span>
+                            </button>
+                          </div>
+
+                          <div className="space-y-1.5 border-t border-[#262A30] pt-2">
+                            <label className="flex cursor-pointer items-center justify-between gap-2 text-[10px] text-[#CBD2DC]">
+                              <span>Use Studio credit card hints</span>
+                              <input
+                                type="checkbox"
+                                checked={enginePyUseCreditHints}
+                                onChange={(e) => setEnginePyUseCreditHints(e.target.checked)}
+                                className="h-3.5 w-3.5 accent-[#9CE3B8]"
+                              />
+                            </label>
+                            <div className="flex items-center justify-between gap-1.5 text-[9.5px] text-[#8B939E]">
+                              <span className="truncate">
+                                {srtCueCount > 0 ? `${srtCueCount} SRT cues loaded` : 'No SRT loaded yet'}
+                                {faceTrack ? ' · Face track ready' : ''}
+                                {savedMainPath ? ' · Video on server' : ''}
+                              </span>
+                              <input
+                                ref={enginePyWordInputRef}
+                                type="file"
+                                accept=".json,application/json"
+                                className="hidden"
+                                onChange={(e) => {
+                                  const f = e.target.files?.[0];
+                                  e.target.value = '';
+                                  if (!f) return;
+                                  void f.text().then((txt) => {
+                                    setEnginePyWordJsonName(f.name);
+                                    setEnginePyWordJsonText(txt);
+                                  });
+                                }}
+                              />
+                              <button
+                                type="button"
+                                onClick={() => enginePyWordInputRef.current?.click()}
+                                className="shrink-0 rounded border border-[#323842] bg-[#181B1F] px-1.5 py-0.5 text-[9px] text-[#CBD2DC] hover:border-[#9CE3B8]"
+                              >
+                                {enginePyWordJsonName ? 'Replace word JSON' : '+ Word JSON'}
+                              </button>
+                            </div>
+                            {enginePyWordJsonName && (
+                              <div className="flex items-center justify-between gap-1 text-[9px] text-[#9CE3B8]">
+                                <span className="truncate">Local word snap: {enginePyWordJsonName}</span>
+                                <button
+                                  type="button"
+                                  aria-label="Remove word JSON"
+                                  onClick={() => {
+                                    setEnginePyWordJsonName(null);
+                                    setEnginePyWordJsonText('');
+                                  }}
+                                  className="text-[#8B939E] hover:text-[#F4A6A3]"
+                                >
+                                  Clear
+                                </button>
+                              </div>
+                            )}
+                            <div className="flex items-center gap-1.5">
+                              <button
+                                type="button"
+                                disabled={enginePyRunning}
+                                onClick={() => void handleRunEnginePyInStudio()}
+                                className="inline-flex h-8 flex-1 items-center justify-center gap-1.5 whitespace-nowrap rounded border border-[#9CE3B8] bg-[#9CE3B8]/20 px-2.5 text-[10.5px] font-semibold text-[#E8FFF2] hover:bg-[#9CE3B8]/30 disabled:cursor-wait disabled:opacity-60"
+                              >
+                                {enginePyRunning ? (
+                                  <>
+                                    <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" aria-hidden="true" />
+                                    <span>Running Helium...</span>
+                                  </>
+                                ) : (
+                                  <>
+                                    <Sparkles className="h-3.5 w-3.5 shrink-0 text-[#9CE3B8]" aria-hidden="true" />
+                                    <span>Run EnginePY Here (Helium)</span>
+                                  </>
+                                )}
+                              </button>
+                              <input
+                                ref={enginePyPlanInputRef}
+                                type="file"
+                                accept=".json,application/json"
+                                className="hidden"
+                                onChange={(e) => {
+                                  const f = e.target.files?.[0];
+                                  e.target.value = '';
+                                  if (!f) return;
+                                  void f.text().then((txt) => handleImportEnginePyPlanJson(txt));
+                                }}
+                              />
+                              <button
+                                type="button"
+                                onClick={() => enginePyPlanInputRef.current?.click()}
+                                title="Load a saved per-video enginepy_plan.json file from your computer"
+                                className="inline-flex h-8 shrink-0 items-center justify-center gap-1 whitespace-nowrap rounded border border-[#323842] bg-[#181B1F] px-2 text-[9.5px] font-medium text-[#CBD2DC] hover:border-[#F1C553] hover:text-[#F1C553]"
+                              >
+                                <span>Load Plan (.json)</span>
+                              </button>
+                            </div>
+                            {/* Per-video Saved Plans Drawer */}
+                            <div className="rounded border border-[#262A30] bg-[#0B0D10]">
+                              <div className="flex items-center justify-between gap-1 px-2 py-1.5">
+                                <button
+                                  type="button"
+                                  onClick={() => setSavedPlansDrawerOpen((open) => !open)}
+                                  className="inline-flex flex-1 items-center gap-1 text-left text-[9.5px] font-semibold text-[#CBD2DC] hover:text-[#F1C553]"
+                                >
+                                  {savedPlansDrawerOpen ? (
+                                    <ChevronDown className="h-3 w-3 shrink-0 text-[#8B939E]" aria-hidden="true" />
+                                  ) : (
+                                    <ChevronRight className="h-3 w-3 shrink-0 text-[#8B939E]" aria-hidden="true" />
+                                  )}
+                                  <FolderOpen className="h-3 w-3 shrink-0 text-[#F1C553]" aria-hidden="true" />
+                                  <span>Saved Video Plans ({savedPlansList.length})</span>
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => void refreshSavedEnginePyPlans()}
+                                  aria-label="Refresh saved video plans"
+                                  className="rounded p-0.5 text-[#8B939E] hover:text-[#E6E9ED]"
+                                >
+                                  <RotateCcw
+                                    className={`h-2.5 w-2.5 ${savedPlansLoading ? 'animate-spin' : ''}`}
+                                    aria-hidden="true"
+                                  />
+                                </button>
+                              </div>
+                              {savedPlansDrawerOpen && (
+                                <div className="space-y-1.5 border-t border-[#262A30] px-2 py-2">
+                                  <p className="text-[8.5px] leading-snug text-[#8B939E]">
+                                    Each plan belongs to <span className="text-[#CBD2DC]">one video</span> (its exact quotes, face positions &amp; cuts). For a new video (e.g. 03.mp4), run <span className="text-[#9CE3B8]">Run EnginePY Here</span> again.
+                                  </p>
+                                  {savedPlansList.length === 0 ? (
+                                    <div className="rounded bg-[#111315] px-2 py-1.5 text-[9px] text-[#7E8794]">
+                                      {savedPlansLoading ? 'Loading saved plans...' : 'No saved per-video plans yet.'}
+                                    </div>
+                                  ) : (
+                                    <div className="max-h-36 space-y-1 overflow-auto pr-0.5">
+                                      {savedPlansList.map((item) => {
+                                        const isSelected = enginePyResult?.savedPath === item.relPath;
+                                        return (
+                                          <div
+                                            key={item.relPath}
+                                            className={`flex items-start justify-between gap-1.5 rounded border px-1.5 py-1 ${
+                                              isSelected
+                                                ? 'border-[#9CE3B8]/60 bg-[#122019]'
+                                                : 'border-[#262A30] bg-[#121519] hover:border-[#3A414C]'
+                                            }`}
+                                          >
+                                            <button
+                                              type="button"
+                                              disabled={loadingPlanRelPath === item.relPath}
+                                              onClick={() => void handleLoadSavedEnginePyPlan(item.relPath)}
+                                              className="min-w-0 flex-1 text-left"
+                                            >
+                                              <div className="flex items-center gap-1.5">
+                                                <span className="truncate text-[9.5px] font-semibold text-[#E6E9ED]">
+                                                  {item.label}
+                                                </span>
+                                                <span className="shrink-0 font-mono text-[8px] uppercase text-[#9AA2AE]">
+                                                  {item.source === 'project' ? 'proj' : item.source}
+                                                </span>
+                                              </div>
+                                              <div className="truncate text-[8.5px] text-[#8B939E]">
+                                                {item.language.toUpperCase()} · {Math.round(item.durationSec)}s · {item.splitCount} split · {item.calloutCount} callout
+                                              </div>
+                                              {item.topicDomain && (
+                                                <div className="truncate text-[8px] text-[#6E7681]">
+                                                  {item.topicDomain}
+                                                </div>
+                                              )}
+                                            </button>
+                                            {item.deletable && (
+                                              <button
+                                                type="button"
+                                                aria-label={`Delete saved plan ${item.label}`}
+                                                onClick={() => void handleDeleteSavedEnginePyPlan(item.relPath)}
+                                                className="shrink-0 rounded p-0.5 text-[#6E7681] hover:text-[#F4A6A3]"
+                                              >
+                                                <Trash2 className="h-2.5 w-2.5" aria-hidden="true" />
+                                              </button>
+                                            )}
+                                          </div>
+                                        );
+                                      })}
+                                    </div>
+                                  )}
+                                </div>
+                              )}
+                            </div>
+                            {enginePyError && (
+                              <div className="rounded border border-[#F4A6A3]/40 bg-[#F4A6A3]/10 p-2 text-[9.5px] leading-relaxed text-[#F4A6A3]">
+                                {enginePyError}
+                              </div>
+                            )}
+                            {activeEnginePyPlan && (
+                              <div className="space-y-1.5 rounded border border-[#9CE3B8]/35 bg-[#0A110E] p-2">
+                                <div className="flex items-center justify-between gap-2 text-[9.5px]">
+                                  <span className="font-semibold text-[#9CE3B8]">
+                                    Plan synced to preview ({activeEnginePyPlan.schema_version})
+                                  </span>
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      onChangeEnginePyPlan?.(null);
+                                      setEnginePyResult(null);
+                                    }}
+                                    className="text-[8.5px] text-[#8B939E] hover:text-[#F4A6A3]"
+                                  >
+                                    Clear
+                                  </button>
+                                </div>
+                                <div className="grid grid-cols-4 gap-1 text-center text-[9px]">
+                                  <div className="rounded bg-[#141C19] py-1">
+                                    <div className="font-mono font-semibold text-[#E6E9ED]">
+                                      {activeEnginePyPlan.timeline.split_screen_segments.length}
+                                    </div>
+                                    <div className="text-[8px] text-[#8B939E]">Splits</div>
+                                  </div>
+                                  <div className="rounded bg-[#141C19] py-1">
+                                    <div className="font-mono font-semibold text-[#E6E9ED]">
+                                      {activeEnginePyPlan.audit.bw_share_pct}%
+                                    </div>
+                                    <div className="text-[8px] text-[#8B939E]">B&amp;W</div>
+                                  </div>
+                                  <div className="rounded bg-[#141C19] py-1">
+                                    <div className="font-mono font-semibold text-[#F1C553]">
+                                      {activeEnginePyPlan.timeline.gold_callouts.length}
+                                    </div>
+                                    <div className="text-[8px] text-[#8B939E]">Callouts</div>
+                                  </div>
+                                  <div className="rounded bg-[#141C19] py-1">
+                                    <div className="font-mono font-semibold text-[#E6E9ED]">
+                                      {activeEnginePyPlan.timeline.blur_dissolves.length}
+                                    </div>
+                                    <div className="text-[8px] text-[#8B939E]">Dissolves</div>
+                                  </div>
+                                </div>
+                                {onSeekTime && (
+                                  <div className="flex flex-wrap gap-1">
+                                    {activeEnginePyPlan.timeline.split_screen_segments.map((s) => (
+                                      <button
+                                        key={`sp-${s.id}`}
+                                        type="button"
+                                        onClick={() => onSeekTime(s.start + 0.5)}
+                                        className="rounded border border-[#6EA8FE]/35 bg-[#6EA8FE]/10 px-1.5 py-0.5 font-mono text-[8px] text-[#B9D3FF] hover:bg-[#6EA8FE]/20"
+                                      >
+                                        Split {s.start.toFixed(1)}s
+                                      </button>
+                                    ))}
+                                    {activeEnginePyPlan.timeline.bw_segments.map((b) => (
+                                      <button
+                                        key={`bw-${b.id}`}
+                                        type="button"
+                                        onClick={() => onSeekTime(b.start + 0.5)}
+                                        className="rounded border border-[#8B939E]/40 bg-[#262A30]/70 px-1.5 py-0.5 font-mono text-[8px] text-[#CBD2DC] hover:bg-[#323842]"
+                                      >
+                                        B&amp;W {b.start.toFixed(1)}s
+                                      </button>
+                                    ))}
+                                    {activeEnginePyPlan.timeline.gold_callouts.map((c) => (
+                                      <button
+                                        key={`cl-${c.id}`}
+                                        type="button"
+                                        onClick={() => onSeekTime(c.start + 0.5)}
+                                        className="rounded border border-[#F1C553]/40 bg-[#F1C553]/10 px-1.5 py-0.5 font-mono text-[8px] text-[#F1C553] hover:bg-[#F1C553]/20"
+                                      >
+                                        Gold {c.start.toFixed(1)}s
+                                      </button>
+                                    ))}
+                                  </div>
+                                )}
+                                {enginePyResult?.summary && (
+                                  <pre className="max-h-28 overflow-auto whitespace-pre-wrap rounded bg-[#070A09] p-1.5 font-mono text-[8.5px] leading-snug text-[#CBD2DC]">
+                                    {enginePyResult.summary}
+                                  </pre>
+                                )}
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    const cell = generateEnginePyColabCell({
+                                      model: 'gemini-helium',
+                                      planOnly: false,
+                                      includeBrandBumper: tafsirIncludeBumper,
+                                      embeddedPlan: activeEnginePyPlan,
+                                      videoPath: mainDriveColabPath || undefined,
+                                      bgMusicPath: bgMusicDriveColabPath || undefined,
+                                      bgMusicVolume: template.bgMusicVolume,
+                                    });
+                                    void navigator.clipboard?.writeText(cell).then(() => {
+                                      setEnginePyCopiedRenderCell(true);
+                                      window.setTimeout(() => setEnginePyCopiedRenderCell(false), 2200);
+                                    });
+                                  }}
+                                  className="inline-flex h-7 w-full items-center justify-center gap-1.5 whitespace-nowrap rounded border border-[#F1C553] bg-[#F1C553]/18 px-2 text-[10px] font-semibold text-[#FFF4D1] hover:bg-[#F1C553]/28"
+                                >
+                                  {enginePyCopiedRenderCell ? (
+                                    <Check className="h-3 w-3 shrink-0 text-[#9CE3B8]" aria-hidden="true" />
+                                  ) : (
+                                    <Copy className="h-3 w-3 shrink-0 text-[#F1C553]" aria-hidden="true" />
+                                  )}
+                                  <span>
+                                    {enginePyCopiedRenderCell
+                                      ? 'Copied One-Go Render Cell!'
+                                      : 'Copy Colab Render Cell (No API Key)'}
+                                  </span>
+                                </button>
+                                <div className="flex items-center gap-1.5">
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      const jsonStr = JSON.stringify(activeEnginePyPlan, null, 2);
+                                      const blob = new Blob([jsonStr], { type: 'application/json;charset=utf-8' });
+                                      const url = URL.createObjectURL(blob);
+                                      const a = document.createElement('a');
+                                      a.href = url;
+                                      a.download = 'enginepy_plan.json';
+                                      document.body.appendChild(a);
+                                      a.click();
+                                      a.remove();
+                                      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+                                    }}
+                                    className="inline-flex h-6 flex-1 items-center justify-center gap-1 rounded border border-[#9CE3B8]/50 bg-[#9CE3B8]/10 px-2 text-[9.5px] font-medium text-[#9CE3B8] hover:bg-[#9CE3B8]/20"
+                                  >
+                                    <Download className="h-2.5 w-2.5" aria-hidden="true" />
+                                    <span>Download JSON</span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      void navigator.clipboard
+                                        ?.writeText(JSON.stringify(activeEnginePyPlan, null, 2))
+                                        .then(() => {
+                                          setEnginePyCopiedPlan(true);
+                                          window.setTimeout(() => setEnginePyCopiedPlan(false), 2000);
+                                        });
+                                    }}
+                                    className="inline-flex h-6 flex-1 items-center justify-center gap-1 rounded border border-[#323842] bg-[#181B1F] px-2 text-[9.5px] font-medium text-[#E6E9ED] hover:border-[#9CE3B8]"
+                                  >
+                                    {enginePyCopiedPlan ? (
+                                      <Check className="h-2.5 w-2.5 text-[#9CE3B8]" aria-hidden="true" />
+                                    ) : (
+                                      <Copy className="h-2.5 w-2.5" aria-hidden="true" />
+                                    )}
+                                    <span>{enginePyCopiedPlan ? 'Copied!' : 'Copy JSON'}</span>
+                                  </button>
+                                </div>
+                              </div>
+                            )}
+                          </div>
+                        </div>
+                      </div>
+                    )}
 
                     {/* Per-style Presets (Editable Default + saved custom JSON presets) */}
                     <div className="mt-2 space-y-1.5 border-t border-[#262A30]/80 pt-2">
@@ -1827,12 +2554,29 @@ export function ShortsTemplateInspector({
                   ))}
                 </div>
 
-                {template.videoFrameMode === 'manual' ? (
-                  <>
-                    <SliderRow id="tpl-vid-ox" label="Manual pan X" value={template.videoOffsetX} min={-100} max={100} step={2} display={`${template.videoOffsetX}%`} onChange={(v) => onChange({ videoOffsetX: v })} />
-                    <SliderRow id="tpl-vid-oy" label="Manual pan Y" value={template.videoOffsetY} min={-100} max={100} step={2} display={`${template.videoOffsetY}%`} onChange={(v) => onChange({ videoOffsetY: v })} />
-                  </>
-                ) : (
+                <div className="space-y-2.5 pt-0.5">
+                  <div className="flex items-center justify-between gap-2 text-[11px] text-[#9AA2AE]">
+                    <span>
+                      Main video position X / Y
+                      {template.videoFrameMode === 'auto-face' && (
+                        <span className="ml-1.5 text-[10px] text-[#7E8794]">(used in Manual mode)</span>
+                      )}
+                    </span>
+                    {(template.videoOffsetX !== 0 || template.videoOffsetY !== 0) && (
+                      <button
+                        type="button"
+                        onClick={() => onChange({ videoOffsetX: 0, videoOffsetY: 0 })}
+                        className="rounded border border-[#323842] bg-[#14171C] px-1.5 py-0.5 text-[10px] text-[#CBD2DC] hover:border-[#E86A33]/70 hover:text-[#F6B86B]"
+                      >
+                        Reset X/Y
+                      </button>
+                    )}
+                  </div>
+                  <SliderRow id="tpl-vid-ox" label="Position X" value={template.videoOffsetX} min={-100} max={100} step={2} display={`${template.videoOffsetX}%`} onChange={(v) => onChange({ videoOffsetX: v })} />
+                  <SliderRow id="tpl-vid-oy" label="Position Y" value={template.videoOffsetY} min={-100} max={100} step={2} display={`${template.videoOffsetY}%`} onChange={(v) => onChange({ videoOffsetY: v })} />
+                </div>
+
+                {template.videoFrameMode === 'auto-face' && (
                   <div className="space-y-2.5 rounded-md border border-[#2E343D] bg-[#121417] p-2.5">
                     <div className="flex items-center justify-between gap-2">
                       <div className="min-w-0 text-[11px] text-[#A3ABB8]">
@@ -3472,7 +4216,7 @@ export function ShortsTemplateInspector({
               </button>
             </div>
             <p className="text-[9.5px] leading-relaxed text-[#7E8794]">
-              Top header <strong>Download .ass</strong> exports standalone EQ only. Use <strong>Download merged.ass</strong> for EQ + subtitles combined in one file.
+              Use <strong>Download subtitle.ass</strong> for captions only, or <strong>Download merged.ass</strong> for EQ + subtitles combined in one file.
             </p>
           </div>
 
@@ -4611,7 +5355,7 @@ export function ShortsTemplateInspector({
           transitions={transitionsBank}
           transitionMarkers={transitionMarkers}
           currentTime={currentTime}
-          durationSec={renderDuration > 0 ? renderDuration : 8}
+          durationSec={videoDurationSec && videoDurationSec > 0 ? videoDurationSec : renderDuration > 0 ? renderDuration : 8}
           srtText={srtText}
           faceCutTimes={
             faceTrack?.targets
@@ -4621,6 +5365,10 @@ export function ShortsTemplateInspector({
               : []
           }
           styleName={activeVideoStyle?.name || template.bgMode}
+          currentThemeId={activeVideoStyle?.id || template.videoStyleId}
+          edlPlan={edlPlan}
+          onApplyEdlPlan={onApplyEdlPlan}
+          onClearEdlPlan={onClearEdlPlan}
           themeProfile={
             activeVideoStyle
               ? {

@@ -25,7 +25,7 @@ import {
   DEFAULT_YOUTUBE_TEMPLATE,
   type ShortsTemplateConfig,
 } from './types/template';
-import { formatBytes, generateAssDocument } from './utils/assGenerator';
+import { generateAssDocument } from './utils/assGenerator';
 import {
   analyzeSpectrumFrames,
   extractWaveformPeaks,
@@ -231,10 +231,6 @@ export default function App() {
     config.trimStart,
     config.trimEnd,
   ]);
-
-  const assResult = useMemo(() => {
-    return generateAssDocument(frames, config, pcm.summary.name);
-  }, [frames, config, pcm.summary.name]);
 
   const activeFrame = useMemo<SpectrumFrame | null>(() => {
     if (frames.length === 0) return null;
@@ -635,20 +631,6 @@ export default function App() {
     setCurrentTime(1.54);
   }, [stopAudioPlayback]);
 
-  const handleDownloadAss = useCallback(() => {
-    const freshAss = generateAssDocument(frames, config, pcm.summary.name);
-    const blob = new Blob([freshAss.fullAss], { type: 'text/plain;charset=utf-8' });
-    const url = URL.createObjectURL(blob);
-    const baseName = pcm.summary.name.replace(/\.[^.]+$/, '').replace(/[^a-zA-Z0-9_-]+/g, '_');
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `${baseName || 'audio'}_equalizer.ass`;
-    document.body.appendChild(a);
-    a.click();
-    document.body.removeChild(a);
-    window.setTimeout(() => URL.revokeObjectURL(url), 1500);
-  }, [frames, config, pcm.summary.name]);
-
   const activeTemplate = activeTab === 'youtube' ? youtubeTemplate : template;
 
   const buildShortsEqAss = useCallback(
@@ -708,8 +690,6 @@ export default function App() {
         activeTab={activeTab}
         onTabChange={setActiveTab}
         onOpenBgFootageModal={() => setBgFootageOpen(true)}
-        onDownload={handleDownloadAss}
-        disableDownload={isDecoding || assResult.lineCount === 0}
       />
 
       <main>
@@ -793,6 +773,9 @@ export default function App() {
             onDeleteEffect={(id) =>
               persistTransitionsBank(transitionsBank.filter((t) => t.id !== id || t.builtIn))
             }
+            eqConfig={config}
+            onSelectEqTheme={handleSelectTheme}
+            onOpenPreview={() => setActiveTab('template')}
           />
         )}
       </main>

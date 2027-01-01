@@ -1,0 +1,1239 @@
+{
+  "schema_version": "1.0",
+  "updated_at": "2026-12-30T05:37:41.010Z",
+  "note": "Compact GitHub-synced AI Asset Catalog. Full renderer specs stay in styles/ and video_styles/. Local media lives in ai_library/media/ with optional drive_ids fallbacks.",
+  "cards": [
+    {
+      "id": "music_player_eq_card",
+      "name": "Music Player + EQ Card",
+      "kind": "theme",
+      "mood": [
+        "calm",
+        "reflective",
+        "neutral"
+      ],
+      "energy": 2,
+      "role": [
+        "shell",
+        "bed"
+      ],
+      "layer": "base",
+      "when": "Clean podcast/talkhead clips, quotes, or calm reflective speech with live EQ bars.",
+      "avoid": "High-urgency breaking news or heavily distressed retro edits.",
+      "pairs_with": [
+        "builtin-bokeh-03",
+        "mod_frosted_glass_card",
+        "mod_live_audio_equalizer",
+        "warm_mix"
+      ],
+      "conflicts_with": [
+        "vhs_red_grunge_locked_off_talkhead",
+        "vhs2_film_strip_talkhead"
+      ],
+      "pacing": {
+        "cut_every_sec": [
+          7,
+          14
+        ],
+        "max_transitions_per_min": 2,
+        "min_transition_gap_sec": 12,
+        "zoom_on": [
+          "key_claim",
+          "emotion"
+        ]
+      }
+    },
+    {
+      "id": "vhs_red_grunge_locked_off_talkhead",
+      "name": "VHS Red Grunge Talkhead",
+      "kind": "theme",
+      "mood": [
+        "dramatic",
+        "serious",
+        "tense"
+      ],
+      "energy": 3,
+      "role": [
+        "shell",
+        "flashback"
+      ],
+      "layer": "base",
+      "when": "Gritty red-sepia talkhead/documentary clips with strong warning or serious tone.",
+      "avoid": "Bright, cheerful, or ultra-modern product explainers.",
+      "pairs_with": [
+        "builtin-glitch-01",
+        "mod_film_strip_frame_mask",
+        "mod_crt_scanline_overlay",
+        "mod_outro_title_card",
+        "warm_mix"
+      ],
+      "conflicts_with": [
+        "music_player_eq_card"
+      ],
+      "pacing": {
+        "cut_every_sec": [
+          6,
+          13
+        ],
+        "max_transitions_per_min": 3,
+        "min_transition_gap_sec": 8,
+        "zoom_on": [
+          "key_claim",
+          "warning",
+          "quote"
+        ]
+      }
+    },
+    {
+      "id": "vhs2_film_strip_talkhead",
+      "name": "VHS2",
+      "kind": "theme",
+      "mood": [
+        "dramatic",
+        "nostalgic",
+        "serious"
+      ],
+      "energy": 3,
+      "role": [
+        "shell",
+        "flashback",
+        "quote"
+      ],
+      "layer": "base",
+      "when": "Cinematic 35mm translucent sprocket talkhead with dusty rose-sepia grade and audio-reactive cuts.",
+      "avoid": "Playful comedy or bright lifestyle shorts unless used briefly as a contrast flashback.",
+      "pairs_with": [
+        "builtin-glitch-01",
+        "builtin-strobe-01",
+        "mod_audio_waveform_cold_open",
+        "mod_red_sepia_crush_grade",
+        "warm_mix"
+      ],
+      "conflicts_with": [
+        "music_player_eq_card"
+      ],
+      "pacing": {
+        "cut_every_sec": [
+          5,
+          12
+        ],
+        "max_transitions_per_min": 3,
+        "min_transition_gap_sec": 8,
+        "zoom_on": [
+          "key_claim",
+          "number",
+          "emotion"
+        ]
+      }
+    },
+    {
+      "id": "mod_frosted_glass_card",
+      "name": "Frosted Glass Card",
+      "kind": "theme_module",
+      "mood": [
+        "calm",
+        "neutral"
+      ],
+      "energy": 1,
+      "role": [
+        "shell",
+        "quote"
+      ],
+      "layer": "frame",
+      "parent_theme": "music_player_eq_card",
+      "when": "Modern framed talkhead card with blurred backdrop.",
+      "conflicts_with": [
+        "mod_film_strip_frame_mask"
+      ]
+    },
+    {
+      "id": "mod_live_audio_equalizer",
+      "name": "Live Audio Equalizer",
+      "kind": "theme_module",
+      "mood": [
+        "calm",
+        "energetic",
+        "reflective"
+      ],
+      "energy": 2,
+      "role": [
+        "texture",
+        "bed"
+      ],
+      "layer": "overlay",
+      "parent_theme": "music_player_eq_card",
+      "when": "Voice-reactive FFT bars anchoring speaker clips visually."
+    },
+    {
+      "id": "mod_film_strip_frame_mask",
+      "name": "35mm Film-Strip Mask",
+      "kind": "theme_module",
+      "mood": [
+        "nostalgic",
+        "dramatic"
+      ],
+      "energy": 2,
+      "role": [
+        "shell",
+        "flashback"
+      ],
+      "layer": "frame",
+      "parent_theme": "vhs2_film_strip_talkhead",
+      "when": "Add archival film border for historical stories, quotes, or flashbacks.",
+      "conflicts_with": [
+        "mod_frosted_glass_card"
+      ]
+    },
+    {
+      "id": "mod_red_sepia_crush_grade",
+      "name": "Red-Sepia Crush Grade",
+      "kind": "theme_module",
+      "mood": [
+        "dramatic",
+        "serious",
+        "nostalgic"
+      ],
+      "energy": 3,
+      "role": [
+        "texture",
+        "flashback"
+      ],
+      "layer": "color",
+      "parent_theme": "vhs2_film_strip_talkhead",
+      "when": "Warm crimson-sepia color shift to signal memory, warning, or gravity."
+    },
+    {
+      "id": "mod_crt_scanline_overlay",
+      "name": "CRT Scanlines",
+      "kind": "theme_module",
+      "mood": [
+        "nostalgic",
+        "tense"
+      ],
+      "energy": 2,
+      "role": [
+        "texture"
+      ],
+      "layer": "texture",
+      "parent_theme": "vhs2_film_strip_talkhead",
+      "when": "Subtle analog horizontal raster lines for retro texture."
+    },
+    {
+      "id": "mod_glitch_displacement_accent",
+      "name": "VHS Glitch Slice Tear",
+      "kind": "theme_module",
+      "mood": [
+        "tense",
+        "urgent"
+      ],
+      "energy": 4,
+      "role": [
+        "cut",
+        "emphasis"
+      ],
+      "layer": "transition",
+      "dur_sec": 0.16,
+      "parent_theme": "vhs_red_grunge_locked_off_talkhead",
+      "when": "Tiny 4-frame RGB tear right before topic shifts or outro."
+    },
+    {
+      "id": "mod_audio_waveform_cold_open",
+      "name": "Audio Waveform Cold Open",
+      "kind": "theme_module",
+      "mood": [
+        "dramatic",
+        "urgent"
+      ],
+      "energy": 4,
+      "role": [
+        "hook"
+      ],
+      "layer": "intro",
+      "dur_sec": 0.7,
+      "parent_theme": "vhs2_film_strip_talkhead",
+      "when": "Opening hook pulse synced to the first spoken line."
+    },
+    {
+      "id": "mod_outro_title_card",
+      "name": "3-Tier Outro Title Card",
+      "kind": "theme_module",
+      "mood": [
+        "serious",
+        "reflective",
+        "dramatic"
+      ],
+      "energy": 2,
+      "role": [
+        "outro"
+      ],
+      "layer": "outro",
+      "dur_sec": 2.9,
+      "parent_theme": "vhs2_film_strip_talkhead",
+      "when": "Clean closing card after final sentence with keyword highlight."
+    },
+    {
+      "id": "warm_mix",
+      "name": "Warm Mix (Broadcast Ref)",
+      "kind": "audio_preset",
+      "mood": [
+        "dramatic",
+        "serious",
+        "calm",
+        "reflective"
+      ],
+      "energy": 2,
+      "role": [
+        "bed"
+      ],
+      "layer": "audio",
+      "when": "Best default for speech + music: tight center voice, carved vocal pocket, smooth deep ducking."
+    },
+    {
+      "id": "python_duck",
+      "name": "Auto-Duck (Standard)",
+      "kind": "audio_preset",
+      "mood": [
+        "neutral",
+        "energetic",
+        "hopeful"
+      ],
+      "energy": 3,
+      "role": [
+        "bed"
+      ],
+      "layer": "audio",
+      "when": "Cleaner, lighter sidechain ducking when music should feel slightly more forward."
+    },
+    {
+      "id": "builtin-bokeh-03",
+      "name": "Bokeh Transition 03",
+      "kind": "transition",
+      "tag": "#Bokeh",
+      "mood": [
+        "calm",
+        "hopeful",
+        "reflective"
+      ],
+      "energy": 2,
+      "role": [
+        "bridge",
+        "quote"
+      ],
+      "layer": "transition",
+      "dur_sec": 3.67,
+      "when": "Soft glowing scene bridge or emotional/reflective topic shift.",
+      "avoid": "Rapid-fire tense cuts.",
+      "drive_ids": [
+        "1ZL1XauMD-jI0qcvoxF1J4b_-Ta2Pk7Qv",
+        "1q0rDGYVYAavaI--fp0-aCzWttUh_EI5k"
+      ],
+      "local_media": [
+        "ai_library/media/transitions/bokeh.mp4"
+      ]
+    },
+    {
+      "id": "builtin-glitch-01",
+      "name": "Glitch Transition 01",
+      "kind": "transition",
+      "tag": "#Glitch01",
+      "mood": [
+        "tense",
+        "urgent",
+        "dramatic"
+      ],
+      "energy": 4,
+      "role": [
+        "cut",
+        "emphasis",
+        "flashback"
+      ],
+      "layer": "transition",
+      "dur_sec": 0.75,
+      "when": "Sharp topic shift, contradiction, shocking claim, or VHS flashback cut.",
+      "avoid": "Soft emotional pauses.",
+      "drive_ids": [
+        "1F9kTkJjbsuWPcbxfA1dPnOPgP7FIKwjE"
+      ],
+      "local_media": [
+        "ai_library/media/transitions/glitch01.mp4"
+      ]
+    },
+    {
+      "id": "builtin-glitch-02",
+      "name": "Glitch Transition 02",
+      "kind": "transition",
+      "tag": "#Glitch02",
+      "mood": [
+        "tense",
+        "urgent",
+        "dramatic"
+      ],
+      "energy": 4,
+      "role": [
+        "cut",
+        "emphasis",
+        "flashback"
+      ],
+      "layer": "transition",
+      "dur_sec": 0.75,
+      "when": "Sharp topic shift, contradiction, shocking claim, or VHS flashback cut.",
+      "avoid": "Soft emotional pauses.",
+      "drive_ids": [
+        "1F9kTkJjbsuWPcbxfA1dPnOPgP7FIKwjE"
+      ],
+      "local_media": [
+        "ai_library/media/transitions/glitch02.mp4"
+      ]
+    },
+    {
+      "id": "builtin-glitch-03",
+      "name": "Glitch Transition 03",
+      "kind": "transition",
+      "tag": "#Glitch03",
+      "mood": [
+        "tense",
+        "urgent",
+        "dramatic"
+      ],
+      "energy": 4,
+      "role": [
+        "cut",
+        "emphasis",
+        "flashback"
+      ],
+      "layer": "transition",
+      "dur_sec": 0.75,
+      "when": "Sharp topic shift, contradiction, shocking claim, or VHS flashback cut.",
+      "avoid": "Soft emotional pauses.",
+      "drive_ids": [
+        "1F9kTkJjbsuWPcbxfA1dPnOPgP7FIKwjE"
+      ],
+      "local_media": [
+        "ai_library/media/transitions/glitch03.mp4"
+      ]
+    },
+    {
+      "id": "builtin-glitch-04",
+      "name": "Glitch Transition 04",
+      "kind": "transition",
+      "tag": "#Glitch04",
+      "mood": [
+        "tense",
+        "urgent",
+        "dramatic"
+      ],
+      "energy": 4,
+      "role": [
+        "cut",
+        "emphasis",
+        "flashback"
+      ],
+      "layer": "transition",
+      "dur_sec": 0.75,
+      "when": "Sharp topic shift, contradiction, shocking claim, or VHS flashback cut.",
+      "avoid": "Soft emotional pauses.",
+      "drive_ids": [
+        "1F9kTkJjbsuWPcbxfA1dPnOPgP7FIKwjE"
+      ],
+      "local_media": [
+        "ai_library/media/transitions/glitch04.mp4"
+      ]
+    },
+    {
+      "id": "builtin-glitch-05",
+      "name": "Glitch Transition 05",
+      "kind": "transition",
+      "tag": "#Glitch05",
+      "mood": [
+        "tense",
+        "urgent",
+        "dramatic"
+      ],
+      "energy": 4,
+      "role": [
+        "cut",
+        "emphasis",
+        "flashback"
+      ],
+      "layer": "transition",
+      "dur_sec": 0.75,
+      "when": "Sharp topic shift, contradiction, shocking claim, or VHS flashback cut.",
+      "avoid": "Soft emotional pauses.",
+      "drive_ids": [
+        "1F9kTkJjbsuWPcbxfA1dPnOPgP7FIKwjE"
+      ],
+      "local_media": [
+        "ai_library/media/transitions/glitch05.mp4"
+      ]
+    },
+    {
+      "id": "builtin-glitch-06",
+      "name": "Glitch Transition 06",
+      "kind": "transition",
+      "tag": "#Glitch06",
+      "mood": [
+        "tense",
+        "urgent",
+        "dramatic"
+      ],
+      "energy": 4,
+      "role": [
+        "cut",
+        "emphasis",
+        "flashback"
+      ],
+      "layer": "transition",
+      "dur_sec": 0.75,
+      "when": "Sharp topic shift, contradiction, shocking claim, or VHS flashback cut.",
+      "avoid": "Soft emotional pauses.",
+      "drive_ids": [
+        "1F9kTkJjbsuWPcbxfA1dPnOPgP7FIKwjE"
+      ],
+      "local_media": [
+        "ai_library/media/transitions/glitch06.mp4"
+      ]
+    },
+    {
+      "id": "builtin-glitch-07",
+      "name": "Glitch Transition 07",
+      "kind": "transition",
+      "tag": "#Glitch07",
+      "mood": [
+        "tense",
+        "urgent",
+        "dramatic"
+      ],
+      "energy": 4,
+      "role": [
+        "cut",
+        "emphasis",
+        "flashback"
+      ],
+      "layer": "transition",
+      "dur_sec": 0.75,
+      "when": "Sharp topic shift, contradiction, shocking claim, or VHS flashback cut.",
+      "avoid": "Soft emotional pauses.",
+      "drive_ids": [
+        "1F9kTkJjbsuWPcbxfA1dPnOPgP7FIKwjE"
+      ],
+      "local_media": [
+        "ai_library/media/transitions/glitch07.mp4"
+      ]
+    },
+    {
+      "id": "builtin-glitch-08",
+      "name": "Glitch Transition 08",
+      "kind": "transition",
+      "tag": "#Glitch08",
+      "mood": [
+        "tense",
+        "urgent",
+        "dramatic"
+      ],
+      "energy": 4,
+      "role": [
+        "cut",
+        "emphasis",
+        "flashback"
+      ],
+      "layer": "transition",
+      "dur_sec": 0.75,
+      "when": "Sharp topic shift, contradiction, shocking claim, or VHS flashback cut.",
+      "avoid": "Soft emotional pauses.",
+      "drive_ids": [
+        "1F9kTkJjbsuWPcbxfA1dPnOPgP7FIKwjE"
+      ],
+      "local_media": [
+        "ai_library/media/transitions/glitch08.mp4"
+      ]
+    },
+    {
+      "id": "builtin-glitch-09",
+      "name": "Glitch Transition 09",
+      "kind": "transition",
+      "tag": "#Glitch09",
+      "mood": [
+        "tense",
+        "urgent",
+        "dramatic"
+      ],
+      "energy": 4,
+      "role": [
+        "cut",
+        "emphasis",
+        "flashback"
+      ],
+      "layer": "transition",
+      "dur_sec": 0.75,
+      "when": "Sharp topic shift, contradiction, shocking claim, or VHS flashback cut.",
+      "avoid": "Soft emotional pauses.",
+      "drive_ids": [
+        "1F9kTkJjbsuWPcbxfA1dPnOPgP7FIKwjE"
+      ],
+      "local_media": [
+        "ai_library/media/transitions/glitch09.mp4"
+      ]
+    },
+    {
+      "id": "builtin-glitch-10",
+      "name": "Glitch Transition 10",
+      "kind": "transition",
+      "tag": "#Glitch10",
+      "mood": [
+        "tense",
+        "urgent",
+        "dramatic"
+      ],
+      "energy": 4,
+      "role": [
+        "cut",
+        "emphasis",
+        "flashback"
+      ],
+      "layer": "transition",
+      "dur_sec": 0.75,
+      "when": "Sharp topic shift, contradiction, shocking claim, or VHS flashback cut.",
+      "avoid": "Soft emotional pauses.",
+      "drive_ids": [
+        "1F9kTkJjbsuWPcbxfA1dPnOPgP7FIKwjE"
+      ],
+      "local_media": [
+        "ai_library/media/transitions/glitch10.mp4"
+      ]
+    },
+    {
+      "id": "builtin-strobe-01",
+      "name": "Strobe Transition 01",
+      "kind": "transition",
+      "tag": "#Strobe01",
+      "mood": [
+        "energetic",
+        "urgent",
+        "dramatic"
+      ],
+      "energy": 5,
+      "role": [
+        "hook",
+        "emphasis",
+        "cut"
+      ],
+      "layer": "transition",
+      "dur_sec": 0.6,
+      "when": "High-impact beat hit, hook opener, or sudden emphatic reveal.",
+      "avoid": "Back-to-back use or calm reflective moments.",
+      "drive_ids": [
+        "1iZSZD8cuKlnc3xhiIJyLcULV4UhQp0-I"
+      ],
+      "local_media": [
+        "ai_library/media/transitions/strobe01.mp4"
+      ]
+    },
+    {
+      "id": "builtin-strobe-02",
+      "name": "Strobe Transition 02",
+      "kind": "transition",
+      "tag": "#Strobe02",
+      "mood": [
+        "energetic",
+        "urgent",
+        "dramatic"
+      ],
+      "energy": 5,
+      "role": [
+        "hook",
+        "emphasis",
+        "cut"
+      ],
+      "layer": "transition",
+      "dur_sec": 0.6,
+      "when": "High-impact beat hit, hook opener, or sudden emphatic reveal.",
+      "avoid": "Back-to-back use or calm reflective moments.",
+      "drive_ids": [
+        "1iZSZD8cuKlnc3xhiIJyLcULV4UhQp0-I"
+      ],
+      "local_media": [
+        "ai_library/media/transitions/strobe02.mp4"
+      ]
+    },
+    {
+      "id": "builtin-strobe-03",
+      "name": "Strobe Transition 03",
+      "kind": "transition",
+      "tag": "#Strobe03",
+      "mood": [
+        "energetic",
+        "urgent",
+        "dramatic"
+      ],
+      "energy": 5,
+      "role": [
+        "hook",
+        "emphasis",
+        "cut"
+      ],
+      "layer": "transition",
+      "dur_sec": 0.6,
+      "when": "High-impact beat hit, hook opener, or sudden emphatic reveal.",
+      "avoid": "Back-to-back use or calm reflective moments.",
+      "drive_ids": [
+        "1iZSZD8cuKlnc3xhiIJyLcULV4UhQp0-I"
+      ],
+      "local_media": [
+        "ai_library/media/transitions/strobe03.mp4"
+      ]
+    },
+    {
+      "id": "builtin-strobe-04",
+      "name": "Strobe Transition 04",
+      "kind": "transition",
+      "tag": "#Strobe04",
+      "mood": [
+        "energetic",
+        "urgent",
+        "dramatic"
+      ],
+      "energy": 5,
+      "role": [
+        "hook",
+        "emphasis",
+        "cut"
+      ],
+      "layer": "transition",
+      "dur_sec": 0.6,
+      "when": "High-impact beat hit, hook opener, or sudden emphatic reveal.",
+      "avoid": "Back-to-back use or calm reflective moments.",
+      "drive_ids": [
+        "1iZSZD8cuKlnc3xhiIJyLcULV4UhQp0-I"
+      ],
+      "local_media": [
+        "ai_library/media/transitions/strobe04.mp4"
+      ]
+    },
+    {
+      "id": "builtin-strobe-05",
+      "name": "Strobe Transition 05",
+      "kind": "transition",
+      "tag": "#Strobe05",
+      "mood": [
+        "energetic",
+        "urgent",
+        "dramatic"
+      ],
+      "energy": 5,
+      "role": [
+        "hook",
+        "emphasis",
+        "cut"
+      ],
+      "layer": "transition",
+      "dur_sec": 0.6,
+      "when": "High-impact beat hit, hook opener, or sudden emphatic reveal.",
+      "avoid": "Back-to-back use or calm reflective moments.",
+      "drive_ids": [
+        "1iZSZD8cuKlnc3xhiIJyLcULV4UhQp0-I"
+      ],
+      "local_media": [
+        "ai_library/media/transitions/strobe05.mp4"
+      ]
+    },
+    {
+      "id": "builtin-strobe-06",
+      "name": "Strobe Transition 06",
+      "kind": "transition",
+      "tag": "#Strobe06",
+      "mood": [
+        "energetic",
+        "urgent",
+        "dramatic"
+      ],
+      "energy": 5,
+      "role": [
+        "hook",
+        "emphasis",
+        "cut"
+      ],
+      "layer": "transition",
+      "dur_sec": 0.6,
+      "when": "High-impact beat hit, hook opener, or sudden emphatic reveal.",
+      "avoid": "Back-to-back use or calm reflective moments.",
+      "drive_ids": [
+        "1iZSZD8cuKlnc3xhiIJyLcULV4UhQp0-I"
+      ],
+      "local_media": [
+        "ai_library/media/transitions/strobe06.mp4"
+      ]
+    },
+    {
+      "id": "builtin-strobe-07",
+      "name": "Strobe Transition 07",
+      "kind": "transition",
+      "tag": "#Strobe07",
+      "mood": [
+        "energetic",
+        "urgent",
+        "dramatic"
+      ],
+      "energy": 5,
+      "role": [
+        "hook",
+        "emphasis",
+        "cut"
+      ],
+      "layer": "transition",
+      "dur_sec": 0.6,
+      "when": "High-impact beat hit, hook opener, or sudden emphatic reveal.",
+      "avoid": "Back-to-back use or calm reflective moments.",
+      "drive_ids": [
+        "1iZSZD8cuKlnc3xhiIJyLcULV4UhQp0-I"
+      ],
+      "local_media": [
+        "ai_library/media/transitions/strobe07.mp4"
+      ]
+    },
+    {
+      "id": "builtin-strobe-08",
+      "name": "Strobe Transition 08",
+      "kind": "transition",
+      "tag": "#Strobe08",
+      "mood": [
+        "energetic",
+        "urgent",
+        "dramatic"
+      ],
+      "energy": 5,
+      "role": [
+        "hook",
+        "emphasis",
+        "cut"
+      ],
+      "layer": "transition",
+      "dur_sec": 0.6,
+      "when": "High-impact beat hit, hook opener, or sudden emphatic reveal.",
+      "avoid": "Back-to-back use or calm reflective moments.",
+      "drive_ids": [
+        "1iZSZD8cuKlnc3xhiIJyLcULV4UhQp0-I"
+      ],
+      "local_media": [
+        "ai_library/media/transitions/strobe08.mp4"
+      ]
+    },
+    {
+      "id": "builtin-strobe-09",
+      "name": "Strobe Transition 09",
+      "kind": "transition",
+      "tag": "#Strobe09",
+      "mood": [
+        "energetic",
+        "urgent",
+        "dramatic"
+      ],
+      "energy": 5,
+      "role": [
+        "hook",
+        "emphasis",
+        "cut"
+      ],
+      "layer": "transition",
+      "dur_sec": 0.6,
+      "when": "High-impact beat hit, hook opener, or sudden emphatic reveal.",
+      "avoid": "Back-to-back use or calm reflective moments.",
+      "drive_ids": [
+        "1iZSZD8cuKlnc3xhiIJyLcULV4UhQp0-I"
+      ],
+      "local_media": [
+        "ai_library/media/transitions/strobe09.mp4"
+      ]
+    },
+    {
+      "id": "builtin-strobe-10",
+      "name": "Strobe Transition 10",
+      "kind": "transition",
+      "tag": "#Strobe10",
+      "mood": [
+        "energetic",
+        "urgent",
+        "dramatic"
+      ],
+      "energy": 5,
+      "role": [
+        "hook",
+        "emphasis",
+        "cut"
+      ],
+      "layer": "transition",
+      "dur_sec": 0.6,
+      "when": "High-impact beat hit, hook opener, or sudden emphatic reveal.",
+      "avoid": "Back-to-back use or calm reflective moments.",
+      "drive_ids": [
+        "1iZSZD8cuKlnc3xhiIJyLcULV4UhQp0-I"
+      ],
+      "local_media": [
+        "ai_library/media/transitions/strobe10.mp4"
+      ]
+    },
+    {
+      "id": "builtin-strobe-11",
+      "name": "Strobe Transition 11",
+      "kind": "transition",
+      "tag": "#Strobe11",
+      "mood": [
+        "energetic",
+        "urgent",
+        "dramatic"
+      ],
+      "energy": 5,
+      "role": [
+        "hook",
+        "emphasis",
+        "cut"
+      ],
+      "layer": "transition",
+      "dur_sec": 0.6,
+      "when": "High-impact beat hit, hook opener, or sudden emphatic reveal.",
+      "avoid": "Back-to-back use or calm reflective moments.",
+      "drive_ids": [
+        "1iZSZD8cuKlnc3xhiIJyLcULV4UhQp0-I"
+      ],
+      "local_media": [
+        "ai_library/media/transitions/strobe11.mp4"
+      ]
+    },
+    {
+      "id": "builtin-strobe-12",
+      "name": "Strobe Transition 12",
+      "kind": "transition",
+      "tag": "#Strobe12",
+      "mood": [
+        "energetic",
+        "urgent",
+        "dramatic"
+      ],
+      "energy": 5,
+      "role": [
+        "hook",
+        "emphasis",
+        "cut"
+      ],
+      "layer": "transition",
+      "dur_sec": 0.6,
+      "when": "High-impact beat hit, hook opener, or sudden emphatic reveal.",
+      "avoid": "Back-to-back use or calm reflective moments.",
+      "drive_ids": [
+        "1iZSZD8cuKlnc3xhiIJyLcULV4UhQp0-I"
+      ],
+      "local_media": [
+        "ai_library/media/transitions/strobe12.mp4"
+      ]
+    },
+    {
+      "id": "builtin-strobe-13",
+      "name": "Strobe Transition 13",
+      "kind": "transition",
+      "tag": "#Strobe13",
+      "mood": [
+        "energetic",
+        "urgent",
+        "dramatic"
+      ],
+      "energy": 5,
+      "role": [
+        "hook",
+        "emphasis",
+        "cut"
+      ],
+      "layer": "transition",
+      "dur_sec": 0.6,
+      "when": "High-impact beat hit, hook opener, or sudden emphatic reveal.",
+      "avoid": "Back-to-back use or calm reflective moments.",
+      "drive_ids": [
+        "1iZSZD8cuKlnc3xhiIJyLcULV4UhQp0-I"
+      ],
+      "local_media": [
+        "ai_library/media/transitions/strobe13.mp4"
+      ]
+    },
+    {
+      "id": "builtin-strobe-14",
+      "name": "Strobe Transition 14",
+      "kind": "transition",
+      "tag": "#Strobe14",
+      "mood": [
+        "energetic",
+        "urgent",
+        "dramatic"
+      ],
+      "energy": 5,
+      "role": [
+        "hook",
+        "emphasis",
+        "cut"
+      ],
+      "layer": "transition",
+      "dur_sec": 0.6,
+      "when": "High-impact beat hit, hook opener, or sudden emphatic reveal.",
+      "avoid": "Back-to-back use or calm reflective moments.",
+      "drive_ids": [
+        "1iZSZD8cuKlnc3xhiIJyLcULV4UhQp0-I"
+      ],
+      "local_media": [
+        "ai_library/media/transitions/strobe14.mp4"
+      ]
+    },
+    {
+      "id": "builtin-strobe-15",
+      "name": "Strobe Transition 15",
+      "kind": "transition",
+      "tag": "#Strobe15",
+      "mood": [
+        "energetic",
+        "urgent",
+        "dramatic"
+      ],
+      "energy": 5,
+      "role": [
+        "hook",
+        "emphasis",
+        "cut"
+      ],
+      "layer": "transition",
+      "dur_sec": 0.6,
+      "when": "High-impact beat hit, hook opener, or sudden emphatic reveal.",
+      "avoid": "Back-to-back use or calm reflective moments.",
+      "drive_ids": [
+        "1iZSZD8cuKlnc3xhiIJyLcULV4UhQp0-I"
+      ],
+      "local_media": [
+        "ai_library/media/transitions/strobe15.mp4"
+      ]
+    },
+    {
+      "id": "music_the_silent_protocol",
+      "name": "The Silent Protocol",
+      "kind": "music",
+      "mood": [
+        "serious",
+        "dramatic",
+        "tense"
+      ],
+      "energy": 3,
+      "role": [
+        "bed"
+      ],
+      "layer": "audio",
+      "dur_sec": 160,
+      "when": "Investigative/documentary speech bed: voice-clear 1-4kHz pocket, rising tension from build to 80-112s peak.",
+      "avoid": "Lighthearted comedy or bright lifestyle shorts.",
+      "pairs_with": [
+        "warm_mix",
+        "vhs2_film_strip_talkhead",
+        "vhs_red_grunge_locked_off_talkhead",
+        "builtin-glitch-01",
+        "builtin-strobe-01"
+      ],
+      "local_media": [
+        "ai_library/media/music/the_silent_protocol.mp3"
+      ],
+      "drive_ids": [
+        "1iWTVfS49GPsATohzfKPyS5SwBbRf0gjA"
+      ],
+      "music_meta": {
+        "title": "The Silent Protocol",
+        "album": "Archives of Influence",
+        "genre": "cinematic_documentary_score",
+        "instrumental": true,
+        "bpm": 90,
+        "stereo": "wide",
+        "dynamics": "controlled",
+        "voice_clearance_hz": "1000-4000",
+        "energy_bands_hz": [
+          "60-150",
+          "8000-12000"
+        ],
+        "exclusions": [
+          "vocals",
+          "choir",
+          "lyrics",
+          "melody_lead",
+          "sudden_drops"
+        ],
+        "sections": "0-16:A0-intro(drone/sub),16-48:B1-build(ostinato/sparse_taiko),48-80:C2-percussive_mid(layered_drums/risers),80-112:D3-peak(driving_drums/metallic_hits),112-144:B4-strip_back(reduced/ticking),144-160:E5-outro(hard_impact_no_fade)"
+      }
+    },
+    {
+      "id": "music_option_a_after_the_siege",
+      "name": "Option A: After the Siege",
+      "kind": "music",
+      "mood": [
+        "tense",
+        "dramatic",
+        "urgent",
+        "serious"
+      ],
+      "energy": 4,
+      "role": [
+        "bed"
+      ],
+      "layer": "audio",
+      "dur_sec": 179,
+      "when": "Modern geopolitics, sanctions analysis, high-retention cuts, war-room B-roll. Aggressive ducking and EQ carve during peaks.",
+      "avoid": "Soft contemplative monologues without strong ducking (dense mid-low, heavy transients).",
+      "pairs_with": [
+        "warm_mix",
+        "vhs2_film_strip_talkhead",
+        "vhs_red_grunge_locked_off_talkhead"
+      ],
+      "local_media": [
+        "ai_library/media/music/option_a_after_the_siege.mp3"
+      ],
+      "music_meta": {
+        "title": "Option A: After the Siege",
+        "genre": "dark_ambient, post_industrial, cinematic_underscore",
+        "instrumental": true,
+        "bpm": 75,
+        "stereo": "wide_reverb",
+        "dynamics": "heavy_transients",
+        "sections": "energy_curve:low->med_high->peak->med_low->peak->decay;inst:analog_synth_drones,sub_bass,distorted_pulses,metallic_textures,taiko_drums,brass_pads;mix:dense_mid_low;speech_fit:low_to_moderate"
+      }
+    },
+    {
+      "id": "music_option_b_before_the_siege",
+      "name": "Option B: Before the Siege",
+      "kind": "music",
+      "mood": [
+        "serious",
+        "reflective",
+        "tense",
+        "calm"
+      ],
+      "energy": 2,
+      "role": [
+        "bed"
+      ],
+      "layer": "audio",
+      "dur_sec": 180,
+      "when": "Historical analogies, siege narratives, long-form Persian voiceover commentary, outro tails (high speech fit, minimal ducking).",
+      "avoid": "Fast hype edits or rapid-fire comedy punchlines.",
+      "pairs_with": [
+        "warm_mix",
+        "vhs2_film_strip_talkhead",
+        "music_player_eq_card"
+      ],
+      "local_media": [
+        "ai_library/media/music/option_b_before_the_siege.mp3"
+      ],
+      "music_meta": {
+        "title": "Option B: Before the Siege",
+        "genre": "dark_ambient, middle_eastern_modal, cinematic_drone",
+        "instrumental": true,
+        "bpm": 70,
+        "stereo": "spacious",
+        "dynamics": "recessed_transients",
+        "sections": "energy_curve:very_low->low->med->low_med->decay;inst:sub_bass_drones,analog_pads,muted_oud_plucks,microtonal_strings,soft_daf_pulse;mix:open_midrange;speech_fit:high"
+      }
+    },
+    {
+      "id": "music_before_the_final_move",
+      "name": "Before the Final Move",
+      "kind": "music",
+      "mood": [
+        "serious",
+        "tense",
+        "dramatic",
+        "reflective"
+      ],
+      "energy": 3,
+      "role": [
+        "bed"
+      ],
+      "layer": "audio",
+      "dur_sec": 180,
+      "when": "Ducking-friendly minor speech underscore with dry groove reset and 02:12-02:52 peak resolve before unresolved fade.",
+      "avoid": "High-energy comedic bits or abrupt hard-cut endings.",
+      "pairs_with": [
+        "warm_mix",
+        "vhs2_film_strip_talkhead",
+        "music_player_eq_card"
+      ],
+      "local_media": [
+        "ai_library/media/music/before_the_final_move.mp3"
+      ],
+      "music_meta": {
+        "title": "Before the Final Move",
+        "genre": "cinematic_downtempo, dark_ambient_jazz",
+        "instrumental": true,
+        "bpm": 90,
+        "dynamics": "ducking_friendly_minor",
+        "sections": "00:00-00:12=low/sparse_pulse_pads|00:12-00:48=med_low/analytical_groove|00:48-01:36=high/dramatic_swell_guitar|01:36-02:12=med/dry_groove_reset|02:12-02:52=peak/dense_resolve|02:52-03:00=low/outro_fade_unresolved"
+      }
+    },
+    {
+      "id": "eq_ae_simple_lines_vertical",
+      "name": "AE Simple Lines EQ (9:16)",
+      "kind": "overlay",
+      "mood": [
+        "neutral",
+        "serious",
+        "calm",
+        "energetic"
+      ],
+      "energy": 3,
+      "role": [
+        "texture",
+        "emphasis"
+      ],
+      "layer": "overlay",
+      "when": "Clean vertical 1080x1920 mirrored hairline audio spectrum with optional progress bar cloned from AE Simple Lines .aep.",
+      "avoid": "Full-bleed busy captions placed directly over the same vertical band.",
+      "drive_ids": [
+        "1jIEFANV215so_DFt4AHPFBRIY3j9mt_1"
+      ]
+    },
+    {
+      "id": "eq_ae_simple_lines_horizontal",
+      "name": "AE Simple Lines EQ (16:9)",
+      "kind": "overlay",
+      "mood": [
+        "neutral",
+        "serious",
+        "calm",
+        "energetic"
+      ],
+      "energy": 3,
+      "role": [
+        "texture",
+        "emphasis"
+      ],
+      "layer": "overlay",
+      "when": "Clean widescreen 1920x1080 mirrored hairline audio spectrum with optional progress bar cloned from AE Simple Lines .aep.",
+      "avoid": "Overlapping lower-third speaker nameplates.",
+      "drive_ids": [
+        "1Ut_sdWpdx84Rj9MZ8XghRRrjVFCmpGKt"
+      ]
+    },
+    {
+      "id": "title_ae_fast_typography_01",
+      "name": "AE Title 01 (Fast Typography)",
+      "kind": "theme_module",
+      "mood": [
+        "energetic",
+        "urgent",
+        "dramatic"
+      ],
+      "energy": 4,
+      "role": [
+        "hook",
+        "emphasis"
+      ],
+      "layer": "intro",
+      "dur_sec": 1.5,
+      "when": "Fast kinetic uppercase 3-word opener (OpenSans-Extrabold 587/120, BG_01/BG_02, Frame_Color bounce). Cloned blueprint in ai_library/templates.",
+      "avoid": "Somber religious or grief moments requiring quiet cold opens.",
+      "drive_ids": [
+        "1_WdpBDWFU0dYNZoDUFC1WO0LD4BXOcIm"
+      ],
+      "local_media": [
+        "ai_library/templates/ae_title_01_fast_typography.json"
+      ]
+    }
+  ]
+}

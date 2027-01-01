@@ -1,0 +1,24 @@
+{
+  "id": "unique_slug_id",
+  "name": "Human Readable Name",
+  "kind": "transition",
+  "tag": "#OptionalTag",
+  "mood": ["dramatic", "tense"],
+  "energy": 3,
+  "role": ["cut", "emphasis"],
+  "layer": "transition",
+  "dur_sec": 0.75,
+  "when": "Short rule (max 18 words) on the exact moment to use this asset.",
+  "avoid": "Short rule on when NOT to use it.",
+  "pairs_with": ["optional_other_card_id"],
+  "conflicts_with": ["optional_clashing_card_id"],
+  "parent_theme": "",
+  "local_media": ["ai_library/media/transitions/example.mp4"],
+  "drive_ids": [],
+  "pacing": {
+    "cut_every_sec": [5, 10],
+    "max_transitions_per_min": 3,
+    "min_transition_gap_sec": 8,
+    "zoom_on": ["key_claim", "number", "emotion"]
+  }
+}

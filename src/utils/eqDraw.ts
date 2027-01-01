@@ -319,6 +319,160 @@ export function drawEqualizerAtOrigin(
         ctx.fill();
       }
     }
+  } else if (config.style === 'simple-lines') {
+    const lineW = Math.max(2, Math.min(6, bw));
+    const stepX = n <= 1 ? 0 : totalW / Math.max(1, n - 1);
+    const axisY = 0;
+    ctx.lineCap = 'butt';
+    ctx.fillStyle = config.primaryColor;
+    for (let i = 0; i < n; i++) {
+      const halfH = Math.max(2, (minH + values[i] * (maxH - minH)) / 2);
+      const x = leftStart + i * stepX;
+      ctx.fillRect(x - lineW / 2, axisY - halfH, lineW, halfH * 2);
+    }
+    if (config.showHorizonLine) {
+      ctx.fillStyle = config.useSecondaryColor ? config.secondaryColor : config.primaryColor;
+      ctx.globalAlpha = Math.max(0.25, (config.opacity / 100) * 0.42);
+      ctx.fillRect(leftStart, axisY - 1, totalW, 2);
+      // AE Loading Bar progress highlight accent across the left 42% of the axis in preview
+      ctx.globalAlpha = Math.max(0.4, config.opacity / 100);
+      ctx.fillRect(leftStart, axisY - 1.5, totalW * 0.42, 3);
+    }
+  } else if (config.style === 'segmented-led') {
+    const baseY = maxH / 2;
+    const segH = Math.max(5, Math.min(12, Math.round(maxH / 16)));
+    const segGap = Math.max(3, Math.round(segH * 0.45));
+    const stride = segH + segGap;
+    for (let i = 0; i < n; i++) {
+      const h = Math.max(minH, minH + values[i] * (maxH - minH));
+      const count = Math.max(1, Math.floor(h / stride));
+      const x = leftStart + i * (bw + gap);
+      for (let s = 0; s < count; s++) {
+        const y = baseY - (s + 1) * stride + segGap;
+        const isHot = s >= Math.max(1, Math.floor((maxH / stride) * 0.72));
+        ctx.fillStyle = isHot && config.useSecondaryColor ? config.secondaryColor : config.primaryColor;
+        drawRoundedRectFill(ctx, x, y, bw, segH, Math.min(2, config.cornerRadius));
+        if (drawOutline) {
+          drawRoundedRectPath(ctx, x, y, bw, segH, Math.min(2, config.cornerRadius));
+          ctx.stroke();
+        }
+      }
+      if (config.useSecondaryColor) {
+        const peakSeg = Math.max(count, Math.floor((peaks[i] * maxH) / stride));
+        const peakY = baseY - (peakSeg + 1) * stride + segGap;
+        ctx.fillStyle = config.secondaryColor;
+        drawRoundedRectFill(ctx, x, peakY, bw, Math.max(3, Math.round(segH * 0.65)), 1);
+      }
+    }
+    if (config.showHorizonLine) {
+      drawTaperedHorizon(ctx, totalW * 0.54, baseY + 10, 2.0, config.primaryColor, config.blur);
+    }
+  } else if (config.style === 'dual-wave') {
+    const pts: Array<[number, number]> = [];
+    for (let i = 0; i < n; i++) {
+      const x = leftStart + (n <= 1 ? 0 : (i / (n - 1)) * totalW);
+      const halfH = Math.max(minH / 2, (minH + values[i] * (maxH - minH)) / 2);
+      pts.push([x, halfH]);
+    }
+    if (pts.length >= 2) {
+      ctx.fillStyle = config.primaryColor;
+      ctx.beginPath();
+      ctx.moveTo(pts[0][0], -pts[0][1]);
+      for (let i = 1; i < pts.length; i++) ctx.lineTo(pts[i][0], -pts[i][1]);
+      for (let i = pts.length - 1; i >= 0; i--) ctx.lineTo(pts[i][0], pts[i][1]);
+      ctx.closePath();
+      ctx.fill();
+      if (drawOutline) ctx.stroke();
+      if (config.useSecondaryColor) {
+        ctx.beginPath();
+        ctx.moveTo(pts[0][0], -pts[0][1]);
+        for (let i = 1; i < pts.length; i++) ctx.lineTo(pts[i][0], -pts[i][1]);
+        ctx.moveTo(pts[0][0], pts[0][1]);
+        for (let i = 1; i < pts.length; i++) ctx.lineTo(pts[i][0], pts[i][1]);
+        ctx.strokeStyle = config.secondaryColor;
+        ctx.lineWidth = 3;
+        ctx.lineJoin = 'round';
+        ctx.stroke();
+      }
+    }
+    if (config.showHorizonLine) {
+      drawTaperedHorizon(ctx, totalW * 0.54, 0, 2.2, config.useSecondaryColor ? config.secondaryColor : config.primaryColor, config.blur);
+    }
+  } else if (config.style === 'dot-matrix') {
+    const baseY = maxH / 2;
+    const dotSize = Math.max(4, Math.min(12, bw));
+    const dotGap = Math.max(4, Math.round(dotSize * 0.72));
+    const stride = dotSize + dotGap;
+    for (let i = 0; i < n; i++) {
+      const h = Math.max(minH, minH + values[i] * (maxH - minH));
+      const count = Math.max(1, Math.floor(h / stride));
+      const cx = leftStart + i * (bw + gap) + bw / 2;
+      for (let s = 0; s < count; s++) {
+        const cy = baseY - s * stride - dotSize / 2;
+        ctx.fillStyle = s === count - 1 && config.useSecondaryColor ? config.secondaryColor : config.primaryColor;
+        ctx.beginPath();
+        ctx.arc(cx, cy, dotSize / 2, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      if (config.useSecondaryColor) {
+        const peakCount = Math.max(count, Math.floor((peaks[i] * maxH) / stride));
+        const peakCy = baseY - peakCount * stride - dotSize / 2;
+        ctx.fillStyle = config.secondaryColor;
+        ctx.beginPath();
+        ctx.arc(cx, peakCy, Math.max(2.5, dotSize * 0.42), 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+  } else if (config.style === 'pulse-ring') {
+    const avg = values.reduce((acc, v) => acc + v, 0) / Math.max(1, n);
+    const baseR = Math.max(36, config.radialInnerRadius);
+    const ringR = baseR + avg * maxH * 0.22;
+    const ringThick = Math.max(2, Math.min(8, bw * 0.55));
+    ctx.strokeStyle = config.primaryColor;
+    ctx.lineWidth = ringThick;
+    ctx.beginPath();
+    ctx.arc(0, 0, ringR, 0, Math.PI * 2);
+    ctx.stroke();
+
+    if (config.useSecondaryColor) {
+      ctx.save();
+      ctx.globalAlpha = Math.max(0.25, (config.opacity / 100) * 0.45);
+      ctx.strokeStyle = config.secondaryColor;
+      ctx.lineWidth = Math.max(1.5, ringThick * 0.5);
+      ctx.beginPath();
+      ctx.arc(0, 0, Math.max(14, ringR - 12), 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    const halfW = Math.max(1.2, bw * 0.34);
+    for (let i = 0; i < n; i++) {
+      const angle = (i / n) * Math.PI * 2 - Math.PI / 2;
+      const cos = Math.cos(angle);
+      const sin = Math.sin(angle);
+      const px = -sin * halfW;
+      const py = cos * halfW;
+      const inner = ringR + 5;
+      const outer = inner + Math.max(4, values[i] * maxH * 0.52);
+      const inward = Math.max(10, ringR - 6 - values[i] * maxH * 0.18);
+      ctx.fillStyle = config.useSecondaryColor && i % 2 === 1 ? config.secondaryColor : config.primaryColor;
+      ctx.beginPath();
+      ctx.moveTo(cos * inner + px, sin * inner + py);
+      ctx.lineTo(cos * outer + px, sin * outer + py);
+      ctx.lineTo(cos * outer - px, sin * outer - py);
+      ctx.lineTo(cos * inner - px, sin * inner - py);
+      ctx.closePath();
+      ctx.fill();
+      if (i % 2 === 0) {
+        ctx.beginPath();
+        ctx.moveTo(cos * inward + px * 0.7, sin * inward + py * 0.7);
+        ctx.lineTo(cos * (ringR - 4) + px * 0.7, sin * (ringR - 4) + py * 0.7);
+        ctx.lineTo(cos * (ringR - 4) - px * 0.7, sin * (ringR - 4) - py * 0.7);
+        ctx.lineTo(cos * inward - px * 0.7, sin * inward - py * 0.7);
+        ctx.closePath();
+        ctx.fill();
+      }
+    }
   }
 
   ctx.restore();

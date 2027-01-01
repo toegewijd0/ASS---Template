@@ -316,6 +316,130 @@ export function buildFrameDrawings(
         secondaryParts.push(`m ${cx1} ${cy1} l ${cx4} ${cy4} ${cx3} ${cy3} ${cx2} ${cy2}`);
       }
     }
+  } else if (config.style === 'simple-lines') {
+    const lineW = Math.max(2, Math.min(6, bw));
+    const stepX = n <= 1 ? 0 : totalW / Math.max(1, n - 1);
+    for (let i = 0; i < n; i++) {
+      const halfH = Math.max(2, q((minH + values[i] * (maxH - minH)) / 2, step));
+      const x = q(ox + leftStart + i * stepX - lineW / 2, step);
+      primaryParts.push(rectSubpath(x, q(oy - halfH, step), lineW, halfH * 2, 0));
+    }
+    if (config.showHorizonLine) {
+      secondaryParts.push(rectSubpath(q(ox + leftStart, step), q(oy - 1, step), q(totalW, step), 2, 0));
+    }
+  } else if (config.style === 'segmented-led') {
+    const baseY = oy + maxH / 2;
+    const segH = Math.max(5, Math.min(12, q(maxH / 16, step)));
+    const segGap = Math.max(3, q(segH * 0.45, step));
+    const stride = segH + segGap;
+    const hotStart = Math.max(1, Math.floor((maxH / stride) * 0.72));
+    for (let i = 0; i < n; i++) {
+      const h = Math.max(minH, minH + values[i] * (maxH - minH));
+      const count = Math.max(1, Math.floor(h / stride));
+      const x = q(ox + leftStart + i * (bw + gap), step);
+      for (let s = 0; s < count; s++) {
+        const y = q(baseY - (s + 1) * stride + segGap, step);
+        const target = s >= hotStart && config.useSecondaryColor ? secondaryParts : primaryParts;
+        target.push(rectSubpath(x, y, bw, segH, Math.min(2, config.cornerRadius)));
+      }
+      if (config.useSecondaryColor) {
+        const peakSeg = Math.max(count, Math.floor((peaks[i] * maxH) / stride));
+        const peakY = q(baseY - (peakSeg + 1) * stride + segGap, step);
+        secondaryParts.push(rectSubpath(x, peakY, bw, Math.max(3, Math.round(segH * 0.65)), 1));
+      }
+    }
+    if (config.showHorizonLine) {
+      primaryParts.push(taperedHorizonSubpath(ox, totalW * 0.54, baseY + 10, 2, step));
+    }
+  } else if (config.style === 'dual-wave') {
+    const pts: Array<[number, number]> = [];
+    for (let i = 0; i < n; i++) {
+      const x = q(ox + leftStart + (n <= 1 ? 0 : (i / (n - 1)) * totalW), step);
+      const halfH = Math.max(Math.round(minH / 2), q((minH + values[i] * (maxH - minH)) / 2, step));
+      pts.push([x, halfH]);
+    }
+    if (pts.length >= 2) {
+      const upper = pts.map(([x, hh]) => `l ${x} ${q(oy - hh, step)}`);
+      const lower = pts.slice().reverse().map(([x, hh]) => `l ${x} ${q(oy + hh, step)}`);
+      primaryParts.push([`m ${pts[0][0]} ${q(oy - pts[0][1], step)}`, ...upper.slice(1), ...lower].join(' '));
+      if (config.useSecondaryColor) {
+        const stroke = 2;
+        const topRibbon = [
+          `m ${pts[0][0]} ${q(oy - pts[0][1] - stroke, step)}`,
+          ...pts.slice(1).map(([x, hh]) => `l ${x} ${q(oy - hh - stroke, step)}`),
+          ...pts.slice().reverse().map(([x, hh]) => `l ${x} ${q(oy - hh + stroke, step)}`),
+        ].join(' ');
+        const botRibbon = [
+          `m ${pts[0][0]} ${q(oy + pts[0][1] - stroke, step)}`,
+          ...pts.slice(1).map(([x, hh]) => `l ${x} ${q(oy + hh - stroke, step)}`),
+          ...pts.slice().reverse().map(([x, hh]) => `l ${x} ${q(oy + hh + stroke, step)}`),
+        ].join(' ');
+        secondaryParts.push(topRibbon, botRibbon);
+      }
+    }
+    if (config.showHorizonLine) {
+      secondaryParts.push(taperedHorizonSubpath(ox, totalW * 0.54, oy, 2, step));
+    }
+  } else if (config.style === 'dot-matrix') {
+    const baseY = oy + maxH / 2;
+    const dotSize = Math.max(4, Math.min(12, bw));
+    const dotGap = Math.max(4, Math.round(dotSize * 0.72));
+    const stride = dotSize + dotGap;
+    const halfD = Math.max(2, Math.round(dotSize / 2));
+    for (let i = 0; i < n; i++) {
+      const h = Math.max(minH, minH + values[i] * (maxH - minH));
+      const count = Math.max(1, Math.floor(h / stride));
+      const cx = q(ox + leftStart + i * (bw + gap) + bw / 2, step);
+      for (let s = 0; s < count; s++) {
+        const cy = q(baseY - s * stride - halfD, step);
+        const target = s === count - 1 && config.useSecondaryColor ? secondaryParts : primaryParts;
+        target.push(rectSubpath(cx - halfD, cy - halfD, halfD * 2, halfD * 2, halfD));
+      }
+      if (config.useSecondaryColor) {
+        const peakCount = Math.max(count, Math.floor((peaks[i] * maxH) / stride));
+        const pCy = q(baseY - peakCount * stride - halfD, step);
+        const pR = Math.max(2, Math.round(dotSize * 0.42));
+        secondaryParts.push(rectSubpath(cx - pR, pCy - pR, pR * 2, pR * 2, pR));
+      }
+    }
+  } else if (config.style === 'pulse-ring') {
+    const avg = values.reduce((acc, v) => acc + v, 0) / Math.max(1, n);
+    const baseR = Math.max(36, config.radialInnerRadius);
+    const ringR = baseR + avg * maxH * 0.22;
+    const ringThick = Math.max(2, Math.min(8, Math.round(bw * 0.55)));
+    const ringSegs = 40;
+    for (let s = 0; s < ringSegs; s++) {
+      const a1 = (s / ringSegs) * Math.PI * 2;
+      const a2 = ((s + 1) / ringSegs) * Math.PI * 2;
+      const rIn = ringR - ringThick / 2;
+      const rOut = ringR + ringThick / 2;
+      primaryParts.push(
+        `m ${q(ox + Math.cos(a1) * rIn, step)} ${q(oy + Math.sin(a1) * rIn, step)} l ${q(ox + Math.cos(a1) * rOut, step)} ${q(oy + Math.sin(a1) * rOut, step)} ${q(ox + Math.cos(a2) * rOut, step)} ${q(oy + Math.sin(a2) * rOut, step)} ${q(ox + Math.cos(a2) * rIn, step)} ${q(oy + Math.sin(a2) * rIn, step)}`,
+      );
+    }
+    const halfW = Math.max(1.2, bw * 0.34);
+    for (let i = 0; i < n; i++) {
+      const angle = (i / n) * Math.PI * 2 - Math.PI / 2;
+      const cos = Math.cos(angle);
+      const sin = Math.sin(angle);
+      const px = -sin * halfW;
+      const py = cos * halfW;
+      const inner = ringR + 5;
+      const outer = inner + Math.max(4, values[i] * maxH * 0.52);
+      const target = config.useSecondaryColor && i % 2 === 1 ? secondaryParts : primaryParts;
+      target.push(
+        `m ${q(ox + cos * inner + px, step)} ${q(oy + sin * inner + py, step)} l ${q(ox + cos * outer + px, step)} ${q(oy + sin * outer + py, step)} ${q(ox + cos * outer - px, step)} ${q(oy + sin * outer - py, step)} ${q(ox + cos * inner - px, step)} ${q(oy + sin * inner - py, step)}`,
+      );
+      if (i % 2 === 0) {
+        const inward = Math.max(10, ringR - 6 - values[i] * maxH * 0.18);
+        const rEdge = ringR - 4;
+        const ipx = px * 0.7;
+        const ipy = py * 0.7;
+        target.push(
+          `m ${q(ox + cos * inward + ipx, step)} ${q(oy + sin * inward + ipy, step)} l ${q(ox + cos * rEdge + ipx, step)} ${q(oy + sin * rEdge + ipy, step)} ${q(ox + cos * rEdge - ipx, step)} ${q(oy + sin * rEdge - ipy, step)} ${q(ox + cos * inward - ipx, step)} ${q(oy + sin * inward - ipy, step)}`,
+        );
+      }
+    }
   }
 
   return {

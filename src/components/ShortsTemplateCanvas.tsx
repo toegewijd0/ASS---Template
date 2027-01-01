@@ -23,6 +23,9 @@ import {
 } from '../utils/assSubtitlePreview';
 import { isVhsRendererKind, type VideoStyleBlueprint } from '../types/videoStyle';
 import { renderVhs2BlueprintScene, renderVhsBlueprintScene } from '../utils/vhsSceneRenderer';
+import { renderBlueprintScene } from '../utils/blueprintStyleRenderer';
+import { renderTafsirCinemaScene } from '../utils/tafsirCinemaRenderer';
+import type { EnginePyPlan } from '../types/enginePy';
 import type { ChannelAssPreset } from '../utils/channelAss';
 
 export interface MediaSourceHandle {
@@ -65,6 +68,7 @@ interface ShortsTemplateCanvasProps {
   mergedAssText?: string | null;
   channelPreset?: ChannelAssPreset | null;
   subtitleFontRevision?: number;
+  enginePyPlan?: EnginePyPlan | null;
   onMediaMeta?: (slot: 'bg' | 'main', meta: MediaDimensions) => void;
   onMediaError?: (slot: 'bg' | 'main', error: string) => void;
 }
@@ -884,6 +888,7 @@ export const ShortsTemplateCanvas = forwardRef<ShortsTemplateCanvasHandle, Short
       mergedAssText,
       channelPreset = null,
       subtitleFontRevision,
+      enginePyPlan = null,
       onMediaMeta,
       onMediaError,
     },
@@ -1226,6 +1231,39 @@ export const ShortsTemplateCanvas = forwardRef<ShortsTemplateCanvasHandle, Short
             previewMergedAss,
             mergedDoc: parsedMergedDoc,
           });
+        } else if (videoStyle && videoStyle.rendererKind === 'tafsir-cinema') {
+          renderTafsirCinemaScene({
+            ctx,
+            tpl: template,
+            blueprint: videoStyle,
+            eqConfig,
+            frame,
+            mainEl: mainElRef.current,
+            faceTrack,
+            currentTime,
+            effectiveDuration,
+            mode: 'preview',
+            subtitleDoc: parsedSubDoc,
+            previewMergedAss,
+            mergedDoc: parsedMergedDoc,
+            enginePyPlan,
+          });
+        } else if (videoStyle && videoStyle.rendererKind === 'blueprint') {
+          renderBlueprintScene({
+            ctx,
+            tpl: template,
+            blueprint: videoStyle,
+            eqConfig,
+            frame,
+            mainEl: mainElRef.current,
+            faceTrack,
+            currentTime,
+            effectiveDuration,
+            mode: 'preview',
+            subtitleDoc: parsedSubDoc,
+            previewMergedAss,
+            mergedDoc: parsedMergedDoc,
+          });
         } else {
           renderShortsScene(
             ctx,
@@ -1266,6 +1304,7 @@ export const ShortsTemplateCanvas = forwardRef<ShortsTemplateCanvasHandle, Short
       parsedMergedDoc,
       channelPreset,
       subtitleFontRevision,
+      enginePyPlan,
     ]);
 
     const renderOffscreen = (mode: 'preview' | 'overlay'): HTMLCanvasElement | null => {
@@ -1303,6 +1342,39 @@ export const ShortsTemplateCanvas = forwardRef<ShortsTemplateCanvasHandle, Short
           effectiveDuration,
           mode,
           subtitleDoc: mode === 'preview' ? parsedSubDoc : null,
+        });
+      } else if (videoStyle && videoStyle.rendererKind === 'tafsir-cinema') {
+        renderTafsirCinemaScene({
+          ctx,
+          tpl: template,
+          blueprint: videoStyle,
+          eqConfig,
+          frame,
+          mainEl: mainElRef.current,
+          faceTrack,
+          currentTime,
+          effectiveDuration,
+          mode,
+          subtitleDoc: mode === 'preview' ? parsedSubDoc : null,
+          previewMergedAss,
+          mergedDoc: mode === 'preview' ? parsedMergedDoc : null,
+          enginePyPlan,
+        });
+      } else if (videoStyle && videoStyle.rendererKind === 'blueprint') {
+        renderBlueprintScene({
+          ctx,
+          tpl: template,
+          blueprint: videoStyle,
+          eqConfig,
+          frame,
+          mainEl: mainElRef.current,
+          faceTrack,
+          currentTime,
+          effectiveDuration,
+          mode,
+          subtitleDoc: mode === 'preview' ? parsedSubDoc : null,
+          previewMergedAss,
+          mergedDoc: mode === 'preview' ? parsedMergedDoc : null,
         });
       } else {
         renderShortsScene(

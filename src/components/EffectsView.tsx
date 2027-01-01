@@ -1,5 +1,6 @@
-import { useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AudioLines,
   Check,
   Copy,
   ExternalLink,
@@ -8,11 +9,15 @@ import {
   Film,
   Layers,
   Loader2,
+  Play,
   Plus,
   Sparkles,
   Trash2,
   Wand2,
 } from 'lucide-react';
+import type { EqualizerConfig, SpectrumFrame, ThemePreset } from '../types/equalizer';
+import { THEME_PRESETS } from '../types/equalizer';
+import { drawEqualizerAtOrigin } from '../utils/eqDraw';
 import type { EffectCategory, SavedTransitionPreset } from '../types/transitions';
 import {
   extractGoogleDriveFileId,
@@ -20,11 +25,115 @@ import {
   normalizeTransitionTag,
 } from '../utils/transitionsBank';
 
+type EffectsSubTab = EffectCategory | 'equalizer';
+
 interface EffectsViewProps {
   effects: SavedTransitionPreset[];
   onAddEffect: (preset: SavedTransitionPreset) => void;
   onUpdateEffect: (id: string, patch: Partial<SavedTransitionPreset>) => void;
   onDeleteEffect: (id: string) => void;
+  eqConfig: EqualizerConfig;
+  onSelectEqTheme: (theme: ThemePreset) => void;
+  onOpenPreview?: () => void;
+}
+
+function buildPreviewFrame(bandCount: number, seed: number): SpectrumFrame {
+  const n = Math.max(8, bandCount);
+  const values: number[] = [];
+  const peaks: number[] = [];
+  for (let i = 0; i < n; i++) {
+    const t = i / Math.max(1, n - 1);
+    const bell = Math.sin(t * Math.PI);
+    const wave =
+      0.52 * Math.abs(Math.sin(t * 7.2 + seed * 1.1)) +
+      0.32 * Math.abs(Math.cos(t * 13.7 + seed * 2.3)) +
+      0.16;
+    const val = Math.max(0.08, Math.min(0.96, wave * (0.45 + 0.65 * bell)));
+    values.push(val);
+    peaks.push(Math.min(1, val + 0.14 + 0.08 * Math.abs(Math.sin(i * 1.7 + seed))));
+  }
+  return { time: 0, values, peaks };
+}
+
+function EqPresetPreviewCanvas({
+  preset,
+  baseConfig,
+  seed,
+}: {
+  preset: ThemePreset;
+  baseConfig: EqualizerConfig;
+  seed: number;
+}) {
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+
+    const w = 440;
+    const h = 152;
+    const dpr = Math.min(2, window.devicePixelRatio || 1);
+    canvas.width = w * dpr;
+    canvas.height = h * dpr;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+    // Dark matte stage background with subtle vignette
+    const bg = ctx.createLinearGradient(0, 0, 0, h);
+    bg.addColorStop(0, '#0D1014');
+    bg.addColorStop(0.55, '#12161C');
+    bg.addColorStop(1, '#0B0D11');
+    ctx.fillStyle = bg;
+    ctx.fillRect(0, 0, w, h);
+
+    // Subtle hairline horizon guide
+    ctx.strokeStyle = 'rgba(255,255,255,0.04)';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(16, h / 2);
+    ctx.lineTo(w - 16, h / 2);
+    ctx.stroke();
+
+    const merged: EqualizerConfig = { ...baseConfig, ...preset.patch };
+    const isCircular =
+      merged.style === 'radial' || merged.style === 'pulse-ring' || merged.style === 'arc';
+    const previewBands = isCircular ? Math.min(36, merged.bandCount) : Math.min(44, merged.bandCount);
+    const frame = buildPreviewFrame(previewBands, seed);
+    const totalW =
+      previewBands * Math.max(2, merged.barWidth) +
+      Math.max(0, previewBands - 1) * Math.max(0, merged.barGap);
+
+    let scale = 0.5;
+    let cy = h / 2;
+    if (merged.style === 'radial' || merged.style === 'pulse-ring') {
+      const approxDiam = (Math.max(36, merged.radialInnerRadius) + merged.maxHeight * 0.65) * 2;
+      scale = Math.min(1, (h - 24) / Math.max(120, approxDiam));
+      cy = h / 2;
+    } else if (merged.style === 'arc') {
+      scale = Math.min(0.62, (w - 60) / Math.max(280, merged.radialInnerRadius * 1.9));
+      cy = h * 0.66;
+    } else {
+      const widthScale = (w - 48) / Math.max(160, totalW);
+      const heightScale = (h - 46) / Math.max(60, merged.maxHeight);
+      scale = Math.min(1.05, Math.min(widthScale, heightScale));
+      cy = merged.style === 'horizon' ? h * 0.72 : h * 0.52;
+    }
+
+    ctx.save();
+    ctx.translate(w / 2, cy);
+    ctx.scale(scale, scale);
+    drawEqualizerAtOrigin(ctx, merged, frame);
+    ctx.restore();
+  }, [preset, baseConfig, seed]);
+
+  return (
+    <canvas
+      ref={canvasRef}
+      className="h-[116px] w-full block bg-[#0D1014]"
+      aria-label={`${preset.name} equalizer preview`}
+    />
+  );
 }
 
 export function EffectsView({
@@ -32,8 +141,12 @@ export function EffectsView({
   onAddEffect,
   onUpdateEffect,
   onDeleteEffect,
+  eqConfig,
+  onSelectEqTheme,
+  onOpenPreview,
 }: EffectsViewProps) {
-  const [subTab, setSubTab] = useState<EffectCategory>('transition');
+  const [subTab, setSubTab] = useState<EffectsSubTab>('transition');
+  const [eqCategory, setEqCategory] = useState<string>('All');
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [showAddForm, setShowAddForm] = useState(false);
   const [revealedAiIds, setRevealedAiIds] = useState<Record<string, boolean>>({});
@@ -55,6 +168,18 @@ export function EffectsView({
   const transitions = effects.filter((e) => (e.effectKind ?? 'transition') === 'transition');
   const overlays = effects.filter((e) => e.effectKind === 'overlay');
   const activeList = subTab === 'transition' ? transitions : overlays;
+
+  const eqCategories = useMemo(
+    () => ['All', ...Array.from(new Set(THEME_PRESETS.map((t) => t.category)))],
+    [],
+  );
+  const filteredEqPresets = useMemo(
+    () =>
+      eqCategory === 'All'
+        ? THEME_PRESETS
+        : THEME_PRESETS.filter((t) => t.category === eqCategory),
+    [eqCategory],
+  );
 
   const handleCopyTag = async (preset: SavedTransitionPreset) => {
     try {
@@ -105,6 +230,7 @@ export function EffectsView({
     e.preventDefault();
     const cleanName = name.trim();
     const cleanTag = normalizeTransitionTag(tag);
+    if (subTab === 'equalizer') return;
     if (!cleanName) {
       setFormError(`Enter ${subTab === 'overlay' ? 'an overlay' : 'a transition'} name.`);
       return;
@@ -182,39 +308,41 @@ export function EffectsView({
               Effects Library
             </h1>
             <span className="rounded bg-[#1F242C] px-2 py-0.5 font-mono text-[11px] text-[#9AA2AE]">
-              {effects.length} total
+              {effects.length + THEME_PRESETS.length} total
             </span>
           </div>
           <p className="max-w-2xl text-sm text-[#8B939E]">
-            Universal bank of <strong className="text-[#CBD2DC]">Transitions</strong> and{' '}
-            <strong className="text-[#CBD2DC]">Overlays</strong> stored in{' '}
-            <span className="font-mono text-[#CBD2DC]">styles/transitions.json</span>. Each item has a hidden
-            AI spec generated for Gemini so it knows exactly where and how to use it.
+            Universal bank of <strong className="text-[#CBD2DC]">Transitions</strong>,{' '}
+            <strong className="text-[#CBD2DC]">Overlays</strong>, and{' '}
+            <strong className="text-[#CBD2DC]">Equalizers</strong>. Pick an active equalizer preset
+            here with live canvas previews, or manage reusable transition specs for Gemini.
           </p>
         </div>
 
-        <button
-          type="button"
-          data-testid="effects-new-btn"
-          onClick={() => setShowAddForm((v) => !v)}
-          className="inline-flex h-9 items-center gap-1.5 rounded-md bg-[#E86A33] px-3.5 text-xs font-semibold text-[#111315] transition-colors hover:bg-[#F07A46]"
-        >
-          <Plus className="h-4 w-4" aria-hidden="true" />
-          <span>
-            {showAddForm
-              ? 'Close form'
-              : subTab === 'overlay'
-                ? 'Save New Overlay'
-                : 'Save New Transition'}
-          </span>
-        </button>
+        {subTab !== 'equalizer' && (
+          <button
+            type="button"
+            data-testid="effects-new-btn"
+            onClick={() => setShowAddForm((v) => !v)}
+            className="inline-flex h-9 items-center gap-1.5 rounded-md bg-[#E86A33] px-3.5 text-xs font-semibold text-[#111315] transition-colors hover:bg-[#F07A46]"
+          >
+            <Plus className="h-4 w-4" aria-hidden="true" />
+            <span>
+              {showAddForm
+                ? 'Close form'
+                : subTab === 'overlay'
+                  ? 'Save New Overlay'
+                  : 'Save New Transition'}
+            </span>
+          </button>
+        )}
       </div>
 
       {/* Effects sub-tabs */}
       <div
         role="tablist"
         aria-label="Effects categories"
-        className="mt-5 flex items-center gap-2 border-b border-[#262A30]"
+        className="mt-5 flex items-center gap-2 border-b border-[#262A30] overflow-x-auto"
       >
         <button
           type="button"
@@ -224,7 +352,7 @@ export function EffectsView({
             setSubTab('transition');
             setShowAddForm(false);
           }}
-          className={`relative flex items-center gap-2 px-4 py-2.5 text-sm font-medium transition-colors ${
+          className={`relative flex shrink-0 items-center gap-2 px-4 py-2.5 text-sm font-medium transition-colors ${
             subTab === 'transition' ? 'text-[#E6E9ED]' : 'text-[#8B939E] hover:text-[#CBD2DC]'
           }`}
         >
@@ -244,7 +372,7 @@ export function EffectsView({
             setSubTab('overlay');
             setShowAddForm(false);
           }}
-          className={`relative flex items-center gap-2 px-4 py-2.5 text-sm font-medium transition-colors ${
+          className={`relative flex shrink-0 items-center gap-2 px-4 py-2.5 text-sm font-medium transition-colors ${
             subTab === 'overlay' ? 'text-[#E6E9ED]' : 'text-[#8B939E] hover:text-[#CBD2DC]'
           }`}
         >
@@ -253,6 +381,27 @@ export function EffectsView({
           <span className="font-mono text-[11px] text-[#8B939E]">{overlays.length}</span>
           {subTab === 'overlay' && (
             <span className="absolute inset-x-0 bottom-0 h-[2px] bg-[#7CC4FA]" aria-hidden="true" />
+          )}
+        </button>
+
+        <button
+          type="button"
+          role="tab"
+          data-testid="effects-equalizers-tab"
+          aria-selected={subTab === 'equalizer'}
+          onClick={() => {
+            setSubTab('equalizer');
+            setShowAddForm(false);
+          }}
+          className={`relative flex shrink-0 items-center gap-2 px-4 py-2.5 text-sm font-medium transition-colors ${
+            subTab === 'equalizer' ? 'text-[#E6E9ED]' : 'text-[#8B939E] hover:text-[#CBD2DC]'
+          }`}
+        >
+          <AudioLines className="h-3.5 w-3.5 text-[#2DD4BF]" aria-hidden="true" />
+          <span>Equalizers</span>
+          <span className="font-mono text-[11px] text-[#8B939E]">{THEME_PRESETS.length}</span>
+          {subTab === 'equalizer' && (
+            <span className="absolute inset-x-0 bottom-0 h-[2px] bg-[#2DD4BF]" aria-hidden="true" />
           )}
         </button>
       </div>
@@ -382,8 +531,132 @@ export function EffectsView({
         </form>
       )}
 
-      {/* Gallery Grid */}
-      {activeList.length === 0 ? (
+      {/* Equalizers Gallery */}
+      {subTab === 'equalizer' ? (
+        <div className="mt-5 space-y-5" data-testid="effects-equalizers-panel">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex flex-wrap items-center gap-1.5">
+              {eqCategories.map((cat) => {
+                const isSelected = eqCategory === cat;
+                return (
+                  <button
+                    key={cat}
+                    type="button"
+                    onClick={() => setEqCategory(cat)}
+                    className={`rounded-md border px-2.5 py-1 text-xs font-medium transition-colors ${
+                      isSelected
+                        ? 'border-[#2DD4BF]/70 bg-[#2DD4BF]/15 text-[#99F6E4]'
+                        : 'border-[#2A2F38] bg-[#15181E] text-[#8B939E] hover:text-[#E6E9ED]'
+                    }`}
+                  >
+                    {cat}
+                  </button>
+                );
+              })}
+            </div>
+            <div className="text-xs text-[#8B939E]">
+              Active:{' '}
+              <span className="font-medium text-[#E6E9ED]">
+                {THEME_PRESETS.find((t) => t.id === eqConfig.activeThemeId)?.name ?? eqConfig.style}
+              </span>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
+            {filteredEqPresets.map((preset, idx) => {
+              const isActive = eqConfig.activeThemeId === preset.id;
+              return (
+                <article
+                  key={preset.id}
+                  data-testid={`eq-preset-card-${preset.id}`}
+                  className={`flex flex-col overflow-hidden rounded-lg border transition-colors ${
+                    isActive
+                      ? 'border-[#2DD4BF]/80 bg-[#141D1D]'
+                      : 'border-[#2A2F38] bg-[#15181E] hover:border-[#3A414E]'
+                  }`}
+                >
+                  <div className="relative border-b border-[#232830]">
+                    <EqPresetPreviewCanvas
+                      preset={preset}
+                      baseConfig={eqConfig}
+                      seed={idx + 1}
+                    />
+                    <div className="absolute left-2.5 top-2.5 flex items-center gap-1.5">
+                      <span className="rounded bg-[#111315]/85 px-1.5 py-0.5 font-mono text-[10px] text-[#CBD2DC]">
+                        {preset.patch.style}
+                      </span>
+                      <span className="rounded bg-[#111315]/85 px-1.5 py-0.5 text-[10px] text-[#8B939E]">
+                        {preset.category}
+                      </span>
+                    </div>
+                    {isActive && (
+                      <span className="absolute right-2.5 top-2.5 inline-flex items-center gap-1 rounded bg-[#2DD4BF] px-1.5 py-0.5 text-[10px] font-semibold text-[#0B1212]">
+                        <Check className="h-3 w-3" aria-hidden="true" />
+                        Active
+                      </span>
+                    )}
+                  </div>
+
+                  <div className="flex flex-1 flex-col gap-2.5 p-3.5">
+                    <div className="flex items-start justify-between gap-2">
+                      <div>
+                        <h2 className="text-sm font-semibold text-[#E6E9ED]">{preset.name}</h2>
+                        <p className="mt-0.5 text-xs leading-relaxed text-[#8B939E]">
+                          {preset.description}
+                        </p>
+                      </div>
+                      <div className="flex shrink-0 items-center gap-1 pt-0.5" aria-hidden="true">
+                        <span
+                          className="h-3.5 w-3.5 rounded-full border border-white/20"
+                          style={{ backgroundColor: preset.swatchPrimary }}
+                        />
+                        <span
+                          className="h-3.5 w-3.5 rounded-full border border-white/20"
+                          style={{ backgroundColor: preset.swatchSecondary }}
+                        />
+                      </div>
+                    </div>
+
+                    <div className="mt-auto flex items-center gap-2 pt-2 border-t border-[#222730]">
+                      <button
+                        type="button"
+                        onClick={() => onSelectEqTheme(preset)}
+                        className={`inline-flex h-8 flex-1 items-center justify-center gap-1.5 rounded-md text-xs font-medium transition-colors ${
+                          isActive
+                            ? 'bg-[#2DD4BF]/20 text-[#99F6E4] border border-[#2DD4BF]/50'
+                            : 'bg-[#E86A33] text-[#111315] hover:bg-[#F07A46]'
+                        }`}
+                      >
+                        {isActive ? (
+                          <>
+                            <Check className="h-3.5 w-3.5" aria-hidden="true" />
+                            <span>Selected</span>
+                          </>
+                        ) : (
+                          <span>Use Equalizer</span>
+                        )}
+                      </button>
+                      {onOpenPreview && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            onSelectEqTheme(preset);
+                            onOpenPreview();
+                          }}
+                          className="inline-flex h-8 items-center gap-1 rounded-md border border-[#323842] bg-[#111315] px-2.5 text-xs font-medium text-[#CBD2DC] hover:border-[#2DD4BF]/60 hover:text-[#E6E9ED]"
+                        >
+                          <Play className="h-3 w-3" aria-hidden="true" />
+                          <span>Preview</span>
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                </article>
+              );
+            })}
+          </div>
+        </div>
+      ) : activeList.length === 0 ? (
         <div className="mt-6 rounded-lg border border-dashed border-[#323842] bg-[#14171D] p-10 text-center space-y-2">
           <Film className="mx-auto h-7 w-7 text-[#6E7785]" aria-hidden="true" />
           <div className="text-sm font-medium text-[#CBD2DC]">No overlays saved yet</div>

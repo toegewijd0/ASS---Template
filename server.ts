@@ -16,6 +16,28 @@ import { normalizeAiEditorSuggestions } from './src/utils/aiEditorMemory.ts';
 import { normalizeMusicDynamicsPlan } from './src/utils/musicDynamics.ts';
 import { mergeTransitionsBanks } from './src/utils/transitionsBank.ts';
 import {
+  compileCompactCatalogPrompt,
+  estimateTokens,
+  validateAiCardsBatch,
+  validateAndNormalizeEdl,
+} from './src/utils/aiCatalog.ts';
+import {
+  applyGenreFeedbackPatch,
+  compileCompactGenreRulesPrompt,
+  sanitizeGenreRulesFile,
+  validateGenreProfile,
+} from './src/utils/genreRules.ts';
+import type { GenreFeedbackPatch, GenreRulesFile } from './src/types/genreRules.ts';
+import {
+  AI_CARD_KINDS,
+  AI_CARD_LAYERS,
+  AI_CARD_MOODS,
+  AI_CARD_ROLES,
+  type AiCatalogCard,
+  type AiCatalogFile,
+  type DirectorStep1Selection,
+} from './src/types/aiCatalog.ts';
+import {
   DEFAULT_RAW_DRIVE_PATH,
   streamRemoteUrlToDrive,
 } from './src/server/driveStreamTransfer.ts';
@@ -33,6 +55,18 @@ import {
   slugifyStyleId,
   type SubtitleStyleTemplate,
 } from './src/utils/subtitles.ts';
+import {
+  annotateEnginePyCues,
+  buildEnginePyDirectorPrompt,
+  buildSpeakerTimelineFromFaceTrack,
+  extractEnginePyJsonBlock,
+  formatEnginePySummary,
+  parseSrtForEnginePy,
+  parseWordTimestampsJson,
+  solveAndSnapEnginePyPlan,
+  type EnginePyMediaMeta,
+  type EnginePySilenceInterval,
+} from './src/utils/enginePyRunner.ts';
 
 // Shared server-side Gemini client (never exposed to browser)
 const geminiAi = new GoogleGenAI({
@@ -67,6 +101,7 @@ const PROJECTS_DIR = path.resolve(process.cwd(), 'temp_projects');
 const STYLE_CACHE_DIR = path.resolve(process.cwd(), 'style_cache');
 const BG_CACHE_DIR = path.resolve(process.cwd(), 'bg_cache');
 const OUTPUT_DIR = path.resolve(process.cwd(), 'output');
+const ENGINEPY_PLANS_DIR = path.resolve(OUTPUT_DIR, 'enginepy_plans');
 const ALLOWED_FONT_EXTS = new Set(['.ttf', '.otf', '.ttc', '.woff', '.woff2']);
 
 fs.mkdirSync(WORK_DIR, { recursive: true });
@@ -78,6 +113,7 @@ fs.mkdirSync(PROJECTS_DIR, { recursive: true });
 fs.mkdirSync(STYLE_CACHE_DIR, { recursive: true });
 fs.mkdirSync(BG_CACHE_DIR, { recursive: true });
 fs.mkdirSync(OUTPUT_DIR, { recursive: true });
+fs.mkdirSync(ENGINEPY_PLANS_DIR, { recursive: true });
 
 /** Resolves a safe directory inside ./temp_projects/ for a given project id (supports folder names). */
 function resolveProjectDir(rawId: unknown): string | null {
@@ -796,6 +832,9 @@ async function startServer() {
       req.path === '/api/effects/describe' ||
       req.path === '/api/ai-editor-memory' ||
       req.path === '/api/ai/editor-suggest' ||
+      req.path === '/api/ai/director-plan' ||
+      req.path === '/api/ai/director-prompt' ||
+      req.path === '/api/ai/director-import-edl' ||
       req.path === '/api/surgery/stream-to-drive' ||
       req.path === '/api/surgery/extract-audio-copy' ||
       req.path === '/api/surgery/transcribe' ||
@@ -805,6 +844,7 @@ async function startServer() {
       req.path === '/api/surgery/comprehend' ||
       req.path === '/api/surgery/feedback' ||
       req.path === '/api/surgery/resynthesize' ||
+      req.path === '/api/enginepy/run' ||
       req.path === '/api/run-render-bat'
     ) {
       return next();
@@ -2880,7 +2920,7 @@ async function startServer() {
       }
       const entries = await fsp.readdir(dir, { withFileTypes: true });
       const jsonNames = entries
-        .filter((e) => e.isFile() && /\.json$/i.test(e.name))
+        .filter((e) => e.isFile() && /\.json$/i.test(e.name) && !/^enginepy/i.test(e.name))
         .map((e) => e.name)
         .sort((a, b) => a.localeCompare(b));
       if (jsonNames.length === 0) {
@@ -5799,9 +5839,41 @@ async function startServer() {
     return { text, cueCount: sourceLines.length, sampledCount: picked.length };
   }
 
+  const ALLOWED_EDITOR_MODELS = new Set([
+    'gemini-helium',
+    'gemini-3.5-flash-lite',
+    'gemini-4-hydrogen',
+  ]);
+  const resolveEditorModel = (raw: unknown): string => {
+    const m = typeof raw === 'string' ? raw.trim() : '';
+    return ALLOWED_EDITOR_MODELS.has(m) ? m : 'gemini-helium';
+  };
+  const buildThinkingConfig = (model: string, level: 'minimal' | 'low'): { thinking_level: 'minimal' | 'low' } | undefined => {
+    if (model === 'gemini-3.5-flash-lite') return undefined;
+    if (model === 'gemini-4-hydrogen') return { thinking_level: 'low' };
+    return { thinking_level: level };
+  };
+  const withCallTimeout = async <T>(promise: Promise<T>, ms: number, label: string): Promise<T> => {
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      return await Promise.race([
+        promise,
+        new Promise<T>((_, reject) => {
+          timer = setTimeout(() => {
+            const err = new Error(`${label} timed out after ${Math.round(ms / 1000)}s (possible API rate-limit backoff). Try Flash Lite or External AI Mode.`);
+            (err as { status?: number }).status = 504;
+            reject(err);
+          }, ms);
+        }),
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  };
+
   app.post('/api/ai/editor-suggest', express.json({ limit: '10mb' }), async (req, res) => {
     const analysisMode: 'text' | 'vision' = req.body?.analysisMode === 'vision' ? 'vision' : 'text';
-    const targetModel = analysisMode === 'text' ? 'gemini-3.5-flash-lite' : 'gemini-helium';
+    const targetModel = resolveEditorModel(req.body?.model);
     try {
       if (!process.env.GEMINI_API_KEY || !process.env.GEMINI_API_KEY.trim()) {
         res.status(503).json({
@@ -5846,6 +5918,8 @@ async function startServer() {
       const transitionsList = Array.isArray(ctx.availableTransitions) ? ctx.availableTransitions : [];
       const availableTags = transitionsList.map((t) => String(t.tag || '')).filter(Boolean);
       const deepLearning = await readDeepLearningFile();
+      const genreRules = await readGenreRulesFile();
+      const compactGenrePrompt = compileCompactGenreRulesPrompt(genreRules, { maxMustsPerSecondary: 4 });
 
       const inputParts: Array<
         | { type: 'text'; text: string }
@@ -5928,6 +6002,7 @@ async function startServer() {
         deepLearning.version > 0
           ? `GLOBAL LEARNING (v${deepLearning.version}): ${deepLearning.summaryPromptBlock.slice(0, 800)}`
           : '',
+        compactGenrePrompt ? `\n${compactGenrePrompt}` : '',
         '',
         `COVERAGE RULE: Spread suggestions across 0s to ${durationSec.toFixed(1)}s (intro, middle, ending). Do NOT cluster only in the opening.`,
         `Return ${maxSuggestions} timestamped edits using exact Effects Library tags and zoom speeds (slow/medium/snappy/instant). Avoid duplicating existing markers. Return ONLY valid JSON matching the schema.`,
@@ -5983,9 +6058,9 @@ async function startServer() {
             required: ['editor_summary', 'suggestions'],
           },
         },
-        generation_config: {
-          thinking_level: analysisMode === 'text' ? 'minimal' : 'low',
-        },
+        ...(buildThinkingConfig(targetModel, analysisMode === 'text' ? 'minimal' : 'low')
+          ? { generation_config: buildThinkingConfig(targetModel, analysisMode === 'text' ? 'minimal' : 'low') }
+          : {}),
         store: false,
       });
 
@@ -6020,6 +6095,913 @@ async function startServer() {
             analysisMode === 'vision'
               ? 'Gemini quota limit reached for Vision mode (gemini-helium + image). Switch to Text-only (Low Quota) mode, or wait a moment / upgrade your key in Settings > Secrets.'
               : 'Gemini quota limit reached for Text-only mode. Wait a minute for the per-minute limit to reset, use Copy Text Data Pack, or select a billing-enabled key in Settings > Secrets.',
+        });
+        return;
+      }
+      res.status(502).json({ error: msg });
+    }
+  });
+
+  const AI_LIBRARY_DIR = path.resolve(process.cwd(), 'ai_library');
+  const AI_INDEX_PATH = path.join(AI_LIBRARY_DIR, 'ai_index.json');
+  const AI_GENRE_RULES_PATH = path.join(AI_LIBRARY_DIR, 'genre_rules.json');
+  const AI_TEMPLATES_DIR = path.join(AI_LIBRARY_DIR, 'templates');
+
+  async function readGenreRulesFile(): Promise<GenreRulesFile> {
+    try {
+      const raw = await fsp.readFile(AI_GENRE_RULES_PATH, 'utf8');
+      return sanitizeGenreRulesFile(JSON.parse(raw));
+    } catch {
+      return sanitizeGenreRulesFile(null);
+    }
+  }
+
+  async function writeGenreRulesFile(file: GenreRulesFile): Promise<void> {
+    await fsp.mkdir(AI_LIBRARY_DIR, { recursive: true });
+    const next: GenreRulesFile = {
+      ...file,
+      schema_version: '1.0',
+      updated_at: new Date().toISOString(),
+    };
+    await fsp.writeFile(AI_GENRE_RULES_PATH, `${JSON.stringify(next, null, 2)}\n`, 'utf8');
+  }
+
+  async function readAiCatalogFile(): Promise<AiCatalogFile> {
+    try {
+      const raw = await fsp.readFile(AI_INDEX_PATH, 'utf8');
+      const parsed = JSON.parse(raw) as Partial<AiCatalogFile>;
+      const cards = Array.isArray(parsed.cards) ? parsed.cards : [];
+      return {
+        schema_version: '1.0',
+        updated_at: typeof parsed.updated_at === 'string' ? parsed.updated_at : new Date().toISOString(),
+        note:
+          typeof parsed.note === 'string'
+            ? parsed.note
+            : 'Compact GitHub-synced AI Asset Catalog.',
+        cards,
+      };
+    } catch {
+      return {
+        schema_version: '1.0',
+        updated_at: new Date().toISOString(),
+        note: 'Compact GitHub-synced AI Asset Catalog.',
+        cards: [],
+      };
+    }
+  }
+
+  async function writeAiCatalogFile(catalog: AiCatalogFile): Promise<void> {
+    await fsp.mkdir(AI_LIBRARY_DIR, { recursive: true });
+    const next: AiCatalogFile = {
+      ...catalog,
+      schema_version: '1.0',
+      updated_at: new Date().toISOString(),
+    };
+    await fsp.writeFile(AI_INDEX_PATH, `${JSON.stringify(next, null, 2)}\n`, 'utf8');
+  }
+
+  app.get('/api/ai-library/genre-rules', async (_req, res) => {
+    try {
+      const genreRules = await readGenreRulesFile();
+      const compactPrompt = compileCompactGenreRulesPrompt(genreRules);
+      res.json({
+        ok: true,
+        genreRules,
+        compactEstTokens: estimateTokens(compactPrompt),
+        rootPath: 'ai_library/genre_rules.json',
+      });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to load genre rules.' });
+    }
+  });
+
+  app.post('/api/ai-library/genre-rules', express.json({ limit: '2mb' }), async (req, res) => {
+    try {
+      const store = await readGenreRulesFile();
+      if (req.body?.patch && typeof req.body.patch === 'object') {
+        const patchRes = applyGenreFeedbackPatch(store, req.body.patch as GenreFeedbackPatch);
+        if (!patchRes.ok) {
+          res.status(400).json({ ok: false, error: patchRes.error });
+          return;
+        }
+        await writeGenreRulesFile(patchRes.file);
+        res.json({ ok: true, genre: patchRes.updated, genreRules: patchRes.file });
+        return;
+      }
+      const validated = validateGenreProfile(req.body?.profile ?? req.body);
+      if (!validated.ok) {
+        res.status(400).json({ ok: false, error: validated.errors.join(' | '), errors: validated.errors });
+        return;
+      }
+      const idx = store.genres.findIndex((g) => g.id === validated.profile.id);
+      const nextGenres =
+        idx >= 0
+          ? store.genres.map((g, i) => (i === idx ? validated.profile : g))
+          : [...store.genres, validated.profile];
+      const nextStore: GenreRulesFile = {
+        ...store,
+        switching_policy:
+          typeof req.body?.switching_policy === 'string' && req.body.switching_policy.trim()
+            ? req.body.switching_policy.trim().slice(0, 600)
+            : store.switching_policy,
+        genres: nextGenres,
+      };
+      await writeGenreRulesFile(nextStore);
+      res.json({ ok: true, genre: validated.profile, genreRules: nextStore });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to save genre rules.' });
+    }
+  });
+
+  app.post('/api/ai-library/genre-rules/learn', express.json({ limit: '2mb' }), async (req, res) => {
+    try {
+      if (!process.env.GEMINI_API_KEY || !process.env.GEMINI_API_KEY.trim()) {
+        res.status(503).json({ error: 'GEMINI_API_KEY is not configured on the server.' });
+        return;
+      }
+      const feedback = typeof req.body?.feedback === 'string' ? req.body.feedback.trim() : '';
+      const targetGenreId = typeof req.body?.genreId === 'string' ? req.body.genreId.trim() : '';
+      if (!feedback) {
+        res.status(400).json({ error: 'Feedback text is required.' });
+        return;
+      }
+      const store = await readGenreRulesFile();
+      const interaction = await geminiAi.interactions.create({
+        model: 'gemini-helium',
+        system_instruction:
+          'Convert editing feedback into terse, actionable MUST / MUST_NOT rules and switch_signals for the single best-matching genre ID from the provided list. Do NOT invent new genre IDs. Avoid duplicating existing rules. Return ONLY valid JSON.',
+        input: JSON.stringify({
+          feedback,
+          target_genre_hint: targetGenreId || null,
+          genres: store.genres.map((g) => ({
+            id: g.id,
+            name: g.name,
+            default_for: g.default_for,
+            existing_musts: g.musts,
+            existing_must_nots: g.must_nots,
+          })),
+        }),
+        response_format: {
+          type: 'text',
+          mime_type: 'application/json',
+          schema: {
+            type: 'object',
+            properties: {
+              patches: {
+                type: 'array',
+                items: {
+                  type: 'object',
+                  properties: {
+                    genre_id: { type: 'string' },
+                    add_musts: { type: 'array', items: { type: 'string' } },
+                    add_must_nots: { type: 'array', items: { type: 'string' } },
+                    add_switch_signals: { type: 'array', items: { type: 'string' } },
+                  },
+                  required: ['genre_id'],
+                },
+              },
+              rationale: { type: 'string' },
+            },
+            required: ['patches', 'rationale'],
+          },
+        },
+        generation_config: { thinking_level: 'low' },
+        store: false,
+      });
+
+      const parsed = JSON.parse(extractInteractionJsonText(interaction)) as {
+        patches?: GenreFeedbackPatch[];
+        rationale?: string;
+      };
+      let nextStore = store;
+      const updatedIds: string[] = [];
+      for (const p of Array.isArray(parsed.patches) ? parsed.patches.slice(0, 4) : []) {
+        const applied = applyGenreFeedbackPatch(nextStore, p);
+        if (applied.ok) {
+          nextStore = applied.file;
+          updatedIds.push(applied.updated.id);
+        }
+      }
+      if (updatedIds.length > 0) {
+        await writeGenreRulesFile(nextStore);
+      }
+      res.json({
+        ok: true,
+        updatedGenres: updatedIds,
+        rationale: parsed.rationale || '',
+        genreRules: nextStore,
+      });
+    } catch (err) {
+      res.status(502).json({ error: err instanceof Error ? err.message : 'Failed to learn genre rules.' });
+    }
+  });
+
+  app.get('/api/ai-library', async (_req, res) => {
+    try {
+      const catalog = await readAiCatalogFile();
+      const compactPrompt = compileCompactCatalogPrompt(catalog.cards);
+      res.json({
+        ok: true,
+        catalog,
+        compactEstTokens: estimateTokens(compactPrompt),
+        rootPath: 'ai_library/ai_index.json',
+      });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to load AI library.' });
+    }
+  });
+
+  app.get('/api/ai-library/template', async (_req, res) => {
+    try {
+      const [cardSkeleton, edlSkeleton, instructions] = await Promise.all([
+        fsp.readFile(path.join(AI_TEMPLATES_DIR, 'ai_card_skeleton.json'), 'utf8').catch(() => '{}'),
+        fsp.readFile(path.join(AI_TEMPLATES_DIR, 'edl_skeleton.json'), 'utf8').catch(() => '{}'),
+        fsp.readFile(path.join(AI_TEMPLATES_DIR, 'EXTERNAL_AI_INSTRUCTIONS.md'), 'utf8').catch(() => ''),
+      ]);
+      res.json({
+        ok: true,
+        cardSkeleton,
+        edlSkeleton,
+        instructions,
+      });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to read AI templates.' });
+    }
+  });
+
+  app.post('/api/ai-library/cards', async (req, res) => {
+    try {
+      const rawInput = req.body?.rawJson ?? req.body?.cards ?? req.body?.card ?? req.body;
+      const validation = validateAiCardsBatch(rawInput);
+      if (!validation.ok) {
+        res.status(400).json({ ok: false, error: validation.errors.join(' | '), errors: validation.errors });
+        return;
+      }
+      const catalog = await readAiCatalogFile();
+      const byId = new Map<string, AiCatalogCard>();
+      for (const c of catalog.cards) byId.set(c.id, c);
+      for (const c of validation.cards) byId.set(c.id, c);
+      const nextCards = Array.from(byId.values());
+      const nextCatalog: AiCatalogFile = { ...catalog, cards: nextCards };
+      await writeAiCatalogFile(nextCatalog);
+      res.json({
+        ok: true,
+        addedCount: validation.cards.length,
+        cards: validation.cards,
+        totalCards: nextCards.length,
+        compactEstTokens: estimateTokens(compileCompactCatalogPrompt(nextCards)),
+      });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to save AI card(s).' });
+    }
+  });
+
+  app.delete('/api/ai-library/cards/:id', async (req, res) => {
+    try {
+      const id = String(req.params.id || '').trim();
+      if (!/^[a-zA-Z0-9._-]+$/.test(id)) {
+        res.status(400).json({ error: 'Invalid card id.' });
+        return;
+      }
+      const catalog = await readAiCatalogFile();
+      const filtered = catalog.cards.filter((c) => c.id !== id);
+      if (filtered.length === catalog.cards.length) {
+        res.status(404).json({ error: `Card "${id}" not found.` });
+        return;
+      }
+      await writeAiCatalogFile({ ...catalog, cards: filtered });
+      res.json({
+        ok: true,
+        deletedId: id,
+        totalCards: filtered.length,
+        compactEstTokens: estimateTokens(compileCompactCatalogPrompt(filtered)),
+      });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to delete AI card.' });
+    }
+  });
+
+  app.post('/api/ai-library/generate-card', async (req, res) => {
+    try {
+      if (!process.env.GEMINI_API_KEY || !process.env.GEMINI_API_KEY.trim()) {
+        res.status(503).json({
+          error: 'GEMINI_API_KEY is not configured on the server. Set it in Settings > Secrets.',
+        });
+        return;
+      }
+      const rawName = String(req.body?.name || '').trim().slice(0, 80);
+      const rawKind = String(req.body?.kind || 'transition').trim();
+      const rawNotes = String(req.body?.notes || '').trim().slice(0, 1200);
+      const rawId = String(req.body?.id || '').trim().slice(0, 64);
+      const rawTag = String(req.body?.tag || '').trim().slice(0, 40);
+      const rawLocalMedia = String(req.body?.localMedia || '').trim().slice(0, 200);
+      const rawDuration = req.body?.durationSec !== undefined && req.body?.durationSec !== '' ? Number(req.body.durationSec) : undefined;
+      if (!rawName && !rawNotes) {
+        res.status(400).json({ error: 'Provide a name or short description of the theme/asset.' });
+        return;
+      }
+
+      const prompt = [
+        'Generate ONE compact AI Asset Card JSON object for ASS EQ Studio.',
+        `Allowed kind: ${AI_CARD_KINDS.join(', ')}`,
+        `Allowed mood (1-3): ${AI_CARD_MOODS.join(', ')}`,
+        `Allowed role (1-3): ${AI_CARD_ROLES.join(', ')}`,
+        `Allowed layer: ${AI_CARD_LAYERS.join(', ')}`,
+        'energy: integer 1-5.',
+        'when: terse concrete rule (max 18 words). No fluff.',
+        `Input name: ${rawName || '(derive from notes)'}`,
+        `Suggested kind: ${rawKind}`,
+        rawId ? `Preferred id: ${rawId}` : '',
+        rawTag ? `Tag: ${rawTag}` : '',
+        rawDuration !== undefined && Number.isFinite(rawDuration) ? `Duration sec: ${rawDuration}` : '',
+        rawLocalMedia ? `Local media path: ${rawLocalMedia}` : '',
+        rawNotes ? `Details: ${rawNotes}` : '',
+        'Return ONLY valid JSON matching the schema.',
+      ]
+        .filter(Boolean)
+        .join('\n');
+
+      const interaction = await geminiAi.interactions.create({
+        model: 'gemini-3.5-flash-lite',
+        system_instruction: 'Return ONLY a compact valid JSON AI Asset Card using strictly the allowed enums.',
+        input: prompt,
+        response_format: {
+          type: 'text',
+          mime_type: 'application/json',
+          schema: {
+            type: 'object',
+            properties: {
+              id: { type: 'string' },
+              name: { type: 'string' },
+              kind: { type: 'string', enum: [...AI_CARD_KINDS] },
+              tag: { type: 'string' },
+              mood: { type: 'array', items: { type: 'string', enum: [...AI_CARD_MOODS] } },
+              energy: { type: 'integer' },
+              role: { type: 'array', items: { type: 'string', enum: [...AI_CARD_ROLES] } },
+              layer: { type: 'string', enum: [...AI_CARD_LAYERS] },
+              dur_sec: { type: 'number' },
+              when: { type: 'string' },
+              avoid: { type: 'string' },
+              pairs_with: { type: 'array', items: { type: 'string' } },
+              conflicts_with: { type: 'array', items: { type: 'string' } },
+              local_media: { type: 'array', items: { type: 'string' } },
+            },
+            required: ['id', 'name', 'kind', 'mood', 'energy', 'role', 'layer', 'when'],
+          },
+        },
+        generation_config: { thinking_level: 'minimal' },
+        store: false,
+      });
+
+      const validation = validateAiCardsBatch(interaction.output_text ?? '{}');
+      if (!validation.ok) {
+        res.status(422).json({ error: `Generated card failed validation: ${validation.errors.join(' | ')}` });
+        return;
+      }
+      const generatedCard = validation.cards[0];
+      if (rawLocalMedia && (!generatedCard.local_media || generatedCard.local_media.length === 0)) {
+        generatedCard.local_media = [rawLocalMedia];
+      }
+
+      if (req.body?.autoSave !== false) {
+        const catalog = await readAiCatalogFile();
+        const byId = new Map(catalog.cards.map((c) => [c.id, c]));
+        byId.set(generatedCard.id, generatedCard);
+        await writeAiCatalogFile({ ...catalog, cards: Array.from(byId.values()) });
+      }
+
+      res.json({
+        ok: true,
+        card: generatedCard,
+        saved: req.body?.autoSave !== false,
+        estInputTokens: estimateTokens(prompt),
+      });
+    } catch (err) {
+      const status = (err as { status?: number })?.status;
+      const msg = err instanceof Error ? err.message : 'Failed to generate AI card.';
+      if (status === 429 || msg.includes('RESOURCE_EXHAUSTED')) {
+        res.status(429).json({
+          error: 'Gemini quota limit reached while generating AI card. Wait a moment or use Copy Skeleton + Prompt with another AI.',
+        });
+        return;
+      }
+      res.status(502).json({ error: msg });
+    }
+  });
+
+  const buildDirectorMusicContext = (allCards: AiCatalogCard[], bgMusicName: string): string => {
+    const normBg = bgMusicName.toLowerCase().replace(/\.[a-z0-9]+$/i, '').replace(/[^a-z0-9]+/g, ' ').trim();
+    const matchedMusicCard =
+      allCards.find((c) => {
+        if (c.kind !== 'music') return false;
+        const cTitle = (c.music_meta?.title || c.name || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+        const cMedia = (c.local_media || []).join(' ').toLowerCase().replace(/[^a-z0-9]+/g, ' ');
+        return Boolean(normBg && (cTitle === normBg || (normBg.length >= 4 && (cTitle.includes(normBg) || cMedia.includes(normBg)))));
+      }) || allCards.find((c) => c.kind === 'music' && c.music_meta?.sections);
+    return matchedMusicCard?.music_meta
+      ? `Active BG music card: ${matchedMusicCard.name} (${matchedMusicCard.id}) | dur=${matchedMusicCard.dur_sec || '?'}s | bpm=${matchedMusicCard.music_meta.bpm || '?'} | voice_clear=${matchedMusicCard.music_meta.voice_clearance_hz || '?'}Hz | sections=${matchedMusicCard.music_meta.sections || 'none'}`
+      : `Active BG music: ${bgMusicName || 'none'} (no section metadata registered yet)`;
+  };
+
+  // Zero-quota External AI Prompt Builder: outputs the exact data packet + skeleton JSON the Director uses
+  app.post('/api/ai/director-prompt', express.json({ limit: '10mb' }), async (req, res) => {
+    try {
+      const goalPrompt = typeof req.body?.goalPrompt === 'string' ? req.body.goalPrompt.trim() : '';
+      const ctx = (req.body?.context && typeof req.body.context === 'object') ? req.body.context : {};
+      const durationSec = Math.max(1, Number(ctx.durationSec) || 10);
+      const rawSrt = typeof ctx.srtText === 'string' ? ctx.srtText.trim() : '';
+      const faceCutTimes = Array.isArray(ctx.faceCutTimes) ? ctx.faceCutTimes.slice(0, 200) : [];
+      const currentThemeId = typeof ctx.currentThemeId === 'string' ? ctx.currentThemeId.trim() : '';
+      const bgMusicName = typeof ctx.bgMusicName === 'string' ? ctx.bgMusicName.trim() : '';
+      const existingMarkers = Array.isArray(ctx.existingMarkers) ? ctx.existingMarkers.slice(0, 100) : [];
+
+      const [catalog, genreRules, deepLearning, edlSkeletonRaw] = await Promise.all([
+        readAiCatalogFile(),
+        readGenreRulesFile(),
+        readDeepLearningFile(),
+        fsp.readFile(path.join(AI_TEMPLATES_DIR, 'edl_skeleton.json'), 'utf8').catch(() => '{}'),
+      ]);
+
+      const allCards = catalog.cards;
+      const compactAll = compileCompactCatalogPrompt(allCards);
+      const compactGenres = compileCompactGenreRulesPrompt(genreRules, { maxMustsPerSecondary: 6 });
+      const musicContextLine = buildDirectorMusicContext(allCards, bgMusicName);
+      const compactedSrt = compactSrtForAi(rawSrt, 12000);
+      const maxTr = durationSec >= 180 ? '6-10' : durationSec >= 60 ? '4-7' : '2-5';
+      const maxZm = durationSec >= 180 ? '6-10' : durationSec >= 60 ? '4-7' : '2-5';
+      const skeleton = edlSkeletonRaw.trim() || '{}';
+
+      const fullPrompt = [
+        'YOU ARE A SENIOR VIDEO EDITOR (ASS EQ STUDIO — ONE-GO EXTERNAL AI DIRECTOR).',
+        'Analyze the full project data below and return ONLY valid JSON matching the EDL skeleton at the bottom (no prose outside JSON).',
+        '',
+        'PROJECT DATA:',
+        `- Duration: ${durationSec.toFixed(2)}s | Current theme: ${currentThemeId || 'auto'}`,
+        `- ${musicContextLine}`,
+        `- Face-track scene cuts (s): ${faceCutTimes.length ? faceCutTimes.map((t: number) => Number(t).toFixed(1)).join(', ') : 'none'}`,
+        `- Existing markers: ${existingMarkers.length ? existingMarkers.map((m: { tag?: string; timeSec?: number }) => `${m.tag || '#Cut'}@${Number(m.timeSec || 0).toFixed(1)}s`).join(', ') : 'none'}`,
+        `- User goal: ${goalPrompt || 'Direct like a senior human editor: strongest theme (or justified scene switches), speaker-only head-anchored zooms, restrained transitions, and tight dead-pause trims.'}`,
+        '',
+        compactGenres,
+        deepLearning.version > 0
+          ? `\nGLOBAL FEEDBACK MEMORY (v${deepLearning.version}):\n${deepLearning.summaryPromptBlock}`
+          : '',
+        '',
+        'EDITING RULES:',
+        '- Choose ONE dominant_genre matching the overall video, AND freely borrow rules from secondary genres for tone-shift moments (e.g., comedy_standup for a joke inside serious_documentary, religious_lecture for a quote, storytelling_narrative for an anecdote). Tag each range in theme_scenes[].genre and note [GENRE:id] in reason.',
+        '- Spread edits across 0s to ' + durationSec.toFixed(1) + 's (hook < 2s, middle build/peak, clean outro).',
+        '- Prioritize placing major transitions on face-track scene cuts and loop-adjusted BG music section shifts (build, percussive_mid, peak, strip_back, outro). Account for BG music looping if video duration > music dur.',
+        `- transitions: ${maxTr} cues using exact card_id + tag from the catalog below.`,
+        `- zooms: ${maxZm} keyframed speaker-only head-anchored punch-ins (target_zoom 1.08-1.30, speed: slow|medium|snappy|instant). Overlays/subs stay fixed.`,
+        '- cuts: optional dead-pause trims (action="trim"). Protect comedic reaction beats and solemn quote pauses.',
+        '- audio_changes: set_preset (e.g. warm_mix) plus optional duck_deep/swell cues aligned to music shifts or punchlines.',
+        '- ONLY use real card_id / theme_id values from the catalog below.',
+        '',
+        'COMPACT AI ASSET CATALOG:',
+        compactAll,
+        '',
+        'COMPACT SRT (start-end|text):',
+        compactedSrt.text || '(no SRT attached)',
+        '',
+        'REQUIRED OUTPUT FORMAT (JSON ONLY — fill this skeleton):',
+        '```json',
+        skeleton,
+        '```',
+      ]
+        .filter((line) => line !== undefined)
+        .join('\n');
+
+      res.json({
+        ok: true,
+        prompt: fullPrompt,
+        skeleton,
+        estTokens: estimateTokens(fullPrompt),
+        catalogCards: allCards.length,
+        genresCount: genreRules.genres.length,
+        srtCuesSent: compactedSrt.sampledCount,
+        srtCuesTotal: compactedSrt.cueCount,
+      });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to build external AI prompt.' });
+    }
+  });
+
+  // Zero-quota External AI EDL Importer: validates & normalizes pasted JSON from any external AI
+  app.post('/api/ai/director-import-edl', express.json({ limit: '5mb' }), async (req, res) => {
+    try {
+      const rawJson = typeof req.body?.rawJson === 'string' ? req.body.rawJson.trim() : '';
+      if (!rawJson) {
+        res.status(400).json({ ok: false, error: 'Paste the JSON EDL output from your external AI first.' });
+        return;
+      }
+      const cleaned = rawJson.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/i, '').trim();
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(cleaned);
+      } catch (err) {
+        res.status(400).json({
+          ok: false,
+          error: `Invalid JSON: ${err instanceof Error ? err.message : 'Check quotes, commas, and braces.'}`,
+        });
+        return;
+      }
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        res.status(400).json({ ok: false, error: 'EDL JSON must be an object ({ ... }).' });
+        return;
+      }
+      const obj = parsed as Record<string, unknown>;
+      const hasEdlKey =
+        Array.isArray(obj.transitions) ||
+        Array.isArray(obj.zooms) ||
+        Array.isArray(obj.theme_scenes) ||
+        Array.isArray(obj.themeScenes) ||
+        Array.isArray(obj.cuts) ||
+        typeof obj.primary_theme_id === 'string' ||
+        typeof obj.primaryThemeId === 'string';
+      if (!hasEdlKey) {
+        res.status(400).json({
+          ok: false,
+          error: 'JSON is missing EDL fields (expected primary_theme_id, theme_scenes, transitions, zooms, or cuts).',
+        });
+        return;
+      }
+
+      const durationSec = Math.max(1, Number(req.body?.durationSec) || 10);
+      const currentThemeId = typeof req.body?.currentThemeId === 'string' ? req.body.currentThemeId.trim() : '';
+      const catalog = await readAiCatalogFile();
+      const edl = validateAndNormalizeEdl(obj, {
+        durationSec,
+        mode: 'text',
+        catalogCards: catalog.cards,
+        fallbackThemeId: currentThemeId || undefined,
+      });
+      res.json({ ok: true, edl });
+    } catch (err) {
+      res.status(500).json({ ok: false, error: err instanceof Error ? err.message : 'Failed to import EDL JSON.' });
+    }
+  });
+
+  app.post('/api/ai/director-plan', express.json({ limit: '10mb' }), async (req, res) => {
+    const mode: 'text' | 'vision' = req.body?.analysisMode === 'vision' ? 'vision' : 'text';
+    const selectedModel = resolveEditorModel(req.body?.model);
+    const step1Model = selectedModel;
+    const step2Model = selectedModel;
+    try {
+      if (!process.env.GEMINI_API_KEY || !process.env.GEMINI_API_KEY.trim()) {
+        res.status(503).json({
+          error: 'GEMINI_API_KEY is not configured on the server. Set it in Settings > Secrets.',
+        });
+        return;
+      }
+
+      const goalPrompt = typeof req.body?.goalPrompt === 'string' ? req.body.goalPrompt.trim() : '';
+      const ctx = (req.body?.context && typeof req.body.context === 'object') ? req.body.context : {};
+      const durationSec = Math.max(1, Number(ctx.durationSec) || 10);
+      const rawSrt = typeof ctx.srtText === 'string' ? ctx.srtText.trim() : '';
+      const faceCutTimes = Array.isArray(ctx.faceCutTimes) ? ctx.faceCutTimes.slice(0, 200) : [];
+      const currentThemeId = typeof ctx.currentThemeId === 'string' ? ctx.currentThemeId.trim() : '';
+      const bgMusicName = typeof ctx.bgMusicName === 'string' ? ctx.bgMusicName.trim() : '';
+
+      const [catalog, genreRules, deepLearning] = await Promise.all([
+        readAiCatalogFile(),
+        readGenreRulesFile(),
+        readDeepLearningFile(),
+      ]);
+      const allCards = catalog.cards;
+      const compactAll = compileCompactCatalogPrompt(allCards);
+      // Keep Step 1 lean (1-line genre summary) to cut RPM/TPM pressure and latency
+      const compactGenresStep1 = genreRules.genres
+        .map((g) => `[${g.id}] ${g.default_for} | switch_when: ${g.switch_signals.slice(0, 5).join(', ')}`)
+        .join('\n');
+
+      const musicContextLine = buildDirectorMusicContext(allCards, bgMusicName);
+      const directorStartMs = Date.now();
+
+      // Step 1: Cast & Route call using selected model
+      const step1Srt = compactSrtForAi(rawSrt, 2400);
+      const step1Prompt = [
+        'STEP 1 — AI VIDEO DIRECTOR (CAST & ROUTE).',
+        `Duration: ${durationSec.toFixed(1)}s | Current theme: ${currentThemeId || 'auto'}`,
+        musicContextLine,
+        `Face-track scene cuts (s): ${faceCutTimes.length ? faceCutTimes.map((t: number) => Number(t).toFixed(1)).join(', ') : 'none'}`,
+        `User goal: ${goalPrompt || 'Pick the strongest edit style, pacing, transitions, and zoom plan like a senior human editor.'}`,
+        '',
+        'GENRE TENDENCY & DYNAMIC SWITCHING:',
+        '- Choose ONE dominant_genre that best matches the overall video, AND list any secondary_genres whose rules should be borrowed for specific mid-video moments (e.g., comedy_standup for a dry joke inside a serious_documentary talk, religious_lecture for a quoted verse, storytelling_narrative for an anecdote).',
+        compactGenresStep1,
+        deepLearning.version > 0 ? `\nGLOBAL FEEDBACK MEMORY (v${deepLearning.version}): ${deepLearning.summaryPromptBlock.slice(0, 700)}` : '',
+        '',
+        'COHESION, MUSIC & SCENE-SYNC JUDGMENT:',
+        '- You are FREE to keep 1 cohesive theme across the whole video OR intentionally switch themes/full-video effect layers at major scene cuts or music section shifts (build -> peak -> strip_back -> outro).',
+        '- Weigh conflicts_with seriously: do NOT clash visually incompatible shells mid-sentence just for variety. Only set use_scene_theme_switches=true when transcript, scene cut, or music arc gives a genuine narrative reason.',
+        '- Choose a short, tight palette of transitions/modules/audio cards (typically 2-6 transitions, 1-5 modules, 1 audio preset + matched music card).',
+        '',
+        'COMPACT AI ASSET CATALOG:',
+        compactAll,
+        '',
+        'SAMPLED SRT:',
+        step1Srt.text,
+        '',
+        'Return ONLY valid JSON matching the schema.',
+      ].join('\n');
+
+      const step1StartMs = Date.now();
+      const step1Res = await withCallTimeout(
+        geminiAi.interactions.create({
+          model: step1Model,
+          system_instruction:
+            'You are a senior video editor selecting the dominant genre, any switchable secondary genres for tone-shift moments, the exact theme(s), and a tight asset palette from the compact catalog. Use ONLY real card IDs and genre IDs.',
+          input: step1Prompt,
+          response_format: {
+            type: 'text',
+            mime_type: 'application/json',
+            schema: {
+              type: 'object',
+              properties: {
+                primary_theme_id: { type: 'string' },
+                dominant_genre: { type: 'string' },
+                secondary_genres: { type: 'array', items: { type: 'string' } },
+                use_scene_theme_switches: { type: 'boolean' },
+                secondary_theme_ids: { type: 'array', items: { type: 'string' } },
+                selected_module_ids: { type: 'array', items: { type: 'string' } },
+                selected_transition_ids: { type: 'array', items: { type: 'string' } },
+                selected_audio_ids: { type: 'array', items: { type: 'string' } },
+                rationale: { type: 'string' },
+              },
+              required: [
+                'primary_theme_id',
+                'dominant_genre',
+                'use_scene_theme_switches',
+                'secondary_theme_ids',
+                'selected_module_ids',
+                'selected_transition_ids',
+                'selected_audio_ids',
+                'rationale',
+              ],
+            },
+          },
+          ...(buildThinkingConfig(step1Model, 'minimal')
+            ? { generation_config: buildThinkingConfig(step1Model, 'minimal') }
+            : {}),
+          store: false,
+        }),
+        35000,
+        `Step 1 (${step1Model})`,
+      );
+      const step1Ms = Date.now() - step1StartMs;
+
+      let step1: DirectorStep1Selection;
+      try {
+        step1 = JSON.parse(step1Res.output_text ?? '{}') as DirectorStep1Selection;
+      } catch {
+        step1 = {
+          primary_theme_id: currentThemeId || allCards.find((c) => c.kind === 'theme')?.id || 'music_player_eq_card',
+          use_scene_theme_switches: false,
+          secondary_theme_ids: [],
+          selected_module_ids: [],
+          selected_transition_ids: allCards.filter((c) => c.kind === 'transition').slice(0, 3).map((c) => c.id),
+          selected_audio_ids: ['warm_mix'],
+          rationale: 'Fallback selection.',
+        };
+      }
+
+      const validIdSet = new Set(allCards.map((c) => c.id));
+      const shortlistedIds = Array.from(
+        new Set(
+          [
+            step1.primary_theme_id,
+            ...(step1.use_scene_theme_switches ? step1.secondary_theme_ids || [] : []),
+            ...(step1.selected_module_ids || []),
+            ...(step1.selected_transition_ids || []),
+            ...(step1.selected_audio_ids || []),
+          ].filter((id) => typeof id === 'string' && validIdSet.has(id)),
+        ),
+      );
+      const shortlistedCards = allCards.filter((c) => shortlistedIds.includes(c.id));
+      const compactShortlist = compileCompactCatalogPrompt(
+        shortlistedCards.length ? shortlistedCards : allCards.slice(0, 8),
+      );
+
+      // Step 2: Direct Executable EDL using ONLY the shortlisted palette
+      const step2Srt = compactSrtForAi(rawSrt, mode === 'text' ? 8500 : 10000);
+      const compactGenresStep2 = compileCompactGenreRulesPrompt(genreRules, {
+        dominantGenreHint: step1.dominant_genre || '',
+        maxMustsPerSecondary: 4,
+      });
+      const maxTr = durationSec >= 180 ? '6-10' : durationSec >= 60 ? '4-7' : '2-5';
+      const maxZm = durationSec >= 180 ? '6-10' : durationSec >= 60 ? '4-7' : '2-5';
+
+      const step2Text = [
+        'STEP 2 — DIRECT EXECUTABLE EDL (JSON TIMELINE).',
+        `Duration: ${durationSec.toFixed(2)}s | Face-track scene cuts (s): ${faceCutTimes.length ? faceCutTimes.map((t: number) => Number(t).toFixed(1)).join(', ') : 'none'}`,
+        musicContextLine,
+        `Step 1 decision: primary=${step1.primary_theme_id} | dominant_genre=${step1.dominant_genre || 'auto'} | secondary_genres=${(step1.secondary_genres || []).join(',') || 'none'} | scene_switches=${Boolean(step1.use_scene_theme_switches)} | rationale=${step1.rationale || ''}`,
+        `User goal: ${goalPrompt || 'High-retention, cohesive, human-level edit.'}`,
+        '',
+        compactGenresStep2,
+        deepLearning.version > 0 ? `\nGLOBAL FEEDBACK MEMORY (v${deepLearning.version}): ${deepLearning.summaryPromptBlock.slice(0, 700)}` : '',
+        '',
+        'SHORTLISTED ASSETS (use ONLY these IDs):',
+        compactShortlist,
+        '',
+        'COMPACT SRT (start-end|text):',
+        step2Srt.text,
+        '',
+        'RULES:',
+        `- Anchor by default to dominant_genre (${step1.dominant_genre || 'auto'}) MUST/MUST_NOT rules across the video, BUT freely switch a segment's editing feel to a secondary genre (e.g. comedy_standup for a joke/ironic aside, religious_lecture for a quoted verse, storytelling_narrative for an anecdote) whenever the transcript tone shifts — tag that scene with theme_scenes[].genre and note [GENRE:id] in reason, then return smoothly to dominant_genre.`,
+        `- Spread edits across 0s to ${durationSec.toFixed(1)}s (strong hook < 2s, middle build/peak, clean outro).`,
+        '- Prioritize placing major transitions on face-track scene cuts (and loop-adjusted BG music section shifts such as build, percussive_mid, peak, strip_back, outro). Add mid-scene contextual transitions ONLY when speech emphasis genuinely warrants it.',
+        '- When a BG music shift coincides with a major topic pivot, consider pairing a short transition (<=0.6s) with a module_layer / color-grade shift instead of just firing a lone flash.',
+        `- theme_scenes: cover key ranges using primary_theme_id${step1.use_scene_theme_switches ? ' and chosen secondary theme(s) only where narratively justified' : ''}, tagging each scene's active genre.`,
+        `- transitions: ${maxTr} cues with exact card_id + tag; respect min_transition_gap_sec and the active segment genre.`,
+        `- zooms: ${maxZm} keyframed speaker punch-ins (target_zoom 1.08–1.30, speed: slow|medium|snappy|instant) on key claims, numbers, or punch words (main speaker video only — overlays/subs stay fixed).`,
+        '- cuts: optional dead-pause trims (action="trim"). Respect genre pause rules (e.g., protect comedic reaction beats and solemn quote pauses).',
+        '- audio_changes: set_preset (e.g. warm_mix) plus optional duck_deep/swell moments aligned with music section transitions or punchlines.',
+        'Return ONLY valid JSON matching the schema.',
+      ].join('\n');
+
+      const step2Input: Array<
+        | { type: 'text'; text: string }
+        | { type: 'image'; data: string; mime_type: 'image/jpeg' | 'image/png' }
+      > = [];
+      let imageAttached = false;
+      if (mode === 'vision') {
+        const rawImg = typeof req.body?.previewImageDataUrl === 'string' ? req.body.previewImageDataUrl.trim() : '';
+        const imgMatch = rawImg.match(/^data:(image\/(?:png|jpeg));base64,([A-Za-z0-9+/=]+)$/);
+        if (imgMatch && imgMatch[2].length <= 6 * 1024 * 1024) {
+          step2Input.push({
+            type: 'image',
+            data: imgMatch[2],
+            mime_type: imgMatch[1] as 'image/png' | 'image/jpeg',
+          });
+          imageAttached = true;
+        }
+      }
+      step2Input.push({ type: 'text', text: step2Text });
+
+      const step2StartMs = Date.now();
+      const step2Res = await withCallTimeout(
+        geminiAi.interactions.create({
+        model: step2Model,
+        system_instruction:
+          'You are a master video editor outputting a strictly timed executable EDL JSON. Every card_id/theme_id MUST come from the shortlisted assets. Return ONLY valid JSON.',
+        input: step2Input,
+        response_format: {
+          type: 'text',
+          mime_type: 'application/json',
+          schema: {
+            type: 'object',
+            properties: {
+              primary_theme_id: { type: 'string' },
+              dominant_genre: { type: 'string' },
+              director_notes: { type: 'string' },
+              theme_scenes: {
+                type: 'array',
+                items: {
+                  type: 'object',
+                  properties: {
+                    start_sec: { type: 'number' },
+                    end_sec: { type: 'number' },
+                    theme_id: { type: 'string' },
+                    genre: { type: 'string' },
+                    reason: { type: 'string' },
+                  },
+                  required: ['start_sec', 'end_sec', 'theme_id', 'reason'],
+                },
+              },
+              module_layers: {
+                type: 'array',
+                items: {
+                  type: 'object',
+                  properties: {
+                    card_id: { type: 'string' },
+                    start_sec: { type: 'number' },
+                    end_sec: { type: 'number' },
+                    intensity: { type: 'number' },
+                    reason: { type: 'string' },
+                  },
+                  required: ['card_id', 'start_sec', 'end_sec', 'reason'],
+                },
+              },
+              zooms: {
+                type: 'array',
+                items: {
+                  type: 'object',
+                  properties: {
+                    start_sec: { type: 'number' },
+                    end_sec: { type: 'number' },
+                    target_zoom: { type: 'number' },
+                    speed: { type: 'string', enum: ['slow', 'medium', 'snappy', 'instant'] },
+                    reason: { type: 'string' },
+                  },
+                  required: ['start_sec', 'end_sec', 'target_zoom', 'speed', 'reason'],
+                },
+              },
+              transitions: {
+                type: 'array',
+                items: {
+                  type: 'object',
+                  properties: {
+                    time_sec: { type: 'number' },
+                    card_id: { type: 'string' },
+                    tag: { type: 'string' },
+                    duration_sec: { type: 'number' },
+                    reason: { type: 'string' },
+                  },
+                  required: ['time_sec', 'tag', 'reason'],
+                },
+              },
+              cuts: {
+                type: 'array',
+                items: {
+                  type: 'object',
+                  properties: {
+                    start_sec: { type: 'number' },
+                    end_sec: { type: 'number' },
+                    action: { type: 'string', enum: ['keep', 'trim', 'speed'] },
+                    reason: { type: 'string' },
+                  },
+                  required: ['start_sec', 'end_sec', 'action', 'reason'],
+                },
+              },
+              audio_changes: {
+                type: 'array',
+                items: {
+                  type: 'object',
+                  properties: {
+                    time_sec: { type: 'number' },
+                    end_sec: { type: 'number' },
+                    preset_or_card_id: { type: 'string' },
+                    action: { type: 'string', enum: ['set_preset', 'duck_deep', 'swell', 'sfx_hit'] },
+                    reason: { type: 'string' },
+                  },
+                  required: ['time_sec', 'preset_or_card_id', 'action', 'reason'],
+                },
+              },
+            },
+            required: ['primary_theme_id', 'director_notes', 'theme_scenes', 'zooms', 'transitions'],
+          },
+        },
+        ...(buildThinkingConfig(step2Model, mode === 'vision' ? 'low' : 'minimal')
+          ? { generation_config: buildThinkingConfig(step2Model, mode === 'vision' ? 'low' : 'minimal') }
+          : {}),
+        store: false,
+      }),
+      45000,
+      `Step 2 (${step2Model})`,
+    );
+      const step2Ms = Date.now() - step2StartMs;
+
+      const edl = validateAndNormalizeEdl(step2Res.output_text ?? '{}', {
+        durationSec,
+        mode,
+        catalogCards: allCards,
+        fallbackThemeId: step1.primary_theme_id || currentThemeId,
+        fallbackGenre: step1.dominant_genre,
+      });
+      edl.selectedPaletteIds = shortlistedIds;
+
+      const step1EstTokens = estimateTokens(step1Prompt);
+      const step2EstTokens = estimateTokens(step2Text) + (imageAttached ? 1100 : 0);
+
+      res.json({
+        ok: true,
+        edl,
+        step1,
+        usage: {
+          mode,
+          step1Model,
+          step2Model,
+          step1Ms,
+          step2Ms,
+          totalMs: Date.now() - directorStartMs,
+          step1EstTokens,
+          step2EstTokens,
+          totalEstTokens: step1EstTokens + step2EstTokens,
+          catalogCardsTotal: allCards.length,
+          catalogCardsShortlisted: shortlistedIds.length,
+          srtCuesTotal: step2Srt.cueCount,
+          srtCuesSent: step2Srt.sampledCount,
+          imageAttached,
+        },
+      });
+    } catch (err) {
+      const status = (err as { status?: number })?.status;
+      const msg = err instanceof Error ? err.message : '2-Step AI Director failed.';
+      if (status === 403 || msg.includes('PERMISSION_DENIED') || msg.includes('API_KEY_INVALID')) {
+        res.status(403).json({ error: 'Gemini API key error. Check GEMINI_API_KEY in Settings > Secrets.' });
+        return;
+      }
+      if (status === 504) {
+        res.status(504).json({ error: msg });
+        return;
+      }
+      if (status === 429 || msg.includes('RESOURCE_EXHAUSTED')) {
+        res.status(429).json({
+          error:
+            mode === 'vision'
+              ? 'Gemini quota limit reached in Vision Director mode. Switch to Text Data Only (low quota) and retry.'
+              : 'Gemini quota limit reached. Wait a moment for the rate limit to reset, or use Copy Skeleton + Prompt with another AI.',
         });
         return;
       }
@@ -7588,6 +8570,505 @@ async function startServer() {
       res.status(502).json({
         error: err instanceof Error ? err.message : 'Face-track JSON generation failed.',
       });
+    }
+  });
+
+  // ── EnginePY (Phase 1 · enginepy.v1) In-Studio Runner (Gemini Helium on Server) ──
+  const extractEnginePyPcmRmsEnvelope = async (videoPath: string, binSec = 0.25): Promise<number[]> => {
+    const sr = 8000;
+    return await new Promise<number[]>((resolve) => {
+      const chunks: Buffer[] = [];
+      let totalBytes = 0;
+      const MAX_BYTES = 16 * 1024 * 1024; // ~17 min of 8kHz mono s16le
+      const child = spawn(
+        'ffmpeg',
+        ['-v', 'error', '-i', videoPath, '-vn', '-ac', '1', '-ar', String(sr), '-f', 's16le', '-'],
+        { shell: false, stdio: ['ignore', 'pipe', 'ignore'] },
+      );
+      const timer = setTimeout(() => {
+        child.kill('SIGKILL');
+        resolve([]);
+      }, 25000);
+      child.stdout.on('data', (chunk: Buffer) => {
+        if (totalBytes < MAX_BYTES) {
+          chunks.push(chunk);
+          totalBytes += chunk.length;
+        }
+      });
+      child.on('error', () => {
+        clearTimeout(timer);
+        resolve([]);
+      });
+      child.on('close', () => {
+        clearTimeout(timer);
+        const raw = Buffer.concat(chunks);
+        const usable = raw.length - (raw.length % 2);
+        if (usable < 4) {
+          resolve([]);
+          return;
+        }
+        const sampleCount = usable / 2;
+        const step = Math.max(1, Math.floor(sr * binSec));
+        const env: number[] = [];
+        for (let i = 0; i < sampleCount; i += step) {
+          const end = Math.min(sampleCount, i + step);
+          let sq = 0;
+          for (let j = i; j < end; j++) {
+            const s = raw.readInt16LE(j * 2);
+            sq += s * s;
+          }
+          const rms = Math.sqrt(sq / Math.max(1, end - i)) / 32768;
+          env.push(Math.round(rms * 100000) / 100000);
+        }
+        resolve(env);
+      });
+    });
+  };
+
+  app.post('/api/enginepy/run', express.json({ limit: '15mb' }), async (req, res) => {
+    const startMs = Date.now();
+    try {
+      if (!process.env.GEMINI_API_KEY || !process.env.GEMINI_API_KEY.trim()) {
+        res.status(503).json({
+          error: 'GEMINI_API_KEY is not configured on the server. Set it in Settings > Secrets.',
+        });
+        return;
+      }
+
+      const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
+      const srtText = typeof body.srtText === 'string' ? body.srtText : '';
+      const transcriptionJsonText = typeof body.transcriptionJsonText === 'string' ? body.transcriptionJsonText : '';
+      const rawModel = typeof body.model === 'string' ? body.model.trim() : '';
+      const modelName = ALLOWED_EDITOR_MODELS.has(rawModel) ? rawModel : 'gemini-helium';
+      const titleHint = typeof body.title === 'string' ? body.title.trim() : '';
+      const subtitleHint = typeof body.subtitle === 'string' ? body.subtitle.trim() : '';
+      const dateHint = typeof body.dateLabel === 'string' ? body.dateLabel.trim() : '';
+      const includeBumper = Boolean(body.includeBrandBumper);
+      const rawSavedPath = typeof body.savedMainPath === 'string' ? body.savedMainPath.trim() : '';
+      const activeProjectId = typeof body.activeProjectId === 'string' ? body.activeProjectId.trim() : '';
+
+      const cues = parseSrtForEnginePy(srtText);
+      const words = parseWordTimestampsJson(transcriptionJsonText);
+      const speakers = buildSpeakerTimelineFromFaceTrack(body.faceTrack);
+
+      const safeVideoPath = rawSavedPath ? resolveSafeMediaFilePath(rawSavedPath) : null;
+      const hasServerVideo = Boolean(safeVideoPath && fs.existsSync(safeVideoPath));
+
+      if (cues.length === 0 && !hasServerVideo) {
+        res.status(400).json({
+          error: 'Please load an SRT subtitle file in the Subs tab (or upload a video to the Studio server) before running EnginePY.',
+        });
+        return;
+      }
+
+      const lastCueEnd = cues.length ? cues[cues.length - 1].end : 0;
+      const fallbackDur = Math.max(1, Number(body.durationSec) || lastCueEnd || 30);
+      const meta: EnginePyMediaMeta = {
+        width: Math.max(2, (Number(body.width) || 1920) & ~1),
+        height: Math.max(2, (Number(body.height) || 1080) & ~1),
+        fps: Math.max(15, Math.min(60, Number(body.fps) || 30)),
+        duration: Math.round(fallbackDur * 1000) / 1000,
+        has_audio: hasServerVideo,
+      };
+
+      const silences: EnginePySilenceInterval[] = [];
+      const cuts: number[] = [];
+      let rmsEnv: number[] = [];
+      const extraNotes: string[] = [];
+      let signalMode: 'server_video_full' | 'srt_and_face' = 'srt_and_face';
+
+      if (hasServerVideo && safeVideoPath) {
+        signalMode = 'server_video_full';
+        const probed = await probeMediaMetaWithFfprobe(safeVideoPath);
+        if (probed.width > 0) meta.width = probed.width & ~1;
+        if (probed.height > 0) meta.height = probed.height & ~1;
+        if (probed.duration > 0) meta.duration = Math.round(probed.duration * 1000) / 1000;
+
+        // Detect pauses, scene cuts, and PCM RMS envelope in parallel (non-fatal if any fails)
+        const [silRes, cutRes, envRes] = await Promise.all([
+          runCommand(
+            'ffmpeg',
+            ['-v', 'info', '-i', safeVideoPath, '-af', 'silencedetect=noise=-32dB:d=0.35', '-f', 'null', '-'],
+            25000,
+          ).catch(() => null),
+          runCommand(
+            'ffmpeg',
+            ['-v', 'info', '-i', safeVideoPath, '-vf', "select='gt(scene,0.22)',showinfo", '-f', 'null', '-'],
+            25000,
+          ).catch(() => null),
+          extractEnginePyPcmRmsEnvelope(safeVideoPath, 0.25).catch(() => [] as number[]),
+        ]);
+
+        if (silRes?.stderr) {
+          let curStart: number | null = null;
+          for (const line of silRes.stderr.split(/\r?\n/)) {
+            const ms = line.match(/silence_start:\s*([0-9.]+)/);
+            if (ms) {
+              curStart = Number(ms[1]);
+              continue;
+            }
+            const me = line.match(/silence_end:\s*([0-9.]+)\s*\|\s*silence_duration:\s*([0-9.]+)/);
+            if (me && curStart !== null) {
+              const endT = Number(me[1]);
+              silences.push({
+                start: Math.round(curStart * 1000) / 1000,
+                end: Math.round(endT * 1000) / 1000,
+                mid: Math.round(((curStart + endT) / 2) * 1000) / 1000,
+                dur: Math.round(Number(me[2]) * 1000) / 1000,
+              });
+              curStart = null;
+            }
+          }
+        }
+
+        if (cutRes?.stderr) {
+          const matches = cutRes.stderr.matchAll(/pts_time:([0-9.]+)/g);
+          for (const m of matches) {
+            const t = Math.round(Number(m[1]) * 1000) / 1000;
+            if (!cuts.length || t - cuts[cuts.length - 1] > 0.6) cuts.push(t);
+          }
+        }
+
+        rmsEnv = envRes;
+        extraNotes.push('Analyzed server video file directly (ffprobe, pauses, scene cuts, PCM RMS).');
+      } else {
+        // Infer natural pause midpoints from inter-cue SRT gaps (>= 0.55s)
+        for (let i = 1; i < cues.length; i++) {
+          const prev = cues[i - 1];
+          const cur = cues[i];
+          const gap = cur.start - prev.end;
+          if (gap >= 0.55) {
+            silences.push({
+              start: Math.round(prev.end * 1000) / 1000,
+              end: Math.round(cur.start * 1000) / 1000,
+              mid: Math.round(((prev.end + cur.start) / 2) * 1000) / 1000,
+              dur: Math.round(gap * 1000) / 1000,
+            });
+          }
+        }
+        if (speakers.length > 0) {
+          extraNotes.push('Ran in Studio SRT + Face-Track mode (video not on server disk; pauses derived from SRT gaps).');
+        } else {
+          extraNotes.push('Ran in Studio SRT mode (video & face JSON not on server disk; pauses derived from SRT gaps).');
+        }
+      }
+
+      const annotatedCues = annotateEnginePyCues(cues, rmsEnv, silences, cuts);
+      const signalModeLabel =
+        signalMode === 'server_video_full'
+          ? 'full video+audio (pauses, cuts, PCM RMS)'
+          : 'SRT inter-cue gaps + WPM' + (speakers.length ? ' + Studio Face Track' : '');
+
+      const prompt = buildEnginePyDirectorPrompt({
+        meta,
+        annotatedCues,
+        silences,
+        cuts,
+        speakers,
+        titleHint,
+        subtitleHint,
+        dateHint,
+        signalModeLabel,
+      });
+
+      const interaction = await withCallTimeout(
+        geminiAi.interactions.create({
+          model: modelName,
+          system_instruction:
+            'You are a precise cinematic film editor filling typed empty templates. Always respond with valid JSON matching the exact schema.',
+          input: prompt,
+          response_format: {
+            type: 'text',
+            mime_type: 'application/json',
+            schema: {
+              type: 'object',
+              properties: {
+                language: { type: 'string' },
+                direction: { type: 'string', enum: ['rtl', 'ltr'] },
+                topic_domain: { type: 'string' },
+                emotional_arc: { type: 'string' },
+                proposals: {
+                  type: 'array',
+                  items: {
+                    type: 'object',
+                    properties: {
+                      id: { type: 'string' },
+                      archetype: {
+                        type: 'string',
+                        enum: ['duality_split_slot', 'monochrome_beat_slot', 'concept_callout_slot'],
+                      },
+                      cue_start_id: { type: 'number' },
+                      cue_end_id: { type: 'number' },
+                      split_mode: { type: 'string', enum: ['color_left_bw_right', 'bw_left_color_right'] },
+                      kicker: { type: 'string' },
+                      headline: { type: 'string' },
+                      citation: { type: 'string' },
+                      confidence: { type: 'number' },
+                      scores: {
+                        type: 'object',
+                        properties: {
+                          intensity: { type: 'number' },
+                          gravity: { type: 'number' },
+                          contrast: { type: 'number' },
+                        },
+                        required: ['intensity', 'gravity', 'contrast'],
+                      },
+                      reason: { type: 'string' },
+                    },
+                    required: ['id', 'archetype', 'cue_start_id', 'cue_end_id', 'confidence', 'scores', 'reason'],
+                  },
+                },
+                credit_card: {
+                  type: 'object',
+                  properties: {
+                    duration: { type: 'number' },
+                    title: { type: 'string' },
+                    subtitle: { type: 'string' },
+                    date_line: { type: 'string' },
+                  },
+                  required: ['duration', 'title', 'subtitle', 'date_line'],
+                },
+              },
+              required: ['language', 'direction', 'topic_domain', 'emotional_arc', 'proposals', 'credit_card'],
+            },
+          },
+          store: false,
+        }),
+        60000,
+        `EnginePY (${modelName})`,
+      );
+
+      const rawText = extractInteractionJsonText(interaction);
+      if (!rawText) {
+        res.status(502).json({ error: `${modelName} returned an empty response.` });
+        return;
+      }
+
+      const rawDir = extractEnginePyJsonBlock(rawText);
+      const plan = solveAndSnapEnginePyPlan({
+        rawDir,
+        meta,
+        annotatedCues,
+        words,
+        silences,
+        cuts,
+        speakers,
+        modelName,
+        mode: 'helium',
+        includeBumper,
+        extraNotes,
+      });
+
+      const summary = formatEnginePySummary(plan);
+      const jsonOut = JSON.stringify(plan, null, 2);
+
+      // Persist per-video history copy (never overwrites previous videos) + latest + active project copy
+      const rawSourceHint = typeof body.sourceVideoName === 'string' && body.sourceVideoName.trim()
+        ? body.sourceVideoName.trim()
+        : rawSavedPath
+          ? path.basename(rawSavedPath)
+          : activeProjectId || (plan.profile?.topic_domain || 'video');
+      const safeStem = rawSourceHint
+        .replace(/\.[a-z0-9]{2,5}$/i, '')
+        .replace(/[^a-zA-Z0-9._-]+/g, '_')
+        .replace(/_+/g, '_')
+        .replace(/^[._-]+|[._-]+$/g, '')
+        .slice(0, 48) || 'video';
+      const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+      const historyName = `${safeStem}__${stamp}.json`;
+
+      await fsp.mkdir(OUTPUT_DIR, { recursive: true });
+      await fsp.mkdir(ENGINEPY_PLANS_DIR, { recursive: true });
+      await fsp.writeFile(path.join(OUTPUT_DIR, 'enginepy_plan.json'), jsonOut, 'utf8');
+      await fsp.writeFile(path.join(ENGINEPY_PLANS_DIR, historyName), jsonOut, 'utf8');
+      let savedPath = `output/enginepy_plans/${historyName}`;
+      const projectDir = activeProjectId ? resolveProjectDir(activeProjectId) : null;
+      if (projectDir) {
+        await fsp.mkdir(projectDir, { recursive: true });
+        await fsp.writeFile(path.join(projectDir, 'enginepy_plan.json'), jsonOut, 'utf8');
+        savedPath = `temp_projects/${path.basename(projectDir)}/enginepy_plan.json`;
+      }
+
+      res.json({
+        ok: true,
+        plan,
+        summary,
+        savedPath,
+        historyRelPath: `output/enginepy_plans/${historyName}`,
+        signalMode,
+        elapsedMs: Date.now() - startMs,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'EnginePY failed to run.';
+      const status =
+        typeof (err as { status?: unknown })?.status === 'number'
+          ? (err as { status: number }).status
+          : 502;
+      console.error('[EnginePY Run Error]', msg);
+      res.status(status).json({ ok: false, error: msg });
+    }
+  });
+
+  // Safe path resolver restricted strictly to output/ or temp_projects/ JSON plan files.
+  const resolveEnginePyPlanPath = (rawRel: unknown): { absPath: string; relPath: string; deletable: boolean } | null => {
+    const rel = String(rawRel || '').trim().replace(/\\/g, '/').replace(/^\/+/, '');
+    if (!rel || !rel.toLowerCase().endsWith('.json') || rel.includes('\0') || rel.includes('..')) return null;
+    const root = process.cwd();
+    const abs = path.resolve(root, rel);
+    if (abs.startsWith(ENGINEPY_PLANS_DIR + path.sep)) {
+      return { absPath: abs, relPath: path.relative(root, abs).replace(/\\/g, '/'), deletable: true };
+    }
+    if (abs === path.join(OUTPUT_DIR, 'enginepy_plan.json')) {
+      return { absPath: abs, relPath: 'output/enginepy_plan.json', deletable: false };
+    }
+    if (abs.startsWith(PROJECTS_DIR + path.sep) && path.basename(abs).toLowerCase() === 'enginepy_plan.json') {
+      return { absPath: abs, relPath: path.relative(root, abs).replace(/\\/g, '/'), deletable: false };
+    }
+    return null;
+  };
+
+  app.get('/api/enginepy/plans', async (_req, res) => {
+    try {
+      const items: Array<{
+        id: string;
+        label: string;
+        source: 'project' | 'history' | 'latest';
+        relPath: string;
+        projectId: string | null;
+        modifiedAt: number;
+        deletable: boolean;
+        language: string;
+        direction: 'rtl' | 'ltr';
+        topicDomain: string;
+        durationSec: number;
+        cueCount: number;
+        splitCount: number;
+        bwSharePct: number;
+        calloutCount: number;
+        dissolveCount: number;
+      }> = [];
+
+      const candidates: Array<{ absPath: string; relPath: string; source: 'project' | 'history' | 'latest'; projectId: string | null; deletable: boolean }> = [];
+
+      const latestAbs = path.join(OUTPUT_DIR, 'enginepy_plan.json');
+      if (fs.existsSync(latestAbs)) {
+        candidates.push({ absPath: latestAbs, relPath: 'output/enginepy_plan.json', source: 'latest', projectId: null, deletable: false });
+      }
+
+      if (fs.existsSync(ENGINEPY_PLANS_DIR)) {
+        const histFiles = await fsp.readdir(ENGINEPY_PLANS_DIR, { withFileTypes: true });
+        for (const f of histFiles) {
+          if (f.isFile() && f.name.toLowerCase().endsWith('.json')) {
+            candidates.push({
+              absPath: path.join(ENGINEPY_PLANS_DIR, f.name),
+              relPath: `output/enginepy_plans/${f.name}`,
+              source: 'history',
+              projectId: null,
+              deletable: true,
+            });
+          }
+        }
+      }
+
+      if (fs.existsSync(PROJECTS_DIR)) {
+        const projDirs = await fsp.readdir(PROJECTS_DIR, { withFileTypes: true });
+        for (const d of projDirs) {
+          if (!d.isDirectory()) continue;
+          const pAbs = path.join(PROJECTS_DIR, d.name, 'enginepy_plan.json');
+          if (fs.existsSync(pAbs)) {
+            candidates.push({
+              absPath: pAbs,
+              relPath: `temp_projects/${d.name}/enginepy_plan.json`,
+              source: 'project',
+              projectId: d.name,
+              deletable: false,
+            });
+          }
+        }
+      }
+
+      for (const c of candidates) {
+        try {
+          const stat = await fsp.stat(c.absPath);
+          const raw = await fsp.readFile(c.absPath, 'utf8');
+          const parsed = JSON.parse(raw) as Record<string, unknown>;
+          if (parsed?.schema_version !== 'enginepy.v1') continue;
+          const media = (parsed.media && typeof parsed.media === 'object' ? parsed.media : {}) as Record<string, unknown>;
+          const profile = (parsed.profile && typeof parsed.profile === 'object' ? parsed.profile : {}) as Record<string, unknown>;
+          const timeline = (parsed.timeline && typeof parsed.timeline === 'object' ? parsed.timeline : {}) as Record<string, unknown>;
+          const audit = (parsed.audit && typeof parsed.audit === 'object' ? parsed.audit : {}) as Record<string, unknown>;
+          const baseName = path.basename(c.absPath, '.json');
+          const label =
+            c.source === 'project' && c.projectId
+              ? c.projectId
+              : c.source === 'latest'
+                ? 'Latest plan'
+                : baseName.replace(/__\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}$/, '').replace(/_/g, ' ');
+          items.push({
+            id: c.relPath,
+            label,
+            source: c.source,
+            relPath: c.relPath,
+            projectId: c.projectId,
+            modifiedAt: stat.mtimeMs,
+            deletable: c.deletable,
+            language: String(profile.language || 'unknown'),
+            direction: profile.direction === 'rtl' ? 'rtl' : 'ltr',
+            topicDomain: String(profile.topic_domain || ''),
+            durationSec: Number(media.duration || 0),
+            cueCount: Number(media.cue_count || 0),
+            splitCount: Array.isArray(timeline.split_screen_segments) ? timeline.split_screen_segments.length : 0,
+            bwSharePct: Number(audit.bw_share_pct || 0),
+            calloutCount: Array.isArray(timeline.gold_callouts) ? timeline.gold_callouts.length : 0,
+            dissolveCount: Array.isArray(timeline.blur_dissolves) ? timeline.blur_dissolves.length : 0,
+          });
+        } catch {
+          // Skip malformed/unreadable JSON files safely
+        }
+      }
+
+      items.sort((a, b) => b.modifiedAt - a.modifiedAt);
+      res.json({ ok: true, plans: items });
+    } catch (err) {
+      res.status(500).json({ ok: false, error: err instanceof Error ? err.message : 'Failed to list EnginePY plans.' });
+    }
+  });
+
+  app.get('/api/enginepy/plan', async (req, res) => {
+    try {
+      const resolved = resolveEnginePyPlanPath(req.query.relPath);
+      if (!resolved || !fs.existsSync(resolved.absPath)) {
+        res.status(404).json({ ok: false, error: 'EnginePY plan not found.' });
+        return;
+      }
+      const raw = await fsp.readFile(resolved.absPath, 'utf8');
+      const parsed = JSON.parse(raw);
+      if (!parsed || parsed.schema_version !== 'enginepy.v1') {
+        res.status(400).json({ ok: false, error: 'File is not a valid enginepy.v1 plan.' });
+        return;
+      }
+      res.json({
+        ok: true,
+        plan: parsed,
+        summary: formatEnginePySummary(parsed),
+        relPath: resolved.relPath,
+      });
+    } catch (err) {
+      res.status(500).json({ ok: false, error: err instanceof Error ? err.message : 'Failed to read EnginePY plan.' });
+    }
+  });
+
+  app.delete('/api/enginepy/plan', async (req, res) => {
+    try {
+      const resolved = resolveEnginePyPlanPath(req.query.relPath);
+      if (!resolved || !resolved.deletable || !fs.existsSync(resolved.absPath)) {
+        res.status(404).json({ ok: false, error: 'Plan not found or cannot be deleted.' });
+        return;
+      }
+      await fsp.unlink(resolved.absPath);
+      res.json({ ok: true, deleted: resolved.relPath });
+    } catch (err) {
+      res.status(500).json({ ok: false, error: err instanceof Error ? err.message : 'Failed to delete EnginePY plan.' });
     }
   });
 

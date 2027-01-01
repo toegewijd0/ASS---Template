@@ -1,0 +1,59 @@
+{
+  "id": "ae_title_01_fast_typography",
+  "name": "Fast Typography Title 01 (AE Clone)",
+  "source_aep": "Title_01 (fast typography).aep",
+  "drive_id": "1_WdpBDWFU0dYNZoDUFC1WO0LD4BXOcIm",
+  "comp_resolution": [1920, 1080],
+  "rendererKind": "blueprint",
+  "fidelity_note": "Native Canvas/FFmpeg clone of text hierarchy, animated bounding frame, and color controls. Binary AE-only effects (CC Tiler, AE Range Selector easing curves) remain AE-native.",
+  "controls": {
+    "BG_01": "#111318",
+    "BG_02": "#1D2430",
+    "Frame_Color": "#F5BD0E",
+    "Text_02": "CLEAN",
+    "Text_03": "FRESH",
+    "Text_04": "SMART",
+    "Scale_Text_Bounce": 1.08
+  },
+  "typography": {
+    "font_family": "OpenSans-Extrabold",
+    "hero_size_px_at_1080p": 587,
+    "subline_size_px_at_1080p": 120,
+    "transform": "uppercase",
+    "tracking": 0.04
+  },
+  "animation_sequence": [
+    { "step": 1, "layer": "Text_02", "text": "CLEAN", "enter_sec": 0.0, "hold_sec": 0.45, "effect": "scale_pop_in_with_frame_expand" },
+    { "step": 2, "layer": "Text_03", "text": "FRESH", "enter_sec": 0.45, "hold_sec": 0.45, "effect": "snap_swap_frame_resize" },
+    { "step": 3, "layer": "Text_04", "text": "SMART", "enter_sec": 0.90, "hold_sec": 0.60, "effect": "frame_lock_hold_then_cut" }
+  ],
+  "motion_and_vfx_palette": [
+    {
+      "id": "cool_broadcast_grade",
+      "layer": "color_grade",
+      "render_type": "ffmpeg_filter",
+      "parameters": {
+        "tint_shadows": "#111318",
+        "tint_highlights": "#D8E0EE",
+        "eq_contrast": 1.08,
+        "eq_saturation": 0.96,
+        "eq_gamma": 1.0,
+        "grain_intensity": 0.0
+      }
+    },
+    {
+      "id": "intro_title_card_torn_yellow_banner",
+      "layer": "intro_card",
+      "render_type": "procedural_intro",
+      "parameters": {
+        "duration_sec": 1.5,
+        "banner_color": "#F5BD0E",
+        "banner_top_ratio": 0.36,
+        "banner_bottom_ratio": 0.64,
+        "text_color": "#111318",
+        "text_height_ratio": 0.12,
+        "exit": "hard_cut"
+      }
+    }
+  ]
+}

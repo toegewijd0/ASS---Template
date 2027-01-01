@@ -1,0 +1,58 @@
+{
+  "primary_theme_id": "vhs2_film_strip_talkhead",
+  "dominant_genre": "serious_documentary",
+  "director_notes": "Brief explanation of overall look, dominant genre, and any justified theme or genre switches.",
+  "selected_palette_ids": ["vhs2_film_strip_talkhead", "mod_red_sepia_crush_grade", "builtin-glitch-01", "warm_mix"],
+  "theme_scenes": [
+    {
+      "start_sec": 0,
+      "end_sec": 25,
+      "theme_id": "vhs2_film_strip_talkhead",
+      "genre": "serious_documentary",
+      "reason": "Main narrative container anchored to dominant genre"
+    }
+  ],
+  "module_layers": [
+    {
+      "card_id": "mod_crt_scanline_overlay",
+      "start_sec": 0,
+      "end_sec": 25,
+      "intensity": 0.7,
+      "reason": "Analog texture across main segment"
+    }
+  ],
+  "zooms": [
+    {
+      "start_sec": 8.0,
+      "end_sec": 12.5,
+      "target_zoom": 1.18,
+      "speed": "snappy",
+      "reason": "Speaker-only head-anchored punch-in on key claim"
+    }
+  ],
+  "transitions": [
+    {
+      "time_sec": 25.0,
+      "card_id": "builtin-glitch-01",
+      "tag": "#Glitch01",
+      "duration_sec": 0.45,
+      "reason": "Topic shift aligned with face-track scene cut / music shift"
+    }
+  ],
+  "cuts": [
+    {
+      "start_sec": 14.2,
+      "end_sec": 15.6,
+      "action": "trim",
+      "reason": "Remove dead pause"
+    }
+  ],
+  "audio_changes": [
+    {
+      "time_sec": 0,
+      "preset_or_card_id": "warm_mix",
+      "action": "set_preset",
+      "reason": "Consistent broadcast vocal pocket"
+    }
+  ]
+}

@@ -1,0 +1,203 @@
+{
+  "schema_version": "enginepy.v1",
+  "generator": "EnginePY (Studio Server)",
+  "model": "gemini-helium",
+  "mode": "helium",
+  "media": {
+    "width": 1920,
+    "height": 1080,
+    "fps": 30,
+    "duration": 26,
+    "has_audio": false,
+    "silence_count": 3,
+    "scene_cut_count": 0,
+    "cue_count": 4,
+    "word_count": 0
+  },
+  "profile": {
+    "language": "en",
+    "direction": "ltr",
+    "topic_domain": "Intergenerational Dialogue and Reflection",
+    "emotional_arc": "Provocative opening tension softening into contemplative stillness, distilling into calm clarity, and resolving in shared unity."
+  },
+  "archetypes": {
+    "concept_callout_slot": {
+      "empty_slot": true,
+      "style_locked": true
+    },
+    "duality_split_slot": {
+      "empty_slot": true,
+      "style_locked": true
+    },
+    "monochrome_beat_slot": {
+      "empty_slot": true,
+      "style_locked": true
+    },
+    "whip_focus_slot": {
+      "empty_slot": true,
+      "style_locked": true
+    },
+    "credit_card_slot": {
+      "empty_slot": true,
+      "style_locked": true
+    },
+    "brand_bumper_slot": {
+      "empty_slot": true,
+      "style_locked": true
+    }
+  },
+  "timeline": {
+    "split_screen_segments": [
+      {
+        "id": "p1",
+        "archetype": "duality_split_slot",
+        "start": 0.4,
+        "end": 4.2,
+        "mode": "color_left_bw_right",
+        "echo_zoom": 1.33,
+        "focus_face_cx": 0.5,
+        "snapped_by": "srt_cue",
+        "confidence": 0.95,
+        "scores": {
+          "intensity": 86,
+          "gravity": 72,
+          "contrast": 94
+        },
+        "reason": "Opening hook frames a sharp divide between two generations, matching the diagonal color-against-monochrome visual tension."
+      },
+      {
+        "id": "p4",
+        "archetype": "duality_split_slot",
+        "start": 18.2,
+        "end": 25,
+        "mode": "bw_left_color_right",
+        "echo_zoom": 1.32,
+        "focus_face_cx": 0.5,
+        "snapped_by": "srt_cue",
+        "confidence": 0.94,
+        "scores": {
+          "intensity": 82,
+          "gravity": 88,
+          "contrast": 91
+        },
+        "reason": "Final synthesis turn after the longest pause (1.7s) brings both sides together, echoing the opening hook with reversed polarity."
+      }
+    ],
+    "bw_segments": [
+      {
+        "id": "p2",
+        "archetype": "monochrome_beat_slot",
+        "start": 5.5,
+        "end": 10.6,
+        "snapped_by": "srt_cue",
+        "confidence": 0.91,
+        "scores": {
+          "intensity": 42,
+          "gravity": 89,
+          "contrast": 68
+        },
+        "reason": "Preceded by a 1.3s pause and explicitly invokes listening to silence; 4.7s runtime stays at 18% of the 26s total."
+      }
+    ],
+    "gold_callouts": [
+      {
+        "id": "p3",
+        "archetype": "concept_callout_slot",
+        "start": 11,
+        "end": 16.5,
+        "cue_start_id": 3,
+        "cue_end_id": 3,
+        "snapped_by": "srt_cue",
+        "kicker": "True Clarity",
+        "headline": "Does Not Shout",
+        "citation": "",
+        "side": "left",
+        "face_cx": 0.68,
+        "direction": "ltr",
+        "confidence": 0.93,
+        "scores": {
+          "intensity": 65,
+          "gravity": 84,
+          "contrast": 79
+        },
+        "reason": "Central philosophical aphorism on clear cue #3 with no overlap against duality splits or the monochrome beat."
+      }
+    ],
+    "blur_dissolves": [
+      {
+        "at": 0.4,
+        "dur": 0.55,
+        "sigma": 26,
+        "snapped_by": "boundary",
+        "trigger": "p1_in"
+      },
+      {
+        "at": 4.2,
+        "dur": 0.55,
+        "sigma": 26,
+        "snapped_by": "boundary",
+        "trigger": "p1_out"
+      },
+      {
+        "at": 5.5,
+        "dur": 0.55,
+        "sigma": 27,
+        "snapped_by": "boundary",
+        "trigger": "p2_in"
+      },
+      {
+        "at": 10.6,
+        "dur": 0.55,
+        "sigma": 27,
+        "snapped_by": "pause",
+        "trigger": "p2_out"
+      },
+      {
+        "at": 18.2,
+        "dur": 0.55,
+        "sigma": 26,
+        "snapped_by": "boundary",
+        "trigger": "p4_in"
+      },
+      {
+        "at": 25,
+        "dur": 0.55,
+        "sigma": 26,
+        "snapped_by": "boundary",
+        "trigger": "p4_out"
+      }
+    ],
+    "credit_card": {
+      "archetype": "credit_card_slot",
+      "enabled": true,
+      "duration": 2.8,
+      "title": "The Same Question",
+      "subtitle": "Two Generations, One Dialogue",
+      "date_line": "",
+      "direction": "ltr"
+    },
+    "brand_bumper": {
+      "archetype": "brand_bumper_slot",
+      "enabled": false,
+      "duration": 2.4,
+      "bg_hex": "#16202A",
+      "accent_hex": "#F1C553",
+      "logo_path": ""
+    }
+  },
+  "rejected_proposals": [],
+  "audit": {
+    "bw_share_pct": 19.6,
+    "dropped_overlaps": 0,
+    "dropped_cooldowns": 0,
+    "dropped_short": 0,
+    "dropped_bw_cap": 0,
+    "snapped_to_words": 0,
+    "snapped_to_pauses": 2,
+    "snapped_to_cuts": 0,
+    "notes": [
+      "Ran in Studio SRT mode (video & face JSON not on server disk; pauses derived from SRT gaps).",
+      "No transcription.json provided; timings snapped to SRT cues + pauses/cuts."
+    ]
+  }
+}

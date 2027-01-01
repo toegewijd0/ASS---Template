@@ -9,6 +9,8 @@ import {
   type VideoStyleBlueprint,
 } from '../types/videoStyle';
 import type { FaceCropTarget, RecordedFaceTrackPlan } from './faceFraming';
+import type { DirectorEdlPlan } from '../types/aiCatalog';
+import type { EnginePyPlan } from '../types/enginePy';
 
 export type AssBurnMode = 'merged' | 'eq' | 'subs' | 'none';
 
@@ -35,6 +37,8 @@ export interface ShortsExportMeta {
   customMotionPySnippet?: string;
   customMotionStyleId?: string;
   videoStyle?: VideoStyleBlueprint | null;
+  enginePyPlan?: EnginePyPlan | null;
+  enginePyIncludeBumper?: boolean;
   recordedFaceTrack?: RecordedFaceTrackPlan | null;
   /** Temp project folder id (created under temp_projects/ on the PC and inside Colab). */
   projectId?: string;
@@ -145,6 +149,8 @@ export interface ShortsExportMeta {
     transitionId?: string;
     note?: string;
   }>;
+  /** Executable AI Director EDL (theme scenes, keyframed zooms, transitions, cuts, audio changes). */
+  edlPlan?: DirectorEdlPlan | null;
   transitionsBank?: Array<{
     id: string;
     name: string;
@@ -479,9 +485,12 @@ export function generateShortsFfmpegCommand(
   }
   const bgChain = `[0:v]${bgScale},fps=${tpl.fps},setsar=1${bgExtras.length ? ',' + bgExtras.join(',') : ''},format=rgba[bgraw]`;
 
-  // Frosted blur behind card region
+  // Frosted blur behind card region (skipped for custom full-frame blueprint/VHS styles)
+  const isBlueprint = meta.videoStyle?.rendererKind === 'blueprint';
+  const isVhs = meta.videoStyle?.rendererKind === 'vhs-grunge' || meta.videoStyle?.rendererKind === 'vhs2';
+  const isVhs1 = meta.videoStyle?.rendererKind === 'vhs-grunge';
   let glassChain: string;
-  if (tpl.cardBlur > 0) {
+  if (!isBlueprint && !isVhs && tpl.cardBlur > 0) {
     const sigma = Math.max(1, Math.round(tpl.cardBlur * 0.65));
     glassChain =
       `[bgraw]split=2[bgbase][bgforblur];` +
@@ -492,8 +501,10 @@ export function generateShortsFfmpegCommand(
   }
 
   // Main video filter chain (manual pan/zoom OR per-scene auto-face crop)
-  const vw = layout.video.w;
-  const vh = layout.video.h;
+  const vw = isBlueprint ? w - (w % 2) : layout.video.w;
+  const vh = isBlueprint ? h - (h % 2) : layout.video.h;
+  const vx = isBlueprint ? 0 : layout.video.x;
+  const vy = isBlueprint ? 0 : layout.video.y;
   const safeZoom = Math.max(1, Math.min(5, tpl.videoZoom));
   const oxNorm = (Math.max(-100, Math.min(100, tpl.videoOffsetX)) + 100) / 200; // 0..1
   const oyNorm = (Math.max(-100, Math.min(100, tpl.videoOffsetY)) + 100) / 200; // 0..1
@@ -552,25 +563,23 @@ export function generateShortsFfmpegCommand(
 
   // Composite main clip underneath the transparent overlay PNG cutout
   const fontsDirEsc = escapeFilterValue(meta.fontsDir || 'fonts');
-  const isVhs = meta.videoStyle?.rendererKind === 'vhs-grunge' || meta.videoStyle?.rendererKind === 'vhs2';
-  const isVhs1 = meta.videoStyle?.rendererKind === 'vhs-grunge';
-  const vhsFx = isVhs ? buildBlueprintFfmpegFilters(meta.videoStyle, w, h) : null;
-  const vhsExtras: string[] = [];
-  if (vhsFx) {
-    vhsExtras.push(...vhsFx.gradeFilters);
-    if (isVhs1 && vhsFx.scanlineFilter) vhsExtras.push(vhsFx.scanlineFilter);
-    if (isVhs1 && vhsFx.filmBorderHeightPx > 0) {
-      const hex = vhsFx.filmBorderColor.replace('#', '0x');
-      vhsExtras.push(
-        `drawbox=x=0:y=0:w=iw:h=${vhsFx.filmBorderHeightPx}:color=${hex}:t=fill`,
-        `drawbox=x=0:y=ih-${vhsFx.filmBorderHeightPx}:w=iw:h=${vhsFx.filmBorderHeightPx}:color=${hex}:t=fill`,
+  const styleFx = (isVhs || isBlueprint) ? buildBlueprintFfmpegFilters(meta.videoStyle, w, h) : null;
+  const styleExtras: string[] = [];
+  if (styleFx) {
+    styleExtras.push(...styleFx.gradeFilters);
+    if (isVhs1 && styleFx.scanlineFilter) styleExtras.push(styleFx.scanlineFilter);
+    if (isVhs1 && styleFx.filmBorderHeightPx > 0) {
+      const hex = styleFx.filmBorderColor.replace('#', '0x');
+      styleExtras.push(
+        `drawbox=x=0:y=0:w=iw:h=${styleFx.filmBorderHeightPx}:color=${hex}:t=fill`,
+        `drawbox=x=0:y=ih-${styleFx.filmBorderHeightPx}:w=iw:h=${styleFx.filmBorderHeightPx}:color=${hex}:t=fill`,
       );
     }
   }
   const compChain =
-    `[stage0][mainclip]overlay=${layout.video.x}:${layout.video.y}:eof_action=repeat[stage1];` +
+    `[stage0][mainclip]overlay=${vx}:${vy}:eof_action=repeat[stage1];` +
     `[stage1][2:v]overlay=0:0:shortest=1` +
-    (vhsExtras.length ? `,${vhsExtras.join(',')}` : '') +
+    (styleExtras.length ? `,${styleExtras.join(',')}` : '') +
     (burnAssFile ? `,ass='${escapeFilterValue(`temp_audio/${burnAssFile}`)}':fontsdir='${fontsDirEsc}'` : '') +
     `,format=yuv420p[vout]`;
 

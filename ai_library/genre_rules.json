@@ -1,0 +1,149 @@
+{
+  "schema_version": "1.0",
+  "updated_at": "2026-12-30T08:30:00.000Z",
+  "switching_policy": "Pick ONE dominant_genre that best matches the overall video and anchor to its rules by default. Treat genres as a mixable segment-level palette: when the speaker shifts tone mid-video (e.g., cracks a dry joke or ironic aside during a serious analysis, quotes scripture reflectively, tells an anecdote, or hits a climax), freely borrow the relevant MUST/MUST_NOT rules from that secondary genre for that exact segment only, tag it explicitly (e.g., [GENRE:comedy_standup] in reason / genre field), and return cleanly to the dominant genre afterward.",
+  "genres": [
+    {
+      "id": "serious_documentary",
+      "name": "Serious Documentary / Analysis",
+      "default_for": "Geopolitical, historical, analytical, or investigative talking-head monologues.",
+      "switch_signals": ["thesis/claim", "evidence/data", "strategic warning", "cause-and-effect"],
+      "pacing": {
+        "shot_sec": [5, 12],
+        "max_transitions_per_min": 2,
+        "pause_trim_sec": [0.3, 0.1]
+      },
+      "musts": [
+        "Segment by argument/claim units (setup -> claim -> evidence/takeaway).",
+        "Hook with strongest line and first visual change < 2.0s.",
+        "Apply zooms ONLY to main speaker video (never overlays/subs/frame), head-anchored on punch words.",
+        "Use restrained transitions (2-4 total, <=0.3-0.6s) anchored to overlaps of face-track cuts and BG music section shifts.",
+        "Trim dead air/breaths > 0.25-0.35s down to 0.08-0.12s; strip clip edges to 0.00-0.08s; reserve 0.4-0.6s beat for major pivots.",
+        "Fixed lower-third captions avoiding face bbox; highlight key words only.",
+        "Target -14 LUFS / -1 dBTP with warm ducked bed preserving 1-4 kHz voice clarity and smooth fades.",
+        "Keep H.264 export compact (~0.45-1.0 Mbps) and end cleanly without mid-word cutoff."
+      ],
+      "must_nots": [
+        "Do NOT apply laugh detection or comedy joke_unit pacing to serious analysis segments.",
+        "Do NOT cut every 2-4s continuously (feels frantic on analytical monologues).",
+        "Do NOT force a transition at every single face cut AND every music shift (avoid over-editing).",
+        "Do NOT hide captions across short <=0.3s micro-transitions.",
+        "Do NOT inflate export bitrate to 6+ Mbps for talking-head footage."
+      ],
+      "preferred_fx": ["head_zoom_slow", "head_zoom_medium", "warm_mix", "subtle_cut"],
+      "updated_at": "2026-12-30T08:30:00.000Z"
+    },
+    {
+      "id": "comedy_standup",
+      "name": "Comedy / Joke / Sarcasm",
+      "default_for": "Stand-up, punchy satire, OR brief humorous/ironic moments inside another genre.",
+      "switch_signals": ["joke setup", "dry sarcasm", "punchline", "callback", "playful aside", "audience laugh"],
+      "pacing": {
+        "shot_sec": [2, 4.5],
+        "max_transitions_per_min": 4,
+        "pause_trim_sec": [0.35, 0.12]
+      },
+      "musts": [
+        "Structure comedic moments as setup -> punchline -> beat/laugh_decay.",
+        "Use a snappy speaker-only head-anchored punch-in right on the punch word, then release cleanly back to normal framing.",
+        "Preserve a brief comedic reaction beat (0.3-0.6s) after a strong punchline so the laugh/timing lands.",
+        "Boost genuine laughter/reaction lightly only when present; duck music bed extra low during punchline delivery.",
+        "Return smoothly to the project's dominant genre once the comedic aside ends."
+      ],
+      "must_nots": [
+        "Do NOT step on or trim off the punchline reaction beat too early.",
+        "Do NOT drown the punch word with loud SFX hits or aggressive music swells.",
+        "Do NOT leave comedic frantic pacing running after the video shifts back to a serious argument."
+      ],
+      "preferred_fx": ["head_zoom_snappy", "head_zoom_instant", "duck_deep"],
+      "updated_at": "2026-12-30T08:30:00.000Z"
+    },
+    {
+      "id": "religious_lecture",
+      "name": "Religious / Reflective Lecture",
+      "default_for": "Spiritual reminders, scholarly lectures, scripture quotes, and calm moral reflection.",
+      "switch_signals": ["scripture/quote", "prayer/dua", "solemn reflection", "moral lesson"],
+      "pacing": {
+        "shot_sec": [6, 14],
+        "max_transitions_per_min": 1.5,
+        "pause_trim_sec": [0.45, 0.18]
+      },
+      "musts": [
+        "Keep reverent breathing room on quotes and reflective moments (allow 0.45-0.7s contemplative beats).",
+        "Favor slow/medium speaker-only zooms and soft warm transitions (bokeh, fade, gentle dissolve).",
+        "Keep music bed restrained and spacious behind speech."
+      ],
+      "must_nots": [
+        "Do NOT cut reflective pauses aggressively like hype content.",
+        "Do NOT drop harsh glitch/strobe bursts on scripture quotes or solemn moments."
+      ],
+      "preferred_fx": ["head_zoom_slow", "warm_mix"],
+      "updated_at": "2026-12-30T08:30:00.000Z"
+    },
+    {
+      "id": "storytelling_narrative",
+      "name": "Storytelling / Anecdote",
+      "default_for": "Personal stories, historical anecdotes, case studies, or narrative builds inside talks.",
+      "switch_signals": ["time jump", "once/years ago", "character quote", "rising tension", "plot twist"],
+      "pacing": {
+        "shot_sec": [4, 9],
+        "max_transitions_per_min": 2.5,
+        "pause_trim_sec": [0.35, 0.12]
+      },
+      "musts": [
+        "Shape edits around hook -> rising tension -> turn -> payoff.",
+        "Align subtle texture/music-swell shifts to the narrative turn or flashback entry.",
+        "Use a gentle zoom push-in while tension builds, releasing on resolution."
+      ],
+      "must_nots": [
+        "Do NOT spoil a reveal with a premature transition or loud SFX before the payoff line.",
+        "Do NOT keep flat locked zoom energy across the climax."
+      ],
+      "preferred_fx": ["head_zoom_slow", "swell"],
+      "updated_at": "2026-12-30T08:30:00.000Z"
+    },
+    {
+      "id": "news_explainer",
+      "name": "News / Data Explainer",
+      "default_for": "Fast factual updates, number breakdowns, timelines, and crisp summaries.",
+      "switch_signals": ["statistics/numbers", "date/timeline", "bullet list", "breaking update"],
+      "pacing": {
+        "shot_sec": [3, 7],
+        "max_transitions_per_min": 3,
+        "pause_trim_sec": [0.25, 0.08]
+      },
+      "musts": [
+        "Lead with the headline claim inside the first 1.5s.",
+        "Punch in slightly on exact numbers, percentages, or dates.",
+        "Keep captions crisp, scannable, and clear of faces."
+      ],
+      "must_nots": [
+        "Do NOT use slow dreamy drifts that drag factual pacing.",
+        "Do NOT obscure numbers/key terms with heavy visual overlays."
+      ],
+      "preferred_fx": ["head_zoom_snappy", "subtle_cut"],
+      "updated_at": "2026-12-30T08:30:00.000Z"
+    },
+    {
+      "id": "hype_motivational",
+      "name": "Hype / Climactic Call-to-Action",
+      "default_for": "High-energy rallies, urgent warnings, motivational peaks, or final CTA bursts.",
+      "switch_signals": ["urgent imperative", "emotional crescendo", "call to action", "rally peak"],
+      "pacing": {
+        "shot_sec": [2.5, 5],
+        "max_transitions_per_min": 4,
+        "pause_trim_sec": [0.22, 0.08]
+      },
+      "musts": [
+        "Accelerate cut/zoom rhythm gradually into the climax and align peaks with BG music energy hits.",
+        "Use stronger punch-ins (1.16-1.28) on imperative lines."
+      ],
+      "must_nots": [
+        "Do NOT fire identical transitions or SFX back-to-back.",
+        "Do NOT sustain maximum intensity nonstop (build contrast before the peak)."
+      ],
+      "preferred_fx": ["head_zoom_snappy", "swell", "sfx_hit"],
+      "updated_at": "2026-12-30T08:30:00.000Z"
+    }
+  ]
+}

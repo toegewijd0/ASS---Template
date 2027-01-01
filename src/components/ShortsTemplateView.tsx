@@ -27,6 +27,7 @@ import {
   parseVideoStyleBlueprintJson,
   type VideoStyleBlueprint,
 } from '../types/videoStyle';
+import type { EnginePyPlan } from '../types/enginePy';
 import {
   buildRecordedFaceTrackPlan,
   generateFaceTrackEngineSnippet,
@@ -129,6 +130,7 @@ import {
   createTransitionMarker,
   sortTransitionMarkers,
 } from '../utils/transitionsBank';
+import type { DirectorEdlPlan } from '../types/aiCatalog';
 import {
   addFeedbackEntry,
   DEFAULT_AI_EDITOR_MEMORY,
@@ -137,6 +139,7 @@ import {
 } from '../utils/aiEditorMemory';
 
 const TRANSITION_MARKERS_STORAGE_KEY = 'ass_eq_transition_markers_v1';
+const EDL_PLAN_STORAGE_KEY = 'ass_eq_director_edl_v1';
 const AI_EDITOR_MEMORY_STORAGE_KEY = 'ass_eq_ai_editor_memory_v1';
 
 interface ShortsTemplateViewProps {
@@ -262,6 +265,27 @@ export function ShortsTemplateView({
       // Ignore storage quota errors
     }
   }, [transitionMarkers]);
+
+  // Executable AI Director EDL plan (synced into preview metadata & One-Go Colab render)
+  const [edlPlan, setEdlPlan] = useState<DirectorEdlPlan | null>(() => {
+    try {
+      const raw = window.localStorage.getItem(EDL_PLAN_STORAGE_KEY);
+      if (!raw) return null;
+      const parsed = JSON.parse(raw) as DirectorEdlPlan;
+      return parsed && parsed.version === '1.0' ? parsed : null;
+    } catch {
+      return null;
+    }
+  });
+
+  useEffect(() => {
+    try {
+      if (edlPlan) window.localStorage.setItem(EDL_PLAN_STORAGE_KEY, JSON.stringify(edlPlan));
+      else window.localStorage.removeItem(EDL_PLAN_STORAGE_KEY);
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, [edlPlan]);
 
   // Ai-Editor learned feedback memory bank (universal root + localStorage fallback)
   const [aiEditorMemory, setAiEditorMemory] = useState<AiEditorMemoryStore>(() => {
@@ -554,6 +578,9 @@ export function ShortsTemplateView({
   const [appRoot, setAppRoot] = useState<string>('');
   const [fontsDir, setFontsDir] = useState<string>('');
   const [savedMediaPaths, setSavedMediaPaths] = useState<{ bg?: string; main?: string }>({});
+  const [enginePyPlan, setEnginePyPlan] = useState<EnginePyPlan | null>(null);
+  const [enginePyIncludeBumper, setEnginePyIncludeBumper] = useState(false);
+  const lastEnginePyProjectRef = useRef<string | null | undefined>(undefined);
 
   useEffect(() => {
     let active = true;
@@ -748,6 +775,39 @@ export function ShortsTemplateView({
     setExportToast(msg);
     window.setTimeout(() => setExportToast((prev) => (prev === msg ? null : prev)), 3200);
   }, []);
+
+  const handleApplyEdlPlan = useCallback(
+    (plan: DirectorEdlPlan) => {
+      setEdlPlan(plan);
+      if (plan.transitions.length > 0) {
+        setTransitionMarkers((prev) => {
+          const next = [...prev];
+          for (const tr of plan.transitions) {
+            if (next.some((m) => Math.abs(m.timeSec - tr.timeSec) < 0.2)) continue;
+            next.push(createTransitionMarker(tr.timeSec, tr.tag, transitionsBank, tr.reason));
+          }
+          return sortTransitionMarkers(next);
+        });
+      }
+      const patch: Partial<ShortsTemplateConfig> = {};
+      if (plan.primaryThemeId && videoStyles.some((s) => s.id === plan.primaryThemeId)) {
+        patch.videoStyleId = plan.primaryThemeId;
+      }
+      const presetHit = plan.audioChanges.find((a) => a.action === 'set_preset');
+      if (presetHit) {
+        const pid = presetHit.presetOrCardId.toLowerCase();
+        if (pid.includes('warm')) patch.bgMusicSmartMode = 'warm_mix';
+        else if (pid.includes('duck') || pid.includes('python')) patch.bgMusicSmartMode = 'python';
+      }
+      if (Object.keys(patch).length > 0) {
+        onTemplateChange(patch);
+      }
+      showToast(
+        `EDL applied: ${plan.preflight.transitions} transition(s), ${plan.preflight.zooms} zoom(s), ${plan.preflight.themeScenes} scene(s). Regenerate One-Go cell to render.`,
+      );
+    },
+    [onTemplateChange, showToast, transitionsBank, videoStyles],
+  );
 
   const [isLaunchingRender, setIsLaunchingRender] = useState(false);
   const [launchNotice, setLaunchNotice] = useState<{ ok: boolean; text: string } | null>(null);
@@ -1722,6 +1782,38 @@ export function ShortsTemplateView({
     };
   }, [activeProjectId, faceTrack, showToast]);
 
+  // Keep per-video EnginePY plans isolated when switching projects (never leak 02.mp4's quotes onto 03.mp4).
+  useEffect(() => {
+    const prevProjectId = lastEnginePyProjectRef.current;
+    lastEnginePyProjectRef.current = activeProjectId;
+    if (prevProjectId === undefined || prevProjectId === activeProjectId) return;
+    if (!activeProjectId) {
+      setEnginePyPlan(null);
+      return;
+    }
+    let cancelled = false;
+    void (async () => {
+      try {
+        const rel = `temp_projects/${activeProjectId}/enginepy_plan.json`;
+        const resp = await fetch(`/api/enginepy/plan?relPath=${encodeURIComponent(rel)}`);
+        if (cancelled) return;
+        if (resp.ok) {
+          const data = (await resp.json()) as { ok?: boolean; plan?: EnginePyPlan };
+          if (data.ok && data.plan && !cancelled) {
+            setEnginePyPlan(data.plan);
+            return;
+          }
+        }
+        if (!cancelled) setEnginePyPlan(null);
+      } catch {
+        if (!cancelled) setEnginePyPlan(null);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [activeProjectId]);
+
   const handleOpenPreviewModal = (mode: 'preview' | 'overlay' = 'preview') => {
     const dataUrl = canvasRef.current?.renderPngDataUrl(mode);
     if (!dataUrl) {
@@ -2069,7 +2161,10 @@ export function ShortsTemplateView({
       customMotionStyleId: activeCustomMotionStyle?.id,
       customMotionPySnippet: activeCustomMotionStyle?.pySnippet,
       videoStyle: activeVideoStyle,
+      enginePyPlan,
+      enginePyIncludeBumper,
       transitionMarkers,
+      edlPlan,
       transitionsBank,
     }),
     [
@@ -2129,7 +2224,10 @@ export function ShortsTemplateView({
       sampleFraming,
       hasRealAudio,
       resolvedEmbeddedSubtitleAss,
+      enginePyPlan,
+      enginePyIncludeBumper,
       transitionMarkers,
+      edlPlan,
       transitionsBank,
     ],
   );
@@ -3597,6 +3695,17 @@ export function ShortsTemplateView({
     setZoneGeneratedAt(new Date().toLocaleTimeString());
     setZoneOpen(true);
 
+    if (activeVideoStyle.rendererKind === 'tafsir-cinema') {
+      const planLabel = enginePyPlan
+        ? 'embedded video plan — no API key needed in Colab'
+        : 'no video plan yet — run EnginePY Here (Helium) in Themes for this video';
+      showToast(`Generated Tafsir Cinema / EnginePY Colab cell (${planLabel}).`);
+      window.setTimeout(() => {
+        codeZoneRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      }, 60);
+      return;
+    }
+
     // Gate saving/embedding .ass files strictly on real decoded audio.
     // When audio extraction is unfinished, NO .ass files are saved/embedded and Colab builds EQ.ass itself.
     const burnEq = hasRealAudio && template.showEqualizer && includeAssInRender;
@@ -3682,9 +3791,13 @@ export function ShortsTemplateView({
   };
 
   const handleGenerateOneGoColab = async () => {
-    const overlayUrl = canvasRef.current?.renderPngDataUrl('overlay');
-    if (overlayUrl) {
-      setOneGoOverlayDataUrl(overlayUrl);
+    if (activeVideoStyle.rendererKind === 'glass-card') {
+      const overlayUrl = canvasRef.current?.renderPngDataUrl('overlay');
+      if (overlayUrl) {
+        setOneGoOverlayDataUrl(overlayUrl);
+      }
+    } else {
+      setOneGoOverlayDataUrl(null);
     }
     setScriptTab('colab-one-go');
     await handleGenerateRenderCodeZone();
@@ -3723,6 +3836,10 @@ export function ShortsTemplateView({
   const handleSelectVideoStyle = (styleId: string) => {
     setVideoStyleError(null);
     setVideoStyleStatus(null);
+    const nextStyle = videoStyles.find((s) => s.id === styleId);
+    if (nextStyle && nextStyle.rendererKind !== 'glass-card') {
+      setOneGoOverlayDataUrl(null);
+    }
     onTemplateChange({ videoStyleId: styleId });
   };
 
@@ -3912,6 +4029,7 @@ export function ShortsTemplateView({
             mergedAssText={mergedPreviewAssText}
             channelPreset={activeChannelPreset}
             subtitleFontRevision={subtitleFontRevision}
+            enginePyPlan={enginePyPlan}
             onMediaMeta={handleMediaMeta}
             onMediaError={handleMediaError}
           />
@@ -4535,6 +4653,7 @@ export function ShortsTemplateView({
           template={template}
           faceTrack={faceTrack}
           renderDuration={renderDuration}
+          videoDurationSec={effectiveDuration}
           customMotionStyles={customMotionStyles}
           onAddCustomMotionStyle={(style) => setCustomMotionStyles((prev) => [...prev, style])}
           onDeleteCustomMotionStyle={(id) => {
@@ -4637,6 +4756,12 @@ export function ShortsTemplateView({
             setBgMusicDynamicsError(null);
           }}
           activeProjectId={activeProjectId}
+          savedMainPath={savedMediaPaths.main ?? null}
+          mainDriveColabPath={drivePaths.main ?? ''}
+          enginePyPlan={enginePyPlan}
+          onChangeEnginePyPlan={setEnginePyPlan}
+          enginePyIncludeBumper={enginePyIncludeBumper}
+          onChangeEnginePyIncludeBumper={setEnginePyIncludeBumper}
           onUploadBgMusic={(file) => void handleUploadBgMusic(file)}
           onAttachGeneratedBgMusic={handleAttachGeneratedBgMusic}
           onClearBgMusic={handleClearBgMusic}
@@ -4793,6 +4918,12 @@ export function ShortsTemplateView({
           onApplyAiBackground={handleApplyAiBackground}
           transitionsBank={transitionsBank}
           transitionMarkers={transitionMarkers}
+          edlPlan={edlPlan}
+          onApplyEdlPlan={handleApplyEdlPlan}
+          onClearEdlPlan={() => {
+            setEdlPlan(null);
+            showToast('Cleared active Director EDL.');
+          }}
           aiEditorMemory={aiEditorMemory}
           capturePreviewFrame={() => canvasRef.current?.renderPngDataUrl('preview') ?? null}
           onSeekTime={handleSequenceSeek}
@@ -4828,6 +4959,15 @@ export function ShortsTemplateView({
               Main render:{' '}
               <span className="font-mono text-[#CBD2DC]">{template.mainPreset} / CRF {Math.round(template.mainCrf)}</span> ·
               Zoom <span className="font-mono text-[#CBD2DC]">{template.videoZoom.toFixed(2)}×</span> ·
+              Markers <span className="font-mono text-[#CBD2DC]">{transitionMarkers.length}</span>
+              {edlPlan && (
+                <>
+                  {' '}·{' '}
+                  <span className="font-mono text-[#9CE3B8]">
+                    EDL: {edlPlan.preflight.themeScenes}S/{edlPlan.preflight.zooms}Z/{edlPlan.preflight.transitions}T/{edlPlan.preflight.cuts}C
+                  </span>
+                </>
+              )}
               App root:{' '}
               <span className="font-mono text-[#CBD2DC]">{appRoot || '(detected automatically)'}</span>
             </p>
@@ -4837,7 +4977,7 @@ export function ShortsTemplateView({
                 { id: 'merged', label: 'Merged (EQ + Subs)' },
                 { id: 'eq', label: 'EQ .ass' },
                 { id: 'subs', label: 'Subs .ass' },
-                { id: 'none', label: 'No burn' },
+                { id: 'none', label: 'No burn (still build .ass)' },
               ] as const).map((opt) => (
                 <label key={opt.id} className="flex cursor-pointer items-center gap-1.5">
                   <input
@@ -5150,9 +5290,19 @@ export function ShortsTemplateView({
                     } else if (scriptTab === 'launcher-bat') {
                       downloadTextFile(activeScriptText, DEFAULT_WINDOWS_BAT_FILENAME);
                     } else if (scriptTab === 'colab-python') {
-                      downloadTextFile(activeScriptText, 'ass_shorts_colab.py');
+                      downloadTextFile(
+                        activeScriptText,
+                        activeVideoStyle.rendererKind === 'tafsir-cinema'
+                          ? 'enginepy_colab_render.py'
+                          : 'ass_shorts_colab.py',
+                      );
                     } else if (scriptTab === 'colab-one-go') {
-                      downloadTextFile(activeScriptText, 'ass_shorts_one_go.py');
+                      downloadTextFile(
+                        activeScriptText,
+                        activeVideoStyle.rendererKind === 'tafsir-cinema'
+                          ? 'enginepy_colab_render.py'
+                          : 'ass_shorts_one_go.py',
+                      );
                     } else if (scriptTab === 'face-track') {
                       downloadTextFile(activeScriptText, 'face_track_engine.py');
                     } else if (scriptTab === 'ffmpeg') {
@@ -5173,7 +5323,9 @@ export function ShortsTemplateView({
                       : scriptTab === 'launcher-bat'
                         ? `Download ${DEFAULT_WINDOWS_BAT_FILENAME}`
                         : scriptTab === 'colab-one-go'
-                          ? 'Download ass_shorts_one_go.py'
+                          ? activeVideoStyle.rendererKind === 'tafsir-cinema'
+                            ? 'Download enginepy_colab_render.py'
+                            : 'Download ass_shorts_one_go.py'
                           : scriptTab === 'face-track'
                             ? 'Download face_track_engine.py'
                             : 'Download'}
@@ -5217,9 +5369,18 @@ export function ShortsTemplateView({
               {scriptTab === 'colab-one-go' && (
                 <div className="space-y-2.5">
                   <div className="flex flex-wrap items-center justify-between gap-2">
-                    <p>
-                      Zero-edit Colab cell (<span className="font-mono">ass_shorts_one_go.py</span>): zero <span className="font-mono">#@param</span> fields, no embedded video, and no huge <span className="font-mono">EQ.ass</span> — Colab reads your video from Drive and generates EQ natively.
-                    </p>
+                    {activeVideoStyle.rendererKind === 'tafsir-cinema' ? (
+                      <p>
+                        <span className="font-semibold text-[#F1C553]">Tafsir Cinema / EnginePY Colab Cell:</span>{' '}
+                        {enginePyPlan
+                          ? `Your active per-video plan (${enginePyPlan.profile.language.toUpperCase()} · ${enginePyPlan.media.duration.toFixed(1)}s · ${enginePyPlan.timeline.split_screen_segments.length} split(s) · ${enginePyPlan.timeline.gold_callouts.length} callout(s)) is embedded — zero Gemini API key needed in Colab.`
+                          : 'Pure EnginePY renderer (zero VHS code). Run EnginePY Here (Helium) inside Themes -> Tafsir Cinema first to embed this video’s plan without needing an API key in Colab.'}
+                      </p>
+                    ) : (
+                      <p>
+                        Zero-edit Colab cell (<span className="font-mono">ass_shorts_one_go.py</span>): zero <span className="font-mono">#@param</span> fields, no embedded video, and no huge <span className="font-mono">EQ.ass</span> — Colab reads your video from Drive and generates EQ natively.
+                      </p>
+                    )}
                     {activeScriptSizeLabel && (
                       <span className="shrink-0 rounded border border-[#2E4D3B] bg-[#14231A] px-2 py-0.5 font-mono text-[10px] font-semibold text-[#9CE3B8]">
                         {activeScriptSizeLabel}
@@ -5228,7 +5389,7 @@ export function ShortsTemplateView({
                   </div>
                   <label className="block space-y-1">
                     <span className="text-[10.5px] font-medium text-[#CBD2DC]">
-                      Main video path in Google Drive (baked into ONE-GO — no #@param needed)
+                      Main video path in Google Drive ({activeVideoStyle.rendererKind === 'tafsir-cinema' ? 'pre-fills VIDEO_PATH in EnginePY' : 'baked into ONE-GO — no #@param needed'})
                     </span>
                     <input
                       type="text"
@@ -5241,7 +5402,12 @@ export function ShortsTemplateView({
                       className="h-8 w-full rounded border border-[#323842] bg-[#111315] px-2.5 font-mono text-[11px] text-[#E6E9ED] placeholder-[#5D6572] focus:border-[#E86A33] focus:outline-none"
                     />
                   </label>
-                  {!hasRealAudio && (
+                  {activeVideoStyle.rendererKind === 'tafsir-cinema' && !enginePyPlan && (
+                    <p className="rounded border border-[#5A421D] bg-[#241B0E] px-2.5 py-1 text-[10.5px] text-[#F6B86B]">
+                      Tip: each video (02.mp4, 03.mp4, ...) gets its own EnginePY plan. Open Themes -&gt; Tafsir Cinema to run EnginePY for this video or pick a saved plan from the Saved Video Plans drawer.
+                    </p>
+                  )}
+                  {activeVideoStyle.rendererKind !== 'tafsir-cinema' && !hasRealAudio && (
                     <p className="rounded border border-[#5A421D] bg-[#241B0E] px-2.5 py-1 text-[10.5px] text-[#F6B86B]">
                       Audio extraction is not finished yet — NO .ass files are embedded in this ONE-GO cell. Colab will generate EQ.ass automatically from your Drive video.
                     </p>
